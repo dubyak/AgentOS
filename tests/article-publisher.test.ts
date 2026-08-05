@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -68,11 +69,12 @@ function articleManifest(
 function createFixture() {
   const root = mkdtempSync(join(tmpdir(), "agentos-article-publisher-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  const wikiRoot = join(root, "wiki-root");
+  const vaultRoot = join(root, "vault");
+  const wikiRoot = join(vaultRoot, "Research", "karpathy-llm-wiki");
   const runDirectory = join(root, "run");
   mkdirSync(join(wikiRoot, "wiki"), { recursive: true });
   mkdirSync(runDirectory, { recursive: true });
-  return { root, wikiRoot, runDirectory };
+  return { root, vaultRoot, wikiRoot, runDirectory };
 }
 
 function invokePublisher(
@@ -90,6 +92,7 @@ function invokePublisher(
     manifest,
     { hashes: overrides.hashes ?? {} },
     {
+      vaultRoot: fixture.vaultRoot,
       wikiRoot: fixture.wikiRoot,
       runDirectory: overrides.runDirectory ?? fixture.runDirectory,
       signal: overrides.signal ?? new AbortController().signal,
@@ -225,6 +228,17 @@ describe("trusted article publisher", () => {
     symlinkSync(outsideFile, join(fileLink.wikiRoot, SOURCE_PATH), "file");
     expect(() => invokePublisher(fileLink)).toThrow(ArticlePublicationBlockedError);
     expect(readFileSync(outsideFile, "utf8")).toBe("# Outside\n");
+  });
+
+  it("rejects a wiki reached through a symlinked Research ancestor", () => {
+    const fixture = createFixture();
+    const outsideResearch = join(fixture.root, "outside-research");
+    renameSync(join(fixture.vaultRoot, "Research"), outsideResearch);
+    symlinkSync(outsideResearch, join(fixture.vaultRoot, "Research"), "dir");
+
+    expect(() => invokePublisher(fixture)).toThrow(ArticlePublicationBlockedError);
+    expect(() => statSync(join(outsideResearch, "karpathy-llm-wiki", SOURCE_PATH))).toThrow();
+    expect(() => statSync(join(outsideResearch, "karpathy-llm-wiki", "log.md"))).toThrow();
   });
 
   it("appends the log exactly once while preserving its existing bytes", () => {

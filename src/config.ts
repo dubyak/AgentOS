@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 export const runtimeDirectory =
   process.env.AGENTOS_DATA_DIR ?? join(homedir(), "Library", "Application Support", "AgentOS");
@@ -33,6 +33,33 @@ export interface RuntimeConfig {
   databasePath: string;
   secretPath: string;
   secret: string;
+}
+
+export function trustedWikiRoot(vaultRoot: string, wikiRoot: string): string {
+  const vaultStatus = lstatSync(vaultRoot);
+  if (vaultStatus.isSymbolicLink()) throw new Error("Knowledge vault root must not be a symlink");
+  if (!vaultStatus.isDirectory()) throw new Error("Knowledge vault root must be a directory");
+
+  const physicalVaultRoot = realpathSync(vaultRoot);
+  const expectedConfiguredWikiRoot = resolve(vaultRoot, "Research", "karpathy-llm-wiki");
+  if (resolve(wikiRoot) !== expectedConfiguredWikiRoot) {
+    throw new Error("Wiki root must be the configured knowledge wiki beneath the vault root");
+  }
+
+  let physicalComponent = physicalVaultRoot;
+  for (const component of ["Research", "karpathy-llm-wiki"]) {
+    physicalComponent = join(physicalComponent, component);
+    const status = lstatSync(physicalComponent);
+    if (status.isSymbolicLink()) throw new Error("Wiki root path must not contain symlinks");
+    if (!status.isDirectory()) throw new Error("Wiki root path must contain only directories");
+    if (realpathSync(physicalComponent) !== physicalComponent) {
+      throw new Error("Wiki root path escaped the physical vault root");
+    }
+  }
+  if (realpathSync(wikiRoot) !== physicalComponent) {
+    throw new Error("Wiki root does not match the physical wiki beneath the vault root");
+  }
+  return physicalComponent;
 }
 
 export function knowledgePaths(options: KnowledgePathOptions = {}): KnowledgePaths {

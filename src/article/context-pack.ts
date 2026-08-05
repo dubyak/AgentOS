@@ -14,6 +14,7 @@ import { basename, dirname, extname, isAbsolute, join, posix, win32 } from "node
 
 import { z } from "zod";
 
+import { trustedWikiRoot } from "../config.js";
 import type { WorkItem } from "../core/schema.js";
 
 export const articlePayloadSchema = z.object({
@@ -233,6 +234,7 @@ function buildPrompt(
 export function buildArticleContextPack(
   item: WorkItem,
   options: {
+    vaultRoot: string;
     wikiRoot: string;
     runDirectory: string;
     maxBytes: number;
@@ -242,28 +244,34 @@ export function buildArticleContextPack(
   if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) {
     throw blocked("Article context maximum must be a positive safe integer");
   }
+  let wikiRoot: string;
+  try {
+    wikiRoot = trustedWikiRoot(options.vaultRoot, options.wikiRoot);
+  } catch (error) {
+    throw blocked(error instanceof Error ? error.message : "Wiki root is unavailable");
+  }
   const payloadResult = articlePayloadSchema.safeParse(item.payload);
   if (!payloadResult.success) throw blocked("Article work item has an invalid payload");
   const payload = payloadResult.data;
-  const rawContent = readRawSource(options.wikiRoot, payload.raw_relative_path);
+  const rawContent = readRawSource(wikiRoot, payload.raw_relative_path);
   const rawFile: ContextFile = {
     ...contextFile(payload.raw_relative_path, rawContent),
     runPath: "article-context/raw.md",
   };
   const requiredFiles = REQUIRED_PATHS.map((path) => contextFile(
     path,
-    readRegularFile(join(options.wikiRoot, ...path.split("/")), `Required context ${path}`),
+    readRegularFile(join(wikiRoot, ...path.split("/")), `Required context ${path}`),
   ));
 
   const rawTerms = tokens(`${item.title}\n${rawContent}`);
-  const selectedCandidates = optionalCandidates(options.wikiRoot, rawTerms).slice(0, 6);
+  const selectedCandidates = optionalCandidates(wikiRoot, rawTerms).slice(0, 6);
   let selectedFiles: ContextFile[] = [...requiredFiles, ...selectedCandidates];
   let prompt = buildPrompt(
     item,
     rawFile,
     selectedFiles,
     options.workflowInstructions,
-    options.wikiRoot,
+    wikiRoot,
   );
   let totalBytes = Buffer.byteLength(prompt, "utf8");
   while (totalBytes > options.maxBytes && selectedCandidates.length > 0) {
@@ -274,7 +282,7 @@ export function buildArticleContextPack(
       rawFile,
       selectedFiles,
       options.workflowInstructions,
-      options.wikiRoot,
+      wikiRoot,
     );
     totalBytes = Buffer.byteLength(prompt, "utf8");
   }

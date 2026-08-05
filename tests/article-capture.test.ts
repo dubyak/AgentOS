@@ -182,6 +182,48 @@ describe("immutable raw article capture", () => {
     expect(captureArticle(repository, input, { vaultRoot }).state).toBe("running");
   });
 
+  it("fsyncs newly created raw directory chains", () => {
+    const { repository, vaultRoot } = temporaryRepository();
+    const synced: string[] = [];
+
+    captureArticle(repository, {
+      source_url: "https://example.com/durable-directory-chain",
+      raw_markdown: "durable directory chain",
+    }, {
+      vaultRoot,
+      syncDirectory: (path) => synced.push(path),
+    });
+
+    expect(new Set(synced)).toEqual(new Set([
+      vaultRoot,
+      join(vaultRoot, "Research"),
+      join(vaultRoot, "Research", "karpathy-llm-wiki"),
+      join(vaultRoot, "Research", "karpathy-llm-wiki", "raw"),
+    ]));
+  });
+
+  it("fsyncs raw metadata after link and cleanup before repository ingestion", () => {
+    const { repository, vaultRoot } = temporaryRepository();
+    const rawRoot = join(vaultRoot, "Research", "karpathy-llm-wiki", "raw");
+    mkdirSync(rawRoot, { recursive: true });
+    const order: string[] = [];
+    const ingest = repository.ingest.bind(repository);
+    repository.ingest = (input) => {
+      order.push("ingest");
+      return ingest(input);
+    };
+
+    captureArticle(repository, {
+      source_url: "https://example.com/durable-raw-entry",
+      raw_markdown: "durable raw entry",
+    }, {
+      vaultRoot,
+      syncDirectory: (path) => order.push(path),
+    });
+
+    expect(order).toEqual([rawRoot, rawRoot, "ingest"]);
+  });
+
   it("fails safely when a matching short hash belongs to another source ID", () => {
     const { repository, vaultRoot } = temporaryRepository();
     const sourceId = articleSourceEventId({

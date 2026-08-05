@@ -88,7 +88,7 @@ function requiredSourcePath(item: WorkItem): string {
 }
 
 export class ArticleWorkflow {
-  constructor(private readonly options: { wikiRoot: string; contextMaxBytes: number }) {}
+  constructor(private readonly options: { vaultRoot: string; wikiRoot: string; contextMaxBytes: number }) {}
 
   prepare(
     item: WorkItem,
@@ -97,6 +97,7 @@ export class ArticleWorkflow {
   ): PreparedArticleWorkflow {
     const sourcePath = requiredSourcePath(item);
     const context = buildArticleContextPack(item, {
+      vaultRoot: this.options.vaultRoot,
       wikiRoot: this.options.wikiRoot,
       runDirectory,
       maxBytes: this.options.contextMaxBytes,
@@ -205,6 +206,7 @@ export class ArticleWorkflow {
           parsed.manifest,
           { hashes: prepared.context.hashes },
           {
+            vaultRoot: this.options.vaultRoot,
             wikiRoot: this.options.wikiRoot,
             runDirectory,
             signal,

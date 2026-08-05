@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, posix, resolve, sep, win32 } from "node:path";
 
+import { trustedWikiRoot } from "../config.js";
 import type { ArticlePublicationManifest } from "./manifest.js";
 
 export interface PublishedArticleFile {
@@ -363,6 +364,7 @@ export function publishArticleManifest(
   manifest: ArticlePublicationManifest,
   context: { hashes: Readonly<Record<string, string>> },
   options: {
+    vaultRoot: string;
     wikiRoot: string;
     runDirectory: string;
     signal: AbortSignal;
@@ -372,7 +374,7 @@ export function publishArticleManifest(
 ): readonly PublishedArticleFile[] {
   const published: PublishedArticleFile[] = [];
   try {
-    const wikiRoot = requireRealDirectory(options.wikiRoot, "Wiki root");
+    const wikiRoot = trustedWikiRoot(options.vaultRoot, options.wikiRoot);
     const runRoot = requireRealDirectory(options.runDirectory, "Run directory");
     if (
       manifest.summary.includes("<!-- agentos-source:")

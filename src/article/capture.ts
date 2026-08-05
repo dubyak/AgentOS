@@ -13,7 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, posix } from "node:path";
+import { dirname, join, posix } from "node:path";
 
 import { z } from "zod";
 
@@ -202,8 +202,27 @@ function renderRawCapture(
   ].join("\n");
 }
 
-function writeCaptureOnce(path: string, content: string, sourceEventId: string): CaptureMetadata {
+function syncDirectory(path: string): void {
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!fstatSync(descriptor).isDirectory()) {
+      throw new Error("Article capture directory must be a directory");
+    }
+    fsyncSync(descriptor);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+function writeCaptureOnce(
+  path: string,
+  content: string,
+  sourceEventId: string,
+  syncDirectoryMetadata: (path: string) => void,
+): CaptureMetadata {
   const temporaryPath = `${path}.${randomUUID()}.tmp`;
+  const parent = dirname(path);
   let descriptor: number | undefined;
   try {
     descriptor = openSync(temporaryPath, "wx", 0o600);
@@ -213,17 +232,21 @@ function writeCaptureOnce(path: string, content: string, sourceEventId: string):
     descriptor = undefined;
     try {
       linkSync(temporaryPath, path);
+      syncDirectoryMetadata(parent);
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
     }
     return requireMatchingCapture(path, sourceEventId);
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
+    let removed = false;
     try {
       unlinkSync(temporaryPath);
+      removed = true;
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
     }
+    if (removed) syncDirectoryMetadata(parent);
   }
 }
 
@@ -242,17 +265,27 @@ function requireDirectoryWithoutSymlinks(path: string): void {
   if (!status.isDirectory()) throw new Error("Article capture path must contain only directories");
 }
 
-function ensureRawDirectory(vaultRoot: string): string {
+function ensureRawDirectory(
+  vaultRoot: string,
+  syncDirectoryMetadata: (path: string) => void,
+): string {
   requireDirectoryWithoutSymlinks(vaultRoot);
   let current = vaultRoot;
   for (const segment of ["Research", "karpathy-llm-wiki", "raw"]) {
+    const parent = current;
     current = join(current, segment);
+    let created = false;
     try {
       mkdirSync(current, { mode: 0o700 });
+      created = true;
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
     }
     requireDirectoryWithoutSymlinks(current);
+    if (created) {
+      syncDirectoryMetadata(current);
+      syncDirectoryMetadata(parent);
+    }
   }
   return current;
 }
@@ -260,7 +293,11 @@ function ensureRawDirectory(vaultRoot: string): string {
 export function captureArticle(
   repository: AgentRepository,
   input: unknown,
-  options: { vaultRoot: string; now?: Date },
+  options: {
+    vaultRoot: string;
+    now?: Date;
+    syncDirectory?: (path: string) => void;
+  },
 ): WorkItem {
   const parsed = articleCaptureInputSchema.parse(input);
   const normalizedUrl = parsed.source_url === undefined
@@ -269,7 +306,8 @@ export function captureArticle(
   const sourceEventId = articleSourceEventId(parsed);
   const digest = sourceEventId.slice(sourceEventId.indexOf(":") + 1);
   const shortHash = digest.slice(0, 12);
-  const rawDirectory = ensureRawDirectory(options.vaultRoot);
+  const syncDirectoryMetadata = options.syncDirectory ?? syncDirectory;
+  const rawDirectory = ensureRawDirectory(options.vaultRoot, syncDirectoryMetadata);
 
   const existingNames = readdirSync(rawDirectory)
     .filter((name) => name.endsWith(`--${shortHash}.md`));
@@ -285,6 +323,7 @@ export function captureArticle(
       rawPath,
       renderRawCapture(parsed, normalizedUrl, sourceEventId, requestedCapturedAt),
       sourceEventId,
+      syncDirectoryMetadata,
     );
   const capturedAt = metadata.capturedAt ?? requestedCapturedAt;
   const rawRelativePath = posix.join(

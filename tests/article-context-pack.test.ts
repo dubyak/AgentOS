@@ -2,6 +2,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -54,7 +55,8 @@ function articleItem(rawRelativePath: string): WorkItem {
 function createWiki(options: { relevantPages?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "agentos-article-context-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  const wikiRoot = join(root, "Research", "karpathy-llm-wiki");
+  const vaultRoot = root;
+  const wikiRoot = join(vaultRoot, "Research", "karpathy-llm-wiki");
   const runDirectory = join(root, "run");
   const rawRelativePath = "Research/karpathy-llm-wiki/raw/article--aaaaaaaaaaaa.md";
   mkdirSync(runDirectory, { recursive: true });
@@ -81,7 +83,7 @@ function createWiki(options: { relevantPages?: boolean } = {}) {
       );
     }
   }
-  return { root, wikiRoot, runDirectory, rawRelativePath };
+  return { root, vaultRoot, wikiRoot, runDirectory, rawRelativePath };
 }
 
 function build(
@@ -89,6 +91,7 @@ function build(
   overrides: Partial<Parameters<typeof buildArticleContextPack>[1]> = {},
 ) {
   return buildArticleContextPack(articleItem(fixture.rawRelativePath), {
+    vaultRoot: fixture.vaultRoot,
     wikiRoot: fixture.wikiRoot,
     runDirectory: fixture.runDirectory,
     maxBytes: 160_000,
@@ -140,6 +143,7 @@ describe("article context pack", () => {
       "C:\\temp\\article.md",
     ]) {
       expect(() => buildArticleContextPack(articleItem(rawRelativePath), {
+        vaultRoot: fixture.vaultRoot,
         wikiRoot: fixture.wikiRoot,
         runDirectory: fixture.runDirectory,
         maxBytes: 160_000,
@@ -158,6 +162,7 @@ describe("article context pack", () => {
     expect(() => buildArticleContextPack(
       articleItem(`Research/karpathy-llm-wiki/raw/${linkedName}`),
       {
+        vaultRoot: fixture.vaultRoot,
         wikiRoot: fixture.wikiRoot,
         runDirectory: fixture.runDirectory,
         maxBytes: 160_000,
@@ -174,6 +179,7 @@ describe("article context pack", () => {
       expect(() => buildArticleContextPack(
         articleItem(`Research/karpathy-llm-wiki/raw/${name}`),
         {
+          vaultRoot: fixture.vaultRoot,
           wikiRoot: fixture.wikiRoot,
           runDirectory: fixture.runDirectory,
           maxBytes: 160_000,
@@ -195,6 +201,16 @@ describe("article context pack", () => {
       "wiki/concepts/alpha.md",
       "wiki/concepts/zeta.md",
     ]);
+  });
+
+  it("rejects a wiki reached through a symlinked Research ancestor", () => {
+    const fixture = createWiki();
+    const outsideResearch = join(fixture.root, "outside-research");
+    renameSync(join(fixture.vaultRoot, "Research"), outsideResearch);
+    symlinkSync(outsideResearch, join(fixture.vaultRoot, "Research"), "dir");
+
+    expect(() => build(fixture)).toThrow(ArticleWorkflowBlockedError);
+    expect(() => readFileSync(join(fixture.runDirectory, "article-context.json"))).toThrow();
   });
 
   it("selects no more than six related candidate pages", () => {

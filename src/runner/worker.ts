@@ -192,6 +192,7 @@ export class Worker {
     this.runtimeDirectory = resolve(options.runtimeDirectory ?? defaultRuntimeDirectory);
     const articlePaths = knowledgePaths(options.article);
     this.articleWorkflow = new ArticleWorkflow({
+      vaultRoot: articlePaths.vaultRoot,
       wikiRoot: articlePaths.wikiRoot,
       contextMaxBytes: articlePaths.articleContextMaxBytes,
     });
