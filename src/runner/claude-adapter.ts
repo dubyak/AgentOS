@@ -37,18 +37,20 @@ export function claudeAuthenticationAvailable(environment: NodeJS.ProcessEnv = p
 }
 
 function processFailure(result: ProcessResult): AgentResult {
+  const nonRetryableLimit = /\b(?:usage|rate)\s+limit\b|\bquota\b|\bcredits?\s+(?:exhausted|depleted)\b|\b429\b/i
+    .test(`${result.output}\n${result.error}`);
   const diagnostics = result.lines
     .filter((line) => line.malformed)
     .map((line) => String(redactForPersistence(line.text)));
   return {
-    status: result.status,
+    status: nonRetryableLimit ? "unsupported" : result.status,
     output: result.lines
       .filter((line) => line.stream === "stdout" && !line.malformed)
       .map((line) => line.text)
       .join("\n"),
     error: result.error || undefined,
     exitCode: result.exitCode,
-    transient: result.status === "failed" || result.status === "timed_out",
+    transient: nonRetryableLimit ? false : result.status === "failed" || result.status === "timed_out",
     truncated: result.truncated,
     diagnostics,
   };

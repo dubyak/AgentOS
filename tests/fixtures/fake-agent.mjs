@@ -93,9 +93,9 @@ if (mode === "success") {
     await readStdin();
     process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"codex complete"}}\n');
   }
-} else if (mode === "probe-codex-subscription" || mode === "probe-codex-subscription-missing") {
+} else if (["probe-codex-subscription", "probe-codex-subscription-missing", "probe-codex-subscription-quota"].includes(mode)) {
   if (process.argv.includes("login") && process.argv.includes("status")) {
-    if (mode === "probe-codex-subscription") {
+    if (mode !== "probe-codex-subscription-missing") {
       process.stdout.write("Logged in using ChatGPT\n");
     } else {
       process.stderr.write("Not logged in\n");
@@ -103,6 +103,9 @@ if (mode === "success") {
     }
   } else if (process.argv.includes("--help")) {
     process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else if (mode === "probe-codex-subscription-quota") {
+    process.stderr.write("Usage limit reached for this subscription\n");
+    process.exitCode = 1;
   } else {
     await readStdin();
     const text = JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), env: {
@@ -146,9 +149,9 @@ if (mode === "success") {
     await readStdin();
     process.stdout.write('{"type":"result","result":"claude complete"}\n');
   }
-} else if (mode === "probe-claude-subscription" || mode === "probe-claude-subscription-missing") {
+} else if (["probe-claude-subscription", "probe-claude-subscription-missing", "probe-claude-subscription-quota"].includes(mode)) {
   if (process.argv.includes("auth") && process.argv.includes("status")) {
-    const loggedIn = mode === "probe-claude-subscription";
+    const loggedIn = mode !== "probe-claude-subscription-missing";
     process.stdout.write(JSON.stringify({
       loggedIn,
       authMethod: loggedIn ? "claude.ai" : "none",
@@ -157,6 +160,9 @@ if (mode === "success") {
     if (!loggedIn) process.exitCode = 1;
   } else if (process.argv.includes("--help")) {
     process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
+  } else if (mode === "probe-claude-subscription-quota") {
+    process.stderr.write("Rate limit reached; try again later\n");
+    process.exitCode = 1;
   } else {
     await readStdin();
     const text = JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), env: {

@@ -678,6 +678,23 @@ describe("CLI adapters", () => {
     });
   });
 
+  it("blocks Codex subscription work without retry when its usage limit is exhausted", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-subscription-quota"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      transient: false,
+      error: expect.stringContaining("Usage limit"),
+    });
+  });
+
   it("refuses explicit Claude API-key mode without an API key", async () => {
     const adapter = new ClaudeAdapter({
       command: process.execPath,
@@ -757,6 +774,23 @@ describe("CLI adapters", () => {
       error: expect.stringContaining("claude"),
     });
     expect(result.error).toContain("/login");
+  });
+
+  it("blocks Claude subscription work without retry when its rate limit is exhausted", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-subscription-quota"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      transient: false,
+      error: expect.stringContaining("Rate limit"),
+    });
   });
 
   it("invokes Claude with verbose stream output, no tools, no MCP, and no session persistence", async () => {
