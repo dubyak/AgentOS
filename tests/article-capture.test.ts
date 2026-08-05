@@ -58,6 +58,17 @@ describe("article capture identity", () => {
     expect(() => normalizeArticleUrl("https://user:secret@example.com/a")).toThrow("credentials");
   });
 
+  it("rejects ASCII controls and backslashes instead of preserving browser-normalized input", () => {
+    for (const value of [
+      "https://example.com/a\nb",
+      "https://example.com/a\\b",
+      "https://example.com/a?q=x\ty",
+      "https://example.com/a\u007f",
+    ]) {
+      expect(() => normalizeArticleUrl(value)).toThrow("controls or backslashes");
+    }
+  });
+
   it("uses the normalized URL for the stable source event ID", () => {
     expect(articleSourceEventId({
       source_url: "HTTPS://Example.COM:443/a?b=1#section",

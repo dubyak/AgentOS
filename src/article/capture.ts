@@ -55,6 +55,9 @@ function canonicalRawMarkdown(value: string): string {
 }
 
 function literalArticleUrlParts(value: string): LiteralArticleUrlParts {
+  if (/[\u0000-\u001f\u007f\\]/.test(value)) {
+    throw new Error("Article URL must not contain ASCII controls or backslashes");
+  }
   const match = value.match(
     /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(?:#.*)?$/s,
   );
