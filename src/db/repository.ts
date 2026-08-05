@@ -93,7 +93,7 @@ export interface FinishRunInput {
   errorSummary?: string;
   exitCode?: number;
   review?: Omit<CreateReviewInput, "runId">;
-  artifact?: CreateArtifactInput;
+  artifacts?: readonly CreateArtifactInput[];
 }
 
 export class RunAttemptNotActiveError extends Error {
@@ -477,6 +477,34 @@ export class AgentRepository {
     });
   }
 
+  recordRunEvent(
+    runId: string,
+    attemptToken: string,
+    type: string,
+    data: unknown,
+    now = new Date(),
+  ): EventRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      const eventType = this.controlValue(type, "event type");
+      return this.appendEvent(run.workItemId, run.id, eventType, data, timestamp);
+    });
+  }
+
+  recordRunArtifact(
+    runId: string,
+    attemptToken: string,
+    input: CreateArtifactInput,
+    now = new Date(),
+  ): ArtifactRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      return this.insertArtifact(run.workItemId, run.id, input, timestamp);
+    });
+  }
+
   recordProcessIdentity(
     runId: string,
     attemptToken: string,
@@ -681,8 +709,8 @@ export class AgentRepository {
         }
         this.insertReview(run.workItemId, { ...effectiveResult.review, runId }, now);
       }
-      if (effectiveResult.artifact) {
-        this.insertArtifact(run.workItemId, run.id, effectiveResult.artifact, now);
+      for (const artifact of effectiveResult.artifacts ?? []) {
+        this.insertArtifact(run.workItemId, run.id, artifact, now);
       }
       if (requeue && effectiveResult.state === "failed") {
         assertTransition(effectiveResult.state, "ready");
@@ -944,7 +972,7 @@ export class AgentRepository {
 
   listArtifacts(workItemId: string): ArtifactRecord[] {
     return this.database
-      .prepare("SELECT * FROM artifacts WHERE work_item_id = ? ORDER BY created_at, id")
+      .prepare("SELECT * FROM artifacts WHERE work_item_id = ? ORDER BY created_at, rowid")
       .all(workItemId)
       .map(mapArtifact);
   }
@@ -1093,6 +1121,22 @@ export class AgentRepository {
     return mapRun(row);
   }
 
+  private requireActiveRunAttempt(
+    runId: string,
+    attemptToken: string,
+    timestamp: string,
+  ): RunRecord {
+    const row = this.database
+      .prepare(`
+        SELECT * FROM runs
+        WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+          AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
+      `)
+      .get(runId, attemptToken, timestamp);
+    if (!row) throw new RunAttemptNotActiveError();
+    return mapRun(row);
+  }
+
   private requireReview(id: string): ReviewRecord {
     const review = this.getReview(id);
     if (!review) throw new Error(`Review not found: ${id}`);
@@ -1160,13 +1204,21 @@ export class AgentRepository {
     type: string,
     data: unknown,
     createdAt: string,
-  ): void {
+  ): EventRecord {
     const payload = z.json().parse(this.redact(data));
-    this.database
+    const result = this.database
       .prepare(`
         INSERT INTO events (work_item_id, run_id, type, data_json, created_at)
         VALUES (?, ?, ?, ?, ?)
       `)
       .run(workItemId, runId ?? null, type, JSON.stringify(payload), createdAt);
+    return {
+      id: Number(result.lastInsertRowid),
+      workItemId,
+      runId,
+      type,
+      data: payload,
+      createdAt,
+    };
   }
 }

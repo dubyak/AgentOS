@@ -407,11 +407,11 @@ export class Worker {
         artifactPath = join(runDirectory, "final.txt");
         writeFileSync(artifactPath, input.output ?? "", { encoding: "utf8", flag: "wx", mode: 0o600 });
         chmodSync(artifactPath, 0o400);
-        input.artifact = {
+        input.artifacts = [{
           kind: "agent.final_text",
           path: artifactPath,
           metadata: { label: "Final response", media_type: "text/plain" },
-        };
+        }];
       }
       const retry =
         result.status !== "completed" &&

@@ -134,7 +134,9 @@ describe("Worker", () => {
     });
     expect(statSync(expectedRunDirectory).mode & 0o777).toBe(0o700);
     expect(statSync(join(expectedRunDirectory, "home")).mode & 0o777).toBe(0o700);
-    const artifact = repo.listArtifacts(item.id)[0]!;
+    const artifacts = repo.listArtifacts(item.id);
+    expect(artifacts.map((artifact) => artifact.kind)).toEqual(["agent.final_text"]);
+    const artifact = artifacts[0]!;
     expect(artifact).toMatchObject({
       runId: run.id,
       kind: "agent.final_text",

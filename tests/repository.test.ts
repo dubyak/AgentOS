@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../src/db/database.js";
-import { AgentRepository } from "../src/db/repository.js";
+import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
 
 const slackEnvelope = {
   source: "slack",
@@ -174,6 +174,109 @@ describe("AgentRepository", () => {
         status: "completed",
       }),
     ]);
+  });
+
+  it("records a fenced workflow event and ordered completion artifacts", () => {
+    const repo = createRepository();
+    const item = repo.ingest({ ...slackEnvelope, source_event_id: "fenced-workflow-records" });
+    repo.transition(item.id, "ready");
+    const claim = repo.claimNext({ engine: "codex" })!;
+
+    const event = repo.recordRunEvent(
+      claim.run.id,
+      claim.run.attemptToken,
+      "article.context_selected",
+      { selected_paths: ["index.md"], total_bytes: 1200 },
+    );
+    repo.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "completed",
+      artifacts: [
+        { kind: "article.context", path: "/tmp/context.json" },
+        { kind: "obsidian.markdown", path: "/tmp/source.md" },
+      ],
+    });
+
+    expect(event).toMatchObject({
+      workItemId: item.id,
+      runId: claim.run.id,
+      type: "article.context_selected",
+      data: { selected_paths: ["index.md"], total_bytes: 1200 },
+    });
+    expect(repo.listArtifacts(item.id).map(({ kind, path }) => ({ kind, path }))).toEqual([
+      { kind: "article.context", path: "/tmp/context.json" },
+      { kind: "obsidian.markdown", path: "/tmp/source.md" },
+    ]);
+    expect(repo.events(item.id).map((record) => record.type)).toEqual([
+      "work.ingested",
+      "work.transitioned",
+      "run.claimed",
+      "article.context_selected",
+      "run.finished",
+      "artifact.created",
+      "artifact.created",
+    ]);
+  });
+
+  it("fences workflow events from stale attempt tokens", () => {
+    const repo = createRepository();
+    const item = repo.ingest({ ...slackEnvelope, source_event_id: "stale-workflow-event" });
+    repo.transition(item.id, "ready");
+    const claim = repo.claimNext({ engine: "codex" })!;
+
+    expect(() => repo.recordRunEvent(
+      claim.run.id,
+      "stale-token",
+      "article.context_selected",
+      { selected_paths: ["index.md"] },
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repo.events(item.id).map((record) => record.type)).not.toContain(
+      "article.context_selected",
+    );
+  });
+
+  it("records an intermediate artifact immediately and fences stale or expired attempts", () => {
+    const { repository } = createSensitiveRepositoryFixture();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "fenced-run-artifact" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-05T12:00:00.000Z");
+    const claim = repository.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt })!;
+    const recordedAt = new Date("2026-08-05T12:00:00.500Z");
+
+    const artifact = repository.recordRunArtifact(
+      claim.run.id,
+      claim.run.attemptToken,
+      {
+        kind: "article.context",
+        path: "/tmp/installation-secret.json",
+        metadata: { note: "installation-secret" },
+      },
+      recordedAt,
+    );
+
+    expect(artifact).toMatchObject({
+      workItemId: item.id,
+      runId: claim.run.id,
+      kind: "article.context",
+      path: "/tmp/[REDACTED].json",
+      metadata: { note: "[REDACTED]" },
+      createdAt: recordedAt.toISOString(),
+    });
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({ status: "claimed" });
+    expect(repository.listArtifacts(item.id)).toEqual([artifact]);
+    expect(() => repository.recordRunArtifact(
+      claim.run.id,
+      "stale-token",
+      { kind: "article.manifest", path: "/tmp/manifest.json" },
+      recordedAt,
+    )).toThrow(RunAttemptNotActiveError);
+    expect(() => repository.recordRunArtifact(
+      claim.run.id,
+      claim.run.attemptToken,
+      { kind: "article.manifest", path: "/tmp/manifest.json" },
+      new Date("2026-08-05T12:00:01.001Z"),
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listArtifacts(item.id)).toEqual([artifact]);
   });
 
   it("rolls back run completion when its review request is invalid", () => {

@@ -158,11 +158,11 @@ describe("CLI", () => {
         payload: reviewPayload,
         payloadHash: repository.reviewPayloadHash(reviewPayload),
       },
-      artifact: {
+      artifacts: [{
         kind: "markdown",
         path: "/tmp/agentos-cli-output.md",
         metadata: { label: "CLI output" },
-      },
+      }],
     });
     const review = repository.listReviews(item.id)[0]!;
     const artifact = repository.listArtifacts(item.id)[0]!;
