@@ -15,6 +15,30 @@ describe("decideSideEffect", () => {
     });
   });
 
+  it("automatically approves only personal-knowledge article publication", () => {
+    expect(decideSideEffect({
+      kind: "obsidian.publish",
+      project: "personal-knowledge",
+      workflow: "article",
+    })).toEqual({ approval: "automatic" });
+
+    expect(decideSideEffect({
+      kind: "obsidian.publish",
+      project: "shared-knowledge",
+      workflow: "article",
+    })).toEqual({ approval: "review" });
+    expect(decideSideEffect({
+      kind: "obsidian.publish",
+      project: "personal-knowledge",
+      workflow: "general",
+    })).toEqual({ approval: "review" });
+    expect(decideSideEffect({
+      kind: "filesystem.write",
+      project: "personal-knowledge",
+      workflow: "article",
+    })).toEqual({ approval: "review" });
+  });
+
   it("requires review for an unrecognized side effect", () => {
     expect(decideSideEffect({ kind: "external.unknown" })).toEqual({ approval: "review" });
   });

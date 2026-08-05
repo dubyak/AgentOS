@@ -1,0 +1,381 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, posix, resolve, sep, win32 } from "node:path";
+
+import type { ArticlePublicationManifest } from "./manifest.js";
+
+export interface PublishedArticleFile {
+  vaultRelativePath: string;
+  sha256: string;
+  bytes: number;
+  snapshotPath: string;
+  outcome: "written" | "already_current";
+}
+
+export class ArticlePublicationBlockedError extends Error {
+  constructor(message: string, readonly published: readonly PublishedArticleFile[] = []) {
+    super(message);
+    this.name = "ArticlePublicationBlockedError";
+  }
+}
+
+interface PublishedContent {
+  content: string;
+  outcome: PublishedArticleFile["outcome"];
+}
+
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+function sha256(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error instanceof Error && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function blocked(message: string): ArticlePublicationBlockedError {
+  return new ArticlePublicationBlockedError(message);
+}
+
+function validateRelativeWritePath(path: string): string {
+  if (CONTROL_CHARACTER.test(path)) throw blocked("Publication path contains a control character");
+  if (isAbsolute(path) || win32.isAbsolute(path) || path.includes("\\")) {
+    throw blocked("Publication paths must be relative POSIX paths");
+  }
+  if (path.split("/").includes("..")) throw blocked("Publication path contains traversal");
+  const normalized = posix.normalize(path);
+  if (normalized !== path) throw blocked("Publication path must use normalized POSIX form");
+  if (
+    normalized === "raw"
+    || normalized.startsWith("raw/")
+    || normalized === "log.md"
+    || normalized === "Research/articles"
+    || normalized.startsWith("Research/articles/")
+  ) {
+    throw blocked(`Publication path is reserved: ${path}`);
+  }
+  if (
+    normalized !== "index.md"
+    && normalized !== "wiki/overview.md"
+    && !(normalized.startsWith("wiki/") && normalized.endsWith(".md"))
+  ) {
+    throw blocked(`Publication path is not allowed: ${path}`);
+  }
+  return normalized;
+}
+
+function requireRealDirectory(path: string, label: string): string {
+  try {
+    const status = lstatSync(path);
+    if (status.isSymbolicLink()) throw blocked(`${label} must not be a symlink`);
+    if (!status.isDirectory()) throw blocked(`${label} must be a directory`);
+    return realpathSync(path);
+  } catch (error) {
+    if (error instanceof ArticlePublicationBlockedError) throw error;
+    throw blocked(`${label} is missing or unavailable`);
+  }
+}
+
+function isBeneath(root: string, path: string): boolean {
+  return path.startsWith(`${root}${sep}`);
+}
+
+function destinationPath(root: string, relativePath: string): string {
+  const destination = resolve(root, ...relativePath.split("/"));
+  if (!isBeneath(root, destination)) throw blocked("Publication destination escapes the wiki root");
+  return destination;
+}
+
+function requireSafeDirectory(path: string, root: string): void {
+  const status = lstatSync(path);
+  if (status.isSymbolicLink()) throw blocked("Publication directory must not be a symlink");
+  if (!status.isDirectory()) throw blocked("Publication parent must be a directory");
+  const real = realpathSync(path);
+  if (real !== root && !isBeneath(root, real)) {
+    throw blocked("Publication directory escapes the wiki root");
+  }
+}
+
+function ensureSafeParent(root: string, relativePath: string): string {
+  const components = posix.dirname(relativePath).split("/").filter((part) => part !== ".");
+  let current = root;
+  for (const component of components) {
+    current = join(current, component);
+    try {
+      requireSafeDirectory(current, root);
+    } catch (error) {
+      if (!(error instanceof Error) || errorCode(error) !== "ENOENT") {
+        if (error instanceof ArticlePublicationBlockedError) throw error;
+      }
+      try {
+        mkdirSync(current, { mode: 0o700 });
+      } catch (mkdirError) {
+        if (errorCode(mkdirError) !== "EEXIST") {
+          throw blocked("Publication parent directory could not be created");
+        }
+      }
+      try {
+        requireSafeDirectory(current, root);
+      } catch (directoryError) {
+        if (directoryError instanceof ArticlePublicationBlockedError) throw directoryError;
+        throw blocked("Publication parent directory is unavailable");
+      }
+    }
+  }
+  return dirname(destinationPath(root, relativePath));
+}
+
+function readRegularFile(path: string, label: string): string | undefined {
+  let descriptor: number | undefined;
+  try {
+    const status = lstatSync(path);
+    if (status.isSymbolicLink()) throw blocked(`${label} must not be a symlink`);
+    if (!status.isFile()) throw blocked(`${label} must be a regular file`);
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!fstatSync(descriptor).isFile()) throw blocked(`${label} must be a regular file`);
+    return readFileSync(descriptor, "utf8");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    if (errorCode(error) === "ELOOP") throw blocked(`${label} must not be a symlink`);
+    if (error instanceof ArticlePublicationBlockedError) throw error;
+    throw blocked(`${label} is unavailable`);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+function fsyncDirectory(path: string): void {
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!fstatSync(descriptor).isDirectory()) throw blocked("Publication parent is not a directory");
+    fsyncSync(descriptor);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+function writeAtomic(
+  destination: string,
+  parent: string,
+  content: string,
+  expectedLiveHash: string | null,
+): void {
+  const temporaryPath = join(parent, `.${posix.basename(destination)}.agentos-${randomUUID()}.tmp`);
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(
+      temporaryPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
+    writeFileSync(descriptor, content, "utf8");
+    fsyncSync(descriptor);
+    closeSync(descriptor);
+    descriptor = undefined;
+
+    const live = readRegularFile(destination, "Publication destination");
+    if (expectedLiveHash === null) {
+      if (live !== undefined) throw blocked("New publication destination appeared before commit");
+    } else if (live === undefined || sha256(live) !== expectedLiveHash) {
+      throw blocked("Publication destination changed before commit");
+    }
+
+    renameSync(temporaryPath, destination);
+    fsyncDirectory(parent);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+    rmSync(temporaryPath, { force: true });
+  }
+}
+
+function publishWrite(
+  write: ArticlePublicationManifest["writes"][number],
+  context: { hashes: Readonly<Record<string, string>> },
+  wikiRoot: string,
+): PublishedContent {
+  const parent = ensureSafeParent(wikiRoot, write.path);
+  const destination = destinationPath(wikiRoot, write.path);
+  const current = readRegularFile(destination, "Publication destination");
+  const desiredHash = sha256(write.content);
+  if (current !== undefined && sha256(current) === desiredHash) {
+    return { content: current, outcome: "already_current" };
+  }
+
+  if (current === undefined) {
+    if (write.expected_sha256 !== null) {
+      throw blocked("Replacement publication destination is missing");
+    }
+    writeAtomic(destination, parent, write.content, null);
+    return { content: write.content, outcome: "written" };
+  }
+
+  if (write.expected_sha256 === null) {
+    throw blocked("New publication destination already exists");
+  }
+  const stagedHash = context.hashes[write.path];
+  const currentHash = sha256(current);
+  if (stagedHash === undefined || stagedHash !== write.expected_sha256 || currentHash !== stagedHash) {
+    throw blocked("Publication destination does not match the staged expected hash");
+  }
+  writeAtomic(destination, parent, write.content, currentHash);
+  return { content: write.content, outcome: "written" };
+}
+
+function logBlock(manifest: ArticlePublicationManifest, existing: string): string {
+  const separator = existing.length === 0
+    ? ""
+    : existing.endsWith("\n\n")
+      ? ""
+      : existing.endsWith("\n")
+        ? "\n"
+        : "\n\n";
+  const date = new Date().toISOString().slice(0, 10);
+  const title = manifest.summary.replace(/\s+/g, " ").trim();
+  return [
+    `${separator}## [${date}] ingest | ${title}`,
+    "",
+    manifest.log_entry,
+    "",
+    `<!-- agentos-source:${manifest.source_event_id} -->`,
+    "",
+  ].join("\n");
+}
+
+function publishLog(manifest: ArticlePublicationManifest, wikiRoot: string): PublishedContent {
+  const path = join(wikiRoot, "log.md");
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(
+      path,
+      constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+      0o600,
+    );
+    if (!fstatSync(descriptor).isFile()) throw blocked("Article log must be a regular file");
+    const existing = readFileSync(descriptor, "utf8");
+    const marker = `<!-- agentos-source:${manifest.source_event_id} -->`;
+    if (existing.includes(marker)) {
+      return { content: existing, outcome: "already_current" };
+    }
+    const appended = logBlock(manifest, existing);
+    writeFileSync(descriptor, appended, "utf8");
+    fsyncSync(descriptor);
+    fsyncDirectory(wikiRoot);
+    return { content: `${existing}${appended}`, outcome: "written" };
+  } catch (error) {
+    if (errorCode(error) === "ELOOP") throw blocked("Article log must not be a symlink");
+    if (error instanceof ArticlePublicationBlockedError) throw error;
+    throw blocked("Article log is unavailable");
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+function snapshotContent(
+  runDirectory: string,
+  relativePath: string,
+  content: string,
+): string {
+  const snapshotPath = join(runDirectory, "published", ...relativePath.split("/"));
+  mkdirSync(dirname(snapshotPath), { recursive: true, mode: 0o700 });
+  const existing = readRegularFile(snapshotPath, "Published snapshot");
+  if (existing !== undefined) {
+    if (existing !== content) throw blocked("Published snapshot already exists with different content");
+    chmodSync(snapshotPath, 0o400);
+    return snapshotPath;
+  }
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(
+      snapshotPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o400,
+    );
+    writeFileSync(descriptor, content, "utf8");
+    fsyncSync(descriptor);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+  chmodSync(snapshotPath, 0o400);
+  return snapshotPath;
+}
+
+function asBlocked(error: unknown, published: readonly PublishedArticleFile[]): ArticlePublicationBlockedError {
+  const message = error instanceof Error ? error.message : "Article publication failed";
+  return new ArticlePublicationBlockedError(message, [...published]);
+}
+
+export function publishArticleManifest(
+  manifest: ArticlePublicationManifest,
+  context: { hashes: Readonly<Record<string, string>> },
+  options: {
+    wikiRoot: string;
+    runDirectory: string;
+    signal: AbortSignal;
+    onEvent(type: string, data: unknown): void;
+    onPublished(file: PublishedArticleFile): void;
+  },
+): readonly PublishedArticleFile[] {
+  const published: PublishedArticleFile[] = [];
+  try {
+    const wikiRoot = requireRealDirectory(options.wikiRoot, "Wiki root");
+    requireRealDirectory(options.runDirectory, "Run directory");
+    const paths = manifest.writes.map((write) => validateRelativeWritePath(write.path));
+    if (new Set(paths).size !== paths.length) throw blocked("Publication paths must be unique");
+    const writes = manifest.writes.map((write, index) => ({ ...write, path: paths[index]! }));
+
+    options.onEvent("obsidian.publish_started", {
+      source_event_id: manifest.source_event_id,
+      file_count: writes.length + 1,
+    });
+
+    const record = (
+      relativePath: string,
+      result: PublishedContent,
+    ): void => {
+      const file: PublishedArticleFile = {
+        vaultRelativePath: relativePath,
+        sha256: sha256(result.content),
+        bytes: Buffer.byteLength(result.content, "utf8"),
+        snapshotPath: snapshotContent(options.runDirectory, relativePath, result.content),
+        outcome: result.outcome,
+      };
+      published.push(file);
+      options.onPublished(file);
+      options.onEvent("obsidian.file_published", {
+        source_event_id: manifest.source_event_id,
+        vault_relative_path: file.vaultRelativePath,
+        sha256: file.sha256,
+        bytes: file.bytes,
+        outcome: file.outcome,
+      });
+    };
+
+    for (const write of writes) {
+      if (options.signal.aborted) throw blocked("Article publication was aborted");
+      record(write.path, publishWrite(write, context, wikiRoot));
+    }
+    if (options.signal.aborted) throw blocked("Article publication was aborted");
+    record("log.md", publishLog(manifest, wikiRoot));
+    return published;
+  } catch (error) {
+    throw asBlocked(error, published);
+  }
+}

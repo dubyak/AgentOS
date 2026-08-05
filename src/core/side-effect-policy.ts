@@ -16,5 +16,13 @@ export function decideSideEffect(action: SideEffectAction): SideEffectDecision {
     return { approval: "automatic" };
   }
 
+  if (
+    action.kind === "obsidian.publish"
+    && action.project === "personal-knowledge"
+    && action.workflow === "article"
+  ) {
+    return { approval: "automatic" };
+  }
+
   return { approval: "review" };
 }
