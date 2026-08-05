@@ -90,13 +90,13 @@ describe("Kanban UI view models", () => {
     }));
     const events = new Map(items.map((workItem) => [workItem.id, []]));
 
-    expect(viewModels.queueItems(items, events, "attention").map((entry) => entry.state)).toEqual([
+    expect(viewModels.queueItems(items, events, "attention").map((entry: { state: string }) => entry.state)).toEqual([
       "failed", "blocked", "needs_review", "inbox",
     ]);
-    expect(viewModels.queueItems(items, events, "blocked").map((entry) => entry.state)).toEqual([
+    expect(viewModels.queueItems(items, events, "blocked").map((entry: { state: string }) => entry.state)).toEqual([
       "failed", "blocked",
     ]);
-    expect(viewModels.queueItems(items, events, "running").map((entry) => entry.state)).toEqual(["running"]);
+    expect(viewModels.queueItems(items, events, "running").map((entry: { state: string }) => entry.state)).toEqual(["running"]);
   });
 
   it("translates a review-bound run into a five-stage execution rail", () => {
