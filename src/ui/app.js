@@ -1,13 +1,14 @@
 import {
+  ACTIVE_STATES,
+  HISTORY_STATES,
   STATE_LABELS,
   cardViewModel,
   detailViewModel,
+  executionRailViewModel,
   handleDetailKeydown,
+  queueItems,
 } from "./view-model.js";
 
-const STATES = [
-  "inbox", "ready", "running", "needs_review", "blocked", "failed", "cancelled", "completed",
-];
 const REFRESH_INTERVAL_MS = 5_000;
 
 const state = {
@@ -17,6 +18,7 @@ const state = {
   csrfToken: undefined,
   csrfExpiresAt: undefined,
   accessKey: undefined,
+  queueFilter: "attention",
 };
 
 const boardStatus = document.querySelector("#board-status");
@@ -29,6 +31,8 @@ const sessionSecret = document.querySelector("#session-secret");
 const newWorkDialog = document.querySelector("#new-work-dialog");
 const workflowFilter = document.querySelector("#workflow-filter");
 const sourceFilter = document.querySelector("#source-filter");
+const queueList = document.querySelector("#queue-list");
+const historyGroups = document.querySelector("#history-groups");
 
 function formatTime(value) {
   const date = new Date(value);
@@ -63,6 +67,7 @@ function createCard(item) {
   card.type = "button";
   card.className = "run-card";
   card.dataset.id = view.id;
+  card.dataset.workId = view.id;
   card.dataset.state = view.state;
   card.setAttribute("aria-label", `Open ${view.title}, ${view.stateLabel}`);
 
@@ -70,11 +75,53 @@ function createCard(item) {
   meta.className = "card-meta";
   meta.append(textElement("span", "card-stamp", view.source), textElement("time", "card-time", view.age));
   const title = textElement("h3", "", view.title);
+  const context = textElement("span", "card-context", [view.workflow, view.engine].filter(Boolean).join(" · "));
+  const latest = textElement("span", "card-latest", view.attentionReason || view.latestEvent);
   const attemptsRow = document.createElement("span");
   attemptsRow.className = "attempt-strip";
   attemptsRow.append(textElement("span", "attempt-label", view.attemptLabel), createAttemptTicks(view.attemptCount));
-  card.append(meta, title, attemptsRow);
+  card.append(meta, title, context, latest, attemptsRow);
   return card;
+}
+
+function createQueueItem(view) {
+  const item = document.createElement("button");
+  item.type = "button";
+  item.className = "queue-item";
+  item.dataset.id = view.id;
+  item.dataset.workId = view.id;
+  item.dataset.state = view.state;
+  item.setAttribute("aria-label", `Open ${view.title}, ${view.stateLabel}`);
+
+  const heading = document.createElement("span");
+  heading.className = "queue-item-heading";
+  heading.append(
+    textElement("span", "queue-state", view.attentionReason || view.stateLabel),
+    textElement("time", "card-time", view.age),
+  );
+  item.append(
+    heading,
+    textElement("strong", "queue-title", view.title),
+    textElement("span", "queue-context", [view.source, view.workflow, view.engine].filter(Boolean).join(" · ")),
+    textElement("span", "queue-latest", view.latestEvent),
+  );
+  return item;
+}
+
+function createHistoryItem(item) {
+  const view = cardViewModel(item, state.eventsByItem.get(item.id) ?? []);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "history-item";
+  button.dataset.id = view.id;
+  button.dataset.workId = view.id;
+  button.dataset.state = view.state;
+  button.setAttribute("aria-label", `Open ${view.title}, ${view.stateLabel}`);
+  button.append(
+    textElement("span", "history-title", view.title),
+    textElement("span", "history-meta", `${view.source} · ${view.age}`),
+  );
+  return button;
 }
 
 function selectedItems() {
@@ -86,8 +133,8 @@ function selectedItems() {
 
 function renderBoard() {
   const visible = selectedItems();
-  for (const workState of STATES) {
-    const lane = document.querySelector(`[data-state="${workState}"]`);
+  for (const workState of ACTIVE_STATES) {
+    const lane = document.querySelector(`.lane[data-state="${workState}"]`);
     const container = lane.querySelector(".lane-items");
     const items = visible.filter((item) => item.state === workState);
     container.replaceChildren();
@@ -100,9 +147,48 @@ function renderBoard() {
     count.textContent = String(items.length);
     count.setAttribute("aria-label", `${items.length} ${items.length === 1 ? "item" : "items"}`);
   }
+  renderQueue(visible);
+  renderHistory(visible);
   const attentionStates = new Set(["inbox", "needs_review", "blocked", "failed"]);
   document.querySelector("#attention-count").textContent = String(state.items.filter((item) => attentionStates.has(item.state)).length);
   boardStatus.textContent = `${visible.length} of ${state.items.length} work items shown`;
+}
+
+function renderQueue(visible) {
+  const views = queueItems(visible, state.eventsByItem, state.queueFilter);
+  queueList.replaceChildren();
+  if (views.length === 0) queueList.append(textElement("p", "queue-empty", "Nothing needs you here."));
+  else queueList.append(...views.map(createQueueItem));
+
+  const filters = ["attention", "needs_review", "running", "blocked", "all"];
+  for (const filter of filters) {
+    const button = document.querySelector(`[data-queue-filter="${filter}"]`);
+    button.setAttribute("aria-pressed", String(filter === state.queueFilter));
+    document.querySelector(`[data-queue-count="${filter}"]`).textContent = String(
+      queueItems(visible, state.eventsByItem, filter).length,
+    );
+  }
+}
+
+function renderHistory(visible) {
+  const history = visible.filter((item) => HISTORY_STATES.includes(item.state));
+  historyGroups.replaceChildren();
+  for (const workState of HISTORY_STATES) {
+    const group = document.createElement("section");
+    group.className = "history-group";
+    group.dataset.historyState = workState;
+    const items = history.filter((item) => item.state === workState);
+    const heading = document.createElement("header");
+    heading.append(
+      textElement("h3", "", STATE_LABELS[workState]),
+      textElement("span", "history-group-count", String(items.length)),
+    );
+    group.append(heading);
+    if (items.length === 0) group.append(textElement("p", "history-empty", "None"));
+    else group.append(...items.map(createHistoryItem));
+    historyGroups.append(group);
+  }
+  document.querySelector("#history-count").textContent = String(history.length);
 }
 
 function setFilterOptions(select, values, allLabel) {
@@ -250,10 +336,11 @@ function renderDetail(detail, events) {
 
   const facts = document.createElement("div");
   facts.className = "detail-facts";
+  const latestEngine = view.runs.at(-1)?.engine;
   facts.append(
     detailFact("Source", detail.source),
     detailFact("Workflow", detail.workflow.replaceAll("_", " ")),
-    detailFact("Engine", detail.requested_engine),
+    detailFact("Engine", detail.requested_engine || latestEngine),
     detailFact("Updated", formatTime(detail.updated_at)),
   );
   if (detail.source_url) {
@@ -266,7 +353,20 @@ function renderDetail(detail, events) {
   }
   detailContent.append(facts);
 
+  const execution = detailSection("Execution");
+  execution.classList.add("execution-section");
+  const rail = document.createElement("ol");
+  rail.className = "execution-rail";
+  for (const stage of executionRailViewModel(detail, events)) {
+    const step = textElement("li", "execution-stage", stage.label);
+    step.dataset.status = stage.status;
+    rail.append(step);
+  }
+  execution.append(rail);
+  detailContent.append(execution);
+
   const actions = detailSection("Available actions");
+  actions.classList.add("action-section");
   const actionList = document.createElement("div");
   actionList.className = "detail-actions";
   for (const action of view.actions) {
@@ -288,7 +388,6 @@ function renderDetail(detail, events) {
   const payloadSection = detailSection("Instructions");
   const payload = textElement("pre", "payload", JSON.stringify(detail.payload, null, 2));
   payloadSection.append(payload);
-  detailContent.append(payloadSection);
 
   const runsSection = detailSection(view.sections.runs);
   const runsList = document.createElement("div");
@@ -305,7 +404,6 @@ function renderDetail(detail, events) {
   }
   if (view.empty.runs) runsList.append(textElement("p", "empty-lane", view.empty.runs));
   runsSection.append(runsList);
-  detailContent.append(runsSection);
 
   const outputSection = detailSection(view.sections.outputs);
   for (const output of view.outputs) {
@@ -318,7 +416,6 @@ function renderDetail(detail, events) {
     outputSection.append(record);
   }
   if (view.empty.outputs) outputSection.append(textElement("p", "empty-lane", view.empty.outputs));
-  detailContent.append(outputSection);
 
   const reviewsSection = detailSection(view.sections.reviews);
   const reviewsList = document.createElement("div");
@@ -336,7 +433,6 @@ function renderDetail(detail, events) {
   }
   if (view.empty.reviews) reviewsList.append(textElement("p", "empty-lane", view.empty.reviews));
   reviewsSection.append(reviewsList);
-  detailContent.append(reviewsSection);
 
   const artifactsSection = detailSection(view.sections.artifacts);
   const artifactList = document.createElement("ul");
@@ -358,7 +454,7 @@ function renderDetail(detail, events) {
   }
   if (view.empty.artifacts) artifactList.append(textElement("li", "empty-lane", view.empty.artifacts));
   artifactsSection.append(artifactList);
-  detailContent.append(artifactsSection);
+  detailContent.append(outputSection, artifactsSection, payloadSection, runsSection, reviewsSection);
 
   const timelineSection = detailSection("Event timeline");
   const timeline = document.createElement("ol");
@@ -409,11 +505,11 @@ function closeDetail() {
   document.querySelector(".topbar").inert = false;
   const selectedId = state.selectedId;
   state.selectedId = undefined;
-  document.querySelector(`.run-card[data-id="${CSS.escape(selectedId ?? "")}"]`)?.focus();
+  document.querySelector(`[data-work-id="${CSS.escape(selectedId ?? "")}"]`)?.focus();
 }
 
-document.querySelector("#board").addEventListener("click", (event) => {
-  const card = event.target.closest(".run-card");
+document.querySelector("#workbench").addEventListener("click", (event) => {
+  const card = event.target.closest("[data-work-id]");
   if (card) void openDetail(card.dataset.id);
 });
 
@@ -473,6 +569,12 @@ drawerScrim.addEventListener("click", closeDetail);
 document.addEventListener("keydown", (event) => handleDetailKeydown(event, !detailDrawer.hidden, closeDetail));
 workflowFilter.addEventListener("change", renderBoard);
 sourceFilter.addEventListener("change", renderBoard);
+document.querySelector(".queue-tabs").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-queue-filter]");
+  if (!button) return;
+  state.queueFilter = button.dataset.queueFilter;
+  renderBoard();
+});
 
 async function activateSession() {
   const accessKey = sessionSecret.value;
@@ -482,6 +584,7 @@ async function activateSession() {
   state.csrfExpiresAt = undefined;
   try {
     await Promise.all([bootstrapCsrf(), loadBoard()]);
+    document.querySelector(".connection").open = false;
   } catch (error) {
     if (state.accessKey === accessKey) state.accessKey = undefined;
     throw error;

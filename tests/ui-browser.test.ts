@@ -125,6 +125,12 @@ describe("operational Kanban browser", () => {
     await page.press("#session-secret", "Enter");
     await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
 
+    await expect(page.locator(".lane").count()).resolves.toBe(4);
+    await expect(page.locator(`.queue-item[data-id="${reviewItemId}"]`).count()).resolves.toBe(1);
+    await expect(page.locator(`.queue-item[data-id="${completedItemId}"]`).count()).resolves.toBe(0);
+    await expect(page.locator(`.history-item[data-id="${completedItemId}"]`).count()).resolves.toBe(1);
+    await expect(page.getByRole("button", { name: "Attention" }).getAttribute("aria-pressed")).resolves.toBe("true");
+
     const reviewCard = page.locator(`.run-card[data-id="${reviewItemId}"]`);
     await expect(reviewCard.locator("h3").textContent()).resolves.toBe("Review persisted browser output");
     await expect(reviewCard.locator(".card-stamp").textContent()).resolves.toBe("slack");
@@ -133,14 +139,25 @@ describe("operational Kanban browser", () => {
     await reviewCard.click();
     await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent !== "Loading…");
     expect(await page.locator("#detail-content .detail-section > h3").allTextContents()).toEqual([
+      "Execution",
       "Available actions",
+      "Output",
+      "Artifacts",
       "Instructions",
       "Runs",
-      "Output",
       "Reviews",
-      "Artifacts",
       "Event timeline",
     ]);
+    expect(await page.locator(".execution-stage").allTextContents()).toEqual([
+      "Captured",
+      "Planned",
+      "Running",
+      "Human review",
+      "Published",
+    ]);
+    await expect(page.locator('.execution-stage[data-status="current"]').textContent()).resolves.toBe("Human review");
+    const engineFact = page.locator(".detail-fact").filter({ hasText: "Engine" });
+    await expect(engineFact.locator(".detail-value").textContent()).resolves.toBe("codex");
     await expect(page.locator(".output").last().textContent()).resolves.toBe("Actual persisted browser output");
     await expect(page.locator(".review-payload").textContent()).resolves.toContain('"summary": "Publish browser output"');
     await expect(page.locator(".review-status").textContent()).resolves.toBe("pending");
@@ -166,7 +183,7 @@ describe("operational Kanban browser", () => {
     await expect(page.locator("#detail-drawer").getAttribute("hidden")).resolves.not.toBeNull();
     expect(await page.evaluate(() => document.activeElement?.getAttribute("data-id"))).toBe(reviewItemId);
 
-    await page.locator(`.run-card[data-id="${completedItemId}"]`).click();
+    await page.locator(`.history-item[data-id="${completedItemId}"]`).click();
     await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Completed browser work");
     await expect(page.locator(".detail-actions button").count()).resolves.toBe(0);
     await expect(page.locator(".detail-actions").textContent()).resolves.toContain("No actions are valid in this state.");
@@ -202,7 +219,7 @@ describe("operational Kanban browser", () => {
     expect(bootstrap.csrfToken).not.toBe("initial-browser-csrf");
     expect(bootstrap.expiresAt).toBeGreaterThan(Date.now());
     await page.waitForFunction(
-      (id) => document.querySelector(`.run-card[data-id="${id}"]`)?.getAttribute("data-state") === "completed",
+      (id) => document.querySelector(`.history-item[data-id="${id}"]`)?.getAttribute("data-state") === "completed",
       reviewItemId,
     );
     await page.close();
@@ -219,7 +236,7 @@ describe("operational Kanban browser", () => {
     await page.goto(origin);
     await page.fill("#session-secret", "browser-install-secret");
     await page.press("#session-secret", "Enter");
-    await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
+    await page.waitForFunction(() => document.querySelector("#board-status")?.textContent?.includes("work items shown"));
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
       document.dispatchEvent(new Event("visibilitychange"));

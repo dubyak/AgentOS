@@ -23,10 +23,13 @@
           <span id="attention-count">0</span>
           <span>need attention</span>
         </p>
-        <div class="session-key">
-          <label for="session-secret">Local access key</label>
-          <input id="session-secret" name="session-secret" type="password" autocomplete="off" spellcheck="false">
-        </div>
+        <details class="connection" open>
+          <summary>Connection</summary>
+          <div class="session-key">
+            <label for="session-secret">Local access key</label>
+            <input id="session-secret" name="session-secret" type="password" autocomplete="off" spellcheck="false">
+          </div>
+        </details>
         <button class="primary-action" id="open-new-work" type="button">New work</button>
       </div>
     </header>
@@ -42,40 +45,56 @@
         </div>
       </section>
 
-      <section class="board" id="board" aria-label="Work items by state">
-        <section class="lane" data-state="inbox" aria-labelledby="inbox-heading">
-          <header class="lane-heading"><h2 id="inbox-heading">Inbox</h2><span class="lane-count" aria-label="0 items">0</span></header>
-          <div class="lane-items" data-items="inbox"></div>
+      <div class="workbench" id="workbench">
+        <aside class="queue-panel" aria-labelledby="queue-heading">
+          <header class="panel-heading">
+            <div><p class="kicker">Human loop</p><h2 id="queue-heading">Work queue</h2></div>
+          </header>
+          <nav class="queue-tabs" aria-label="Work queue views">
+            <button type="button" data-queue-filter="attention" aria-label="Attention" aria-pressed="true">Attention <span data-queue-count="attention">0</span></button>
+            <button type="button" data-queue-filter="needs_review" aria-label="Needs review" aria-pressed="false">Review <span data-queue-count="needs_review">0</span></button>
+            <button type="button" data-queue-filter="running" aria-label="Running" aria-pressed="false">Running <span data-queue-count="running">0</span></button>
+            <button type="button" data-queue-filter="blocked" aria-label="Blocked" aria-pressed="false">Blocked <span data-queue-count="blocked">0</span></button>
+            <button type="button" data-queue-filter="all" aria-label="All work" aria-pressed="false">All <span data-queue-count="all">0</span></button>
+          </nav>
+          <div class="queue-list" id="queue-list"></div>
+        </aside>
+
+        <section class="board-region" aria-labelledby="active-board-heading">
+          <header class="panel-heading board-heading">
+            <div><p class="kicker">System flow</p><h2 id="active-board-heading">Active board</h2></div>
+            <p>Only work that can still move forward</p>
+          </header>
+          <section class="board" id="board" aria-label="Active work items by state">
+            <section class="lane" data-state="inbox" aria-labelledby="inbox-heading">
+              <header class="lane-heading"><h2 id="inbox-heading">Inbox</h2><span class="lane-count" aria-label="0 items">0</span></header>
+              <div class="lane-items" data-items="inbox"></div>
+            </section>
+            <section class="lane" data-state="ready" aria-labelledby="ready-heading">
+              <header class="lane-heading"><h2 id="ready-heading">Ready</h2><span class="lane-count" aria-label="0 items">0</span></header>
+              <div class="lane-items" data-items="ready"></div>
+            </section>
+            <section class="lane" data-state="running" aria-labelledby="running-heading">
+              <header class="lane-heading"><h2 id="running-heading">Running</h2><span class="lane-count" aria-label="0 items">0</span></header>
+              <div class="lane-items" data-items="running"></div>
+            </section>
+            <section class="lane" data-state="needs_review" aria-labelledby="needs-review-heading">
+              <header class="lane-heading"><h2 id="needs-review-heading">Needs review</h2><span class="lane-count" aria-label="0 items">0</span></header>
+              <div class="lane-items" data-items="needs_review"></div>
+            </section>
+          </section>
+
+          <details class="history-region" open>
+            <summary><span>History &amp; exceptions</span><span id="history-count">0</span></summary>
+            <div class="history-groups" id="history-groups">
+              <section class="history-group"><header><h3>Blocked</h3><span class="history-group-count">0</span></header></section>
+              <section class="history-group"><header><h3>Failed</h3><span class="history-group-count">0</span></header></section>
+              <section class="history-group"><header><h3>Completed</h3><span class="history-group-count">0</span></header></section>
+              <section class="history-group"><header><h3>Cancelled</h3><span class="history-group-count">0</span></header></section>
+            </div>
+          </details>
         </section>
-        <section class="lane" data-state="ready" aria-labelledby="ready-heading">
-          <header class="lane-heading"><h2 id="ready-heading">Ready</h2><span class="lane-count" aria-label="0 items">0</span></header>
-          <div class="lane-items" data-items="ready"></div>
-        </section>
-        <section class="lane" data-state="running" aria-labelledby="running-heading">
-          <header class="lane-heading"><h2 id="running-heading">Running</h2><span class="lane-count" aria-label="0 items">0</span></header>
-          <div class="lane-items" data-items="running"></div>
-        </section>
-        <section class="lane" data-state="needs_review" aria-labelledby="needs-review-heading">
-          <header class="lane-heading"><h2 id="needs-review-heading">Needs review</h2><span class="lane-count" aria-label="0 items">0</span></header>
-          <div class="lane-items" data-items="needs_review"></div>
-        </section>
-        <section class="lane" data-state="blocked" aria-labelledby="blocked-heading">
-          <header class="lane-heading"><h2 id="blocked-heading">Blocked</h2><span class="lane-count" aria-label="0 items">0</span></header>
-          <div class="lane-items" data-items="blocked"></div>
-        </section>
-        <section class="lane" data-state="failed" aria-labelledby="failed-heading">
-          <header class="lane-heading"><h2 id="failed-heading">Failed</h2><span class="lane-count" aria-label="0 items">0</span></header>
-          <div class="lane-items" data-items="failed"></div>
-        </section>
-        <section class="lane" data-state="cancelled" aria-labelledby="cancelled-heading">
-          <header class="lane-heading"><h2 id="cancelled-heading">Cancelled</h2><span class="lane-count" aria-label="0 items">0</span></header>
-          <div class="lane-items" data-items="cancelled"></div>
-        </section>
-        <section class="lane" data-state="completed" aria-labelledby="completed-heading">
-          <header class="lane-heading"><h2 id="completed-heading">Completed</h2><span class="lane-count" aria-label="0 items">0</span></header>
-          <div class="lane-items" data-items="completed"></div>
-        </section>
-      </section>
+      </div>
     </main>
 
     <dialog id="new-work-dialog" aria-labelledby="new-work-heading">

@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
 // @ts-expect-error Browser JavaScript is intentionally shipped without a TypeScript build step.
-import { cardViewModel, detailViewModel, handleDetailKeydown } from "../src/ui/view-model.js";
+import * as viewModels from "../src/ui/view-model.js";
+
+const { cardViewModel, detailViewModel, handleDetailKeydown } = viewModels;
 
 const item = {
   id: "work-1",
@@ -53,21 +55,67 @@ const detail = {
 describe("Kanban UI view models", () => {
   it("renders card provenance and actual run-attempt progress", () => {
     const view = cardViewModel(item, [
-      { type: "work.ingested" },
-      { type: "run.claimed" },
-      { type: "run.claimed" },
+      { type: "work.ingested", data: {}, createdAt: "2026-08-04T12:00:00.000Z" },
+      { type: "run.claimed", data: { engine: "codex" }, createdAt: "2026-08-04T12:01:00.000Z" },
+      { type: "run.claimed", data: { engine: "claude" }, createdAt: "2026-08-04T12:03:00.000Z" },
+      { type: "review.requested", data: {}, createdAt: "2026-08-04T12:05:00.000Z" },
     ], Date.parse("2026-08-04T12:10:00.000Z"));
 
     expect(view).toEqual({
       id: "work-1",
       title: "Recover the launch draft",
       source: "slack",
+      workflow: "slack task",
       state: "needs_review",
       stateLabel: "Needs review",
       age: "5m",
       attemptCount: 2,
       attemptLabel: "Run 2",
+      engine: "claude",
+      latestEvent: "Review requested",
+      attentionReason: "Review required",
     });
+  });
+
+  it("builds actionable queue views instead of mixing terminal work into attention", () => {
+    expect(viewModels.queueItems).toBeTypeOf("function");
+    if (typeof viewModels.queueItems !== "function") return;
+    const states = ["inbox", "ready", "running", "needs_review", "blocked", "failed", "cancelled", "completed"];
+    const items = states.map((state, index) => ({
+      ...item,
+      id: `work-${index}`,
+      title: state,
+      state,
+      updated_at: `2026-08-04T12:0${index}:00.000Z`,
+    }));
+    const events = new Map(items.map((workItem) => [workItem.id, []]));
+
+    expect(viewModels.queueItems(items, events, "attention").map((entry: { state: string }) => entry.state)).toEqual([
+      "failed", "blocked", "needs_review", "inbox",
+    ]);
+    expect(viewModels.queueItems(items, events, "blocked").map((entry: { state: string }) => entry.state)).toEqual([
+      "failed", "blocked",
+    ]);
+    expect(viewModels.queueItems(items, events, "running").map((entry: { state: string }) => entry.state)).toEqual(["running"]);
+  });
+
+  it("translates a review-bound run into a five-stage execution rail", () => {
+    expect(viewModels.executionRailViewModel).toBeTypeOf("function");
+    if (typeof viewModels.executionRailViewModel !== "function") return;
+
+    expect(viewModels.executionRailViewModel(detail, [
+      { type: "work.ingested" },
+      { type: "work.transitioned", data: { to: "ready" } },
+      { type: "run.claimed", data: { engine: "codex" } },
+      { type: "run.finished", data: { state: "needs_review" } },
+      { type: "review.requested" },
+    ])).toEqual([
+      { id: "captured", label: "Captured", status: "complete" },
+      { id: "planned", label: "Planned", status: "complete" },
+      { id: "running", label: "Running", status: "complete" },
+      { id: "review", label: "Human review", status: "current" },
+      { id: "published", label: "Published", status: "upcoming" },
+    ]);
   });
 
   it("renders persisted output, review payload/status, and artifact data", () => {

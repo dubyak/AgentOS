@@ -9,6 +9,36 @@ export const STATE_LABELS = {
   completed: "Completed",
 };
 
+export const ACTIVE_STATES = ["inbox", "ready", "running", "needs_review"];
+export const HISTORY_STATES = ["blocked", "failed", "completed", "cancelled"];
+
+const QUEUE_STATES = {
+  attention: new Set(["inbox", "needs_review", "blocked", "failed"]),
+  needs_review: new Set(["needs_review"]),
+  running: new Set(["running"]),
+  blocked: new Set(["blocked", "failed"]),
+};
+
+const ATTENTION_REASONS = {
+  inbox: "Needs triage",
+  needs_review: "Review required",
+  blocked: "Blocked",
+  failed: "Run failed",
+};
+
+const EVENT_LABELS = {
+  "work.ingested": "Work captured",
+  "work.transitioned": "State changed",
+  "run.claimed": "Run started",
+  "run.finished": "Run finished",
+  "run.failed": "Run failed",
+  "run.recovered": "Run recovered",
+  "run.recovery_blocked": "Recovery blocked",
+  "review.requested": "Review requested",
+  "review.decided": "Review decided",
+  "artifact.created": "Artifact created",
+};
+
 const STATE_ACTIONS = {
   inbox: [
     { kind: "transition", state: "ready", label: "Queue work" },
@@ -45,18 +75,69 @@ function artifactHref(id) {
   return typeof id === "string" && id ? `/api/artifacts/${encodeURIComponent(id)}` : undefined;
 }
 
+function eventLabel(type) {
+  if (EVENT_LABELS[type]) return EVENT_LABELS[type];
+  const label = String(type ?? "Activity").replaceAll(".", " ").replaceAll("_", " ");
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
 export function cardViewModel(item, events, nowMs = Date.now()) {
   const attemptCount = events.filter((event) => event.type === "run.claimed").length;
+  const latestRun = [...events].reverse().find((event) => event.type === "run.claimed");
+  const latestEvent = events.at(-1);
   return {
     id: item.id,
     title: item.title,
     source: item.source,
+    workflow: String(item.workflow ?? "general").replaceAll("_", " "),
     state: item.state,
     stateLabel: STATE_LABELS[item.state] ?? item.state,
     age: relativeAge(item.updated_at, nowMs),
     attemptCount,
     attemptLabel: attemptCount ? `Run ${attemptCount}` : "Not run",
+    engine: typeof latestRun?.data?.engine === "string" ? latestRun.data.engine : undefined,
+    latestEvent: latestEvent ? eventLabel(latestEvent.type) : "No activity yet",
+    attentionReason: ATTENTION_REASONS[item.state],
   };
+}
+
+export function queueItems(items, eventsByItem, filter = "attention", nowMs = Date.now()) {
+  const allowed = QUEUE_STATES[filter];
+  return items
+    .filter((item) => !allowed || allowed.has(item.state))
+    .sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at))
+    .map((item) => cardViewModel(item, eventsByItem.get(item.id) ?? [], nowMs));
+}
+
+export function executionRailViewModel(detail, events) {
+  const eventTypes = new Set(events.map((event) => event.type));
+  const ran = eventTypes.has("run.claimed") || detail.state === "running";
+  const reviewRequested = eventTypes.has("review.requested") || detail.state === "needs_review";
+  const terminalAfterRun = ["needs_review", "blocked", "failed", "cancelled", "completed"].includes(detail.state);
+  const stages = [
+    { id: "captured", label: "Captured", status: "complete" },
+    {
+      id: "planned",
+      label: "Planned",
+      status: detail.state === "inbox" || detail.state === "ready" ? "current" : "complete",
+    },
+    {
+      id: "running",
+      label: "Running",
+      status: detail.state === "running" ? "current" : ran || terminalAfterRun ? "complete" : "upcoming",
+    },
+    {
+      id: "review",
+      label: "Human review",
+      status: detail.state === "needs_review" ? "current" : reviewRequested ? "complete" : "upcoming",
+    },
+    {
+      id: "published",
+      label: "Published",
+      status: detail.state === "completed" ? "complete" : "upcoming",
+    },
+  ];
+  return stages;
 }
 
 export function detailViewModel(detail) {
