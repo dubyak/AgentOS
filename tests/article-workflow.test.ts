@@ -230,6 +230,32 @@ describe("article workflow orchestration", () => {
     expect(fixture.repository.events(fixture.item.id).map(({ type }) => type)).toContain("obsidian.file_published");
   });
 
+  it("does not record a missing snapshot when snapshot creation fails after commit", async () => {
+    const fixture = createFixture();
+    const adapter: AgentAdapter = {
+      name: "fake",
+      async start(request) {
+        mkdirSync(join(request.cwd, "published", SOURCE_PATH), { recursive: true });
+        return { status: "completed", output: manifestOutput(), exitCode: 0 };
+      },
+    };
+
+    await workerFor(fixture, adapter).tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
+    expect(fixture.repository.listArtifacts(fixture.item.id).filter(
+      ({ kind }) => kind === "obsidian.markdown",
+    )).toEqual([]);
+    expect(fixture.repository.events(fixture.item.id).map(({ type }) => type)).toContain(
+      "obsidian.file_published",
+    );
+    expect(fixture.repository.listRuns(fixture.item.id)[0]).toMatchObject({
+      output: "Published article knowledge.",
+      errorSummary: expect.stringContaining("snapshot"),
+    });
+  });
+
   it("fails without publication when the provider fails", async () => {
     const fixture = createFixture();
     await workerFor(fixture, new StubAdapter([{

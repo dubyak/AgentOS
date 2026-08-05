@@ -1,4 +1,13 @@
-import { chmodSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { join, posix } from "node:path";
 
 import {
@@ -50,6 +59,26 @@ function providerError(result: AgentResult): string | undefined {
 function writeImmutable(path: string, content: string): void {
   writeFileSync(path, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
   chmodSync(path, 0o400);
+}
+
+function requireVerifiedSnapshot(file: PublishedArticleFile): void {
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(file.snapshotPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (!status.isFile() || (status.mode & 0o777) !== 0o400) {
+      throw new Error("invalid snapshot file");
+    }
+    const content = readFileSync(descriptor);
+    const hash = createHash("sha256").update(content).digest("hex");
+    if (content.byteLength !== file.bytes || hash !== file.sha256) {
+      throw new Error("snapshot content mismatch");
+    }
+  } catch {
+    throw new Error("Published snapshot is missing or invalid");
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
 }
 
 function requiredSourcePath(item: WorkItem): string {
@@ -181,6 +210,7 @@ export class ArticleWorkflow {
             signal,
             onEvent: (type, data) => recorder.event(type, data),
             onPublished: (file: PublishedArticleFile) => {
+              requireVerifiedSnapshot(file);
               recorder.artifact({
                 kind: "obsidian.markdown",
                 path: file.snapshotPath,
