@@ -141,6 +141,42 @@ describe("Kanban UI view models", () => {
     })]);
   });
 
+  it("labels completed article publication activity and Obsidian artifact links", () => {
+    const article = {
+      ...detail,
+      workflow: "article",
+      state: "completed",
+      reviews: [],
+      artifacts: [{
+        id: "artifact-article",
+        kind: "obsidian.markdown",
+        path: "/private/run/published/wiki/sources/article.md",
+        metadata: { vault_relative_path: "wiki/sources/article.md", sha256: "a".repeat(64) },
+      }],
+    };
+    const events = [
+      { type: "run.claimed" },
+      { type: "article.context_selected" },
+      { type: "article.manifest_validated" },
+      { type: "obsidian.publish_started" },
+      { type: "obsidian.file_published" },
+      { type: "run.finished" },
+    ];
+
+    expect(viewModels.HISTORY_STATES).toContain("completed");
+    expect(viewModels.executionRailViewModel(article, events).at(-1)).toEqual({
+      id: "published",
+      label: "Published",
+      status: "complete",
+    });
+    expect(cardViewModel(article, events).latestEvent).toBe("Run finished");
+    expect(cardViewModel(article, events.slice(0, -1)).latestEvent).toBe("Obsidian file published");
+    expect(detailViewModel(article).artifacts[0]).toMatchObject({
+      label: "wiki/sources/article.md",
+      href: "/api/artifacts/artifact-article",
+    });
+  });
+
   it("provides explicit empty states for runs, output, reviews, and artifacts", () => {
     const view = detailViewModel({ ...item, runs: [], reviews: [], artifacts: [] });
 

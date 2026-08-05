@@ -39,6 +39,7 @@ export async function startAgentOS(options: StartOptions = {}): Promise<RunningA
   const worker = new Worker(repository, {
     ...options.worker,
     runtimeDirectory: options.worker?.runtimeDirectory ?? config.runtimeDirectory,
+    article: options.worker?.article,
     onError: options.worker?.onError ?? (options.logger
       ? (message) => process.stderr.write(`AgentOS worker: ${message}\n`)
       : undefined),

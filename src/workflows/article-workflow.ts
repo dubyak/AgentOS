@@ -1,0 +1,239 @@
+import { chmodSync, writeFileSync } from "node:fs";
+import { join, posix } from "node:path";
+
+import {
+  articlePayloadSchema,
+  ArticleWorkflowBlockedError,
+  buildArticleContextPack,
+  type ArticleContextPack,
+} from "../article/context-pack.js";
+import {
+  articleManifestInstructions,
+  parseArticleAgentOutput,
+} from "../article/manifest.js";
+import {
+  ArticlePublicationBlockedError,
+  publishArticleManifest,
+  type PublishedArticleFile,
+} from "../article/publisher.js";
+import { decideSideEffect } from "../core/side-effect-policy.js";
+import type { WorkItem } from "../core/schema.js";
+import type { ArtifactRecord, CreateArtifactInput } from "../db/repository.js";
+import type { AgentResult } from "../runner/adapter.js";
+
+export interface PreparedArticleWorkflow {
+  prompt: string;
+  context: ArticleContextPack;
+}
+
+export interface CompletedArticleWorkflow {
+  state: "completed" | "blocked" | "failed" | "cancelled";
+  output: string;
+  errorSummary?: string;
+  exitCode?: number;
+}
+
+export interface ArticleWorkflowRecorder {
+  event(type: string, data: unknown): void;
+  artifact(input: CreateArtifactInput): ArtifactRecord;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function providerError(result: AgentResult): string | undefined {
+  const message = [result.error, ...(result.diagnostics ?? [])].filter(Boolean).join("\n");
+  return message || undefined;
+}
+
+function writeImmutable(path: string, content: string): void {
+  writeFileSync(path, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  chmodSync(path, 0o400);
+}
+
+function requiredSourcePath(item: WorkItem): string {
+  const parsed = articlePayloadSchema.safeParse(item.payload);
+  if (!parsed.success) throw new ArticleWorkflowBlockedError("Article work item has an invalid payload");
+  return posix.join("wiki", "sources", posix.basename(parsed.data.raw_relative_path));
+}
+
+export class ArticleWorkflow {
+  constructor(private readonly options: { wikiRoot: string; contextMaxBytes: number }) {}
+
+  prepare(
+    item: WorkItem,
+    runDirectory: string,
+    recorder: ArticleWorkflowRecorder,
+  ): PreparedArticleWorkflow {
+    const sourcePath = requiredSourcePath(item);
+    const context = buildArticleContextPack(item, {
+      wikiRoot: this.options.wikiRoot,
+      runDirectory,
+      maxBytes: this.options.contextMaxBytes,
+      workflowInstructions: articleManifestInstructions(item.source_event_id, sourcePath),
+    });
+    chmodSync(context.manifestPath, 0o400);
+    recorder.artifact({
+      kind: "article.context",
+      path: context.manifestPath,
+      metadata: {
+        label: "Article context",
+        media_type: "application/json",
+        selected_paths: context.selectedPaths,
+        total_bytes: context.totalBytes,
+      },
+    });
+    recorder.event("article.context_selected", {
+      selected_paths: context.selectedPaths,
+      total_bytes: context.totalBytes,
+    });
+    return { prompt: context.prompt, context };
+  }
+
+  complete(
+    item: WorkItem,
+    runDirectory: string,
+    prepared: PreparedArticleWorkflow,
+    result: AgentResult,
+    signal: AbortSignal,
+    recorder: ArticleWorkflowRecorder,
+  ): CompletedArticleWorkflow {
+    if (result.status === "cancelled" || signal.aborted) {
+      return {
+        state: "cancelled",
+        output: result.output,
+        errorSummary: providerError(result),
+        exitCode: result.exitCode,
+      };
+    }
+    try {
+      const rawOutputPath = join(runDirectory, "final.txt");
+      writeImmutable(rawOutputPath, result.output);
+      recorder.artifact({
+        kind: "agent.final_text",
+        path: rawOutputPath,
+        metadata: { label: "Raw provider output", media_type: "text/plain" },
+      });
+
+      if (result.status !== "completed") {
+        return {
+          state: result.status === "unsupported" ? "blocked" : "failed",
+          output: result.output,
+          errorSummary: providerError(result),
+          exitCode: result.exitCode,
+        };
+      }
+
+      let parsed;
+      try {
+        parsed = parseArticleAgentOutput(
+          result.output,
+          item.source_event_id,
+          requiredSourcePath(item),
+        );
+      } catch (error) {
+        return {
+          state: "blocked",
+          output: result.output,
+          errorSummary: errorMessage(error),
+          exitCode: result.exitCode,
+        };
+      }
+
+      const manifestPath = join(runDirectory, "article-publication-manifest.json");
+      writeImmutable(manifestPath, `${JSON.stringify(parsed.manifest, null, 2)}\n`);
+      recorder.artifact({
+        kind: "article.publication_manifest",
+        path: manifestPath,
+        metadata: {
+          label: "Publication manifest",
+          media_type: "application/json",
+          source_event_id: parsed.manifest.source_event_id,
+        },
+      });
+      recorder.event("article.manifest_validated", {
+        source_event_id: parsed.manifest.source_event_id,
+        write_paths: parsed.manifest.writes.map((write) => write.path),
+      });
+
+      const decision = decideSideEffect({
+        kind: "obsidian.publish",
+        project: item.project,
+        workflow: item.workflow,
+      });
+      if (decision.approval !== "automatic") {
+        return {
+          state: "blocked",
+          output: parsed.prose,
+          errorSummary: "Article publication requires review for this project or workflow",
+          exitCode: result.exitCode,
+        };
+      }
+
+      try {
+        publishArticleManifest(
+          parsed.manifest,
+          { hashes: prepared.context.hashes },
+          {
+            wikiRoot: this.options.wikiRoot,
+            runDirectory,
+            signal,
+            onEvent: (type, data) => recorder.event(type, data),
+            onPublished: (file: PublishedArticleFile) => {
+              recorder.artifact({
+                kind: "obsidian.markdown",
+                path: file.snapshotPath,
+                metadata: {
+                  label: file.vaultRelativePath,
+                  media_type: "text/markdown",
+                  vault_relative_path: file.vaultRelativePath,
+                  sha256: file.sha256,
+                  bytes: file.bytes,
+                  outcome: file.outcome,
+                },
+              });
+            },
+          },
+        );
+      } catch (error) {
+        if (signal.aborted) {
+          return {
+            state: "cancelled",
+            output: parsed.prose,
+            errorSummary: "Article publication was aborted",
+            exitCode: result.exitCode,
+          };
+        }
+        if (error instanceof ArticlePublicationBlockedError) {
+          return {
+            state: "blocked",
+            output: parsed.prose,
+            errorSummary: error.message,
+            exitCode: result.exitCode,
+          };
+        }
+        return {
+          state: "failed",
+          output: parsed.prose,
+          errorSummary: errorMessage(error),
+          exitCode: result.exitCode,
+        };
+      }
+
+      return {
+        state: "completed",
+        output: parsed.prose,
+        errorSummary: providerError(result),
+        exitCode: result.exitCode,
+      };
+    } catch (error) {
+      return {
+        state: "failed",
+        output: result.output,
+        errorSummary: errorMessage(error),
+        exitCode: result.exitCode,
+      };
+    }
+  }
+}

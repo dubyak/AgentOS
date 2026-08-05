@@ -110,6 +110,23 @@ describe("Worker", () => {
     ]);
   });
 
+  it("keeps general workflow output review-bound when article configuration is present", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{ status: "completed", output: "general result", exitCode: 0 }])],
+      runtimeDirectory: directory,
+      article: { vaultRoot: join(directory, "vault") },
+    });
+
+    await worker.tick();
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listReviews(item.id)).toEqual([
+      expect.objectContaining({ action: "agent.output", status: "pending" }),
+    ]);
+  });
+
   it("runs in a private per-run directory with a finite timeout and immutable output artifact", async () => {
     const { repo, directory } = createStore();
     const item = enqueue(repo);

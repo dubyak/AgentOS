@@ -1,0 +1,301 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { ARTICLE_MANIFEST_END, ARTICLE_MANIFEST_START } from "../src/article/manifest.js";
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository } from "../src/db/repository.js";
+import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
+import { Worker } from "../src/runner/worker.js";
+import { ArticleWorkflow } from "../src/workflows/article-workflow.js";
+
+const SOURCE_EVENT_ID = `url:${"a".repeat(64)}`;
+const RAW_BASENAME = "article--aaaaaaaaaaaa.md";
+const RAW_RELATIVE_PATH = `Research/karpathy-llm-wiki/raw/${RAW_BASENAME}`;
+const SOURCE_PATH = `wiki/sources/${RAW_BASENAME}`;
+const ORIGINAL_INDEX = "# Index\n\nExisting entries.\n";
+const UPDATED_INDEX = `# Index\n\n- [Article](${SOURCE_PATH})\n`;
+const SOURCE_CONTENT = `# Article\n\nRaw: \`../../raw/${RAW_BASENAME}\`\n`;
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function sha256(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function writeFile(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+function createFixture() {
+  const root = mkdtempSync(join(tmpdir(), "agentos-article-workflow-"));
+  const database = openDatabase(join(root, "agentos.sqlite"));
+  cleanups.push(() => {
+    database.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const vaultRoot = join(root, "vault");
+  const wikiRoot = join(vaultRoot, "Research", "karpathy-llm-wiki");
+  const runtimeDirectory = join(root, "runtime");
+  mkdirSync(runtimeDirectory);
+  writeFile(join(wikiRoot, "AGENTS.md"), "# Wiki instructions\n");
+  writeFile(join(wikiRoot, "index.md"), ORIGINAL_INDEX);
+  writeFile(join(wikiRoot, "wiki", "overview.md"), "# Overview\n");
+  writeFile(join(wikiRoot, "raw", RAW_BASENAME), "# Agent Harnesses at Anthropic\n\nDurable article body.\n");
+  const repository = new AgentRepository(database);
+  const item = repository.ingest({
+    source: "openclaw_article",
+    source_event_id: SOURCE_EVENT_ID,
+    title: "Agent Harnesses at Anthropic",
+    workflow: "article",
+    payload: {
+      raw_relative_path: RAW_RELATIVE_PATH,
+      canonical_url: "https://example.com/article",
+      captured_at: "2026-08-05T14:30:00.000Z",
+      capture_channel: "openclaw",
+    },
+    source_url: "https://example.com/article",
+    requested_engine: "fake",
+    classification: "internal",
+    project: "personal-knowledge",
+  });
+  repository.transition(item.id, "ready");
+  return { root, vaultRoot, wikiRoot, runtimeDirectory, repository, item };
+}
+
+function manifestOutput(options: {
+  sourceEventId?: string;
+  indexExpectedHash?: string | null;
+  sourceExpectedHash?: string | null;
+  writesOrder?: "source_first" | "index_first";
+} = {}): string {
+  const sourceWrite = {
+    path: SOURCE_PATH,
+    mode: "create_or_replace",
+    expected_sha256: options.sourceExpectedHash ?? null,
+    content: SOURCE_CONTENT,
+  };
+  const indexWrite = {
+    path: "index.md",
+    mode: "create_or_replace",
+    expected_sha256: options.indexExpectedHash === undefined
+      ? sha256(ORIGINAL_INDEX)
+      : options.indexExpectedHash,
+    content: UPDATED_INDEX,
+  };
+  return [
+    "Published article knowledge.",
+    ARTICLE_MANIFEST_START,
+    JSON.stringify({
+      source_event_id: options.sourceEventId ?? SOURCE_EVENT_ID,
+      summary: "Agent harnesses at Anthropic",
+      writes: options.writesOrder === "index_first"
+        ? [indexWrite, sourceWrite]
+        : [sourceWrite, indexWrite],
+      log_entry: "Added a durable source page.",
+    }),
+    ARTICLE_MANIFEST_END,
+  ].join("\n");
+}
+
+class StubAdapter implements AgentAdapter {
+  readonly name = "fake";
+  calls = 0;
+  requests: Parameters<AgentAdapter["start"]>[0][] = [];
+
+  constructor(private readonly results: readonly AgentResult[]) {}
+
+  async start(request: Parameters<AgentAdapter["start"]>[0]): Promise<AgentResult> {
+    this.requests.push(request);
+    return this.results[Math.min(this.calls++, this.results.length - 1)]!;
+  }
+}
+
+function workerFor(
+  fixture: ReturnType<typeof createFixture>,
+  adapter: AgentAdapter,
+  articleContextMaxBytes = 160_000,
+): Worker {
+  return new Worker(fixture.repository, {
+    adapters: [adapter],
+    runtimeDirectory: fixture.runtimeDirectory,
+    article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes },
+  });
+}
+
+describe("article workflow orchestration", () => {
+  it("publishes a validated article with ordered durable artifacts and events", async () => {
+    expect(ArticleWorkflow).toBeTypeOf("function");
+    const fixture = createFixture();
+    const adapter = new StubAdapter([{ status: "completed", output: manifestOutput(), exitCode: 0 }]);
+
+    await workerFor(fixture, adapter).tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.listReviews(fixture.item.id)).toEqual([]);
+    expect(adapter.requests[0]?.prompt).not.toContain(fixture.wikiRoot);
+    expect(adapter.requests[0]).not.toHaveProperty("vaultRoot");
+    expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
+    const artifacts = fixture.repository.listArtifacts(fixture.item.id);
+    expect(artifacts.map(({ kind }) => kind)).toEqual([
+      "article.context",
+      "agent.final_text",
+      "article.publication_manifest",
+      "obsidian.markdown",
+      "obsidian.markdown",
+      "obsidian.markdown",
+    ]);
+    for (const artifact of artifacts) expect(statSync(artifact.path).mode & 0o777).toBe(0o400);
+    expect(readFileSync(artifacts[1]!.path, "utf8")).toContain(ARTICLE_MANIFEST_START);
+    expect(JSON.parse(readFileSync(artifacts[2]!.path, "utf8"))).toMatchObject({
+      source_event_id: SOURCE_EVENT_ID,
+      summary: "Agent harnesses at Anthropic",
+    });
+    const eventTypes = fixture.repository.events(fixture.item.id).map(({ type }) => type);
+    expect(eventTypes).toContain("article.context_selected");
+    expect(eventTypes).toContain("article.manifest_validated");
+    expect(eventTypes).toContain("obsidian.publish_started");
+    expect(eventTypes).toContain("obsidian.file_published");
+    expect(eventTypes.indexOf("article.context_selected")).toBeLessThan(eventTypes.indexOf("article.manifest_validated"));
+    expect(eventTypes.indexOf("article.manifest_validated")).toBeLessThan(eventTypes.indexOf("obsidian.publish_started"));
+    expect(eventTypes.at(-1)).toBe("run.finished");
+    expect(fixture.repository.listRuns(fixture.item.id)[0]?.output).toBe("Published article knowledge.");
+  });
+
+  it("blocks missing and oversized source context before starting the provider", async () => {
+    for (const failure of ["missing", "oversized"] as const) {
+      const fixture = createFixture();
+      if (failure === "missing") rmSync(join(fixture.wikiRoot, "raw", RAW_BASENAME));
+      const adapter = new StubAdapter([{ status: "completed", output: manifestOutput() }]);
+
+      await workerFor(fixture, adapter, failure === "oversized" ? 1 : 160_000).tick();
+
+      expect(fixture.repository.getWorkItem(fixture.item.id)?.state, failure).toBe("blocked");
+      expect(adapter.calls, failure).toBe(0);
+      expect(fixture.repository.listArtifacts(fixture.item.id), failure).toEqual([]);
+    }
+  });
+
+  it("blocks malformed and source-mismatched manifests after preserving raw output", async () => {
+    for (const output of [
+      "provider prose without a manifest",
+      manifestOutput({ sourceEventId: `content:${"c".repeat(64)}` }),
+    ]) {
+      const fixture = createFixture();
+      await workerFor(fixture, new StubAdapter([{ status: "completed", output, exitCode: 0 }])).tick();
+
+      expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+      expect(fixture.repository.listArtifacts(fixture.item.id).map(({ kind }) => kind)).toEqual([
+        "article.context",
+        "agent.final_text",
+      ]);
+      expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+    }
+  });
+
+  it("blocks stale target hashes before writing an unmatched proposal", async () => {
+    const fixture = createFixture();
+    const output = manifestOutput({ indexExpectedHash: "c".repeat(64), writesOrder: "index_first" });
+
+    await workerFor(fixture, new StubAdapter([{ status: "completed", output }])).tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    expect(readFileSync(join(fixture.wikiRoot, "index.md"), "utf8")).toBe(ORIGINAL_INDEX);
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+    expect(fixture.repository.listArtifacts(fixture.item.id).map(({ kind }) => kind)).toEqual([
+      "article.context",
+      "agent.final_text",
+      "article.publication_manifest",
+    ]);
+  });
+
+  it("persists the committed prefix when a later publisher write fails", async () => {
+    const fixture = createFixture();
+    const output = manifestOutput({ indexExpectedHash: null });
+
+    await workerFor(fixture, new StubAdapter([{ status: "completed", output }])).tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
+    const published = fixture.repository.listArtifacts(fixture.item.id).filter(({ kind }) => kind === "obsidian.markdown");
+    expect(published).toHaveLength(1);
+    expect(published[0]?.metadata).toMatchObject({ vault_relative_path: SOURCE_PATH, outcome: "written" });
+    expect(fixture.repository.events(fixture.item.id).map(({ type }) => type)).toContain("obsidian.file_published");
+  });
+
+  it("fails without publication when the provider fails", async () => {
+    const fixture = createFixture();
+    await workerFor(fixture, new StubAdapter([{
+      status: "failed",
+      output: "partial provider output",
+      error: "provider unavailable",
+      transient: false,
+      exitCode: 7,
+    }])).tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("failed");
+    expect(fixture.repository.listArtifacts(fixture.item.id).map(({ kind }) => kind)).toEqual([
+      "article.context",
+      "agent.final_text",
+    ]);
+    expect(readFileSync(fixture.repository.listArtifacts(fixture.item.id)[1]!.path, "utf8")).toBe(
+      "partial provider output",
+    );
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+  });
+
+  it("cancels before publication and leaves no success artifacts", async () => {
+    const fixture = createFixture();
+    let started!: () => void;
+    const adapterStarted = new Promise<void>((resolve) => { started = resolve; });
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) => new Promise((resolve) => {
+        started();
+        signal.addEventListener("abort", () => resolve({ status: "cancelled", output: "" }), { once: true });
+      }),
+    };
+    const worker = workerFor(fixture, adapter);
+    const tick = worker.tick();
+    await adapterStarted;
+
+    expect(await worker.cancel(fixture.item.id)).toBe(true);
+    await tick;
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("cancelled");
+    expect(fixture.repository.listArtifacts(fixture.item.id).map(({ kind }) => kind)).toEqual(["article.context"]);
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+  });
+
+  it("retries from fresh context and treats the committed prefix as already current", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([
+      { status: "completed", output: manifestOutput({ indexExpectedHash: null }) },
+      { status: "completed", output: manifestOutput() },
+    ]);
+    const worker = workerFor(fixture, adapter);
+
+    await worker.tick();
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    fixture.repository.transition(fixture.item.id, "ready");
+    await worker.tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(adapter.calls).toBe(2);
+    const runs = fixture.repository.listRuns(fixture.item.id);
+    const retryArtifacts = fixture.repository.listArtifacts(fixture.item.id)
+      .filter((artifact) => artifact.runId === runs[1]?.id);
+    expect(retryArtifacts.filter(({ kind }) => kind === "article.context")).toHaveLength(1);
+    expect(retryArtifacts.filter(({ kind }) => kind === "article.publication_manifest")).toHaveLength(1);
+    expect(retryArtifacts.filter(({ kind }) => kind === "obsidian.markdown").map(({ metadata }) => (
+      (metadata as { outcome?: string }).outcome
+    ))).toEqual(["already_current", "written", "written"]);
+  });
+});

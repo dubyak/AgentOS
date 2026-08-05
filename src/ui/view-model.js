@@ -37,6 +37,10 @@ const EVENT_LABELS = {
   "review.requested": "Review requested",
   "review.decided": "Review decided",
   "artifact.created": "Artifact created",
+  "article.context_selected": "Article context selected",
+  "article.manifest_validated": "Publication validated",
+  "obsidian.publish_started": "Obsidian publication started",
+  "obsidian.file_published": "Obsidian file published",
 };
 
 const STATE_ACTIONS = {
@@ -145,7 +149,12 @@ export function detailViewModel(detail) {
   const runs = Array.isArray(detail.runs) ? detail.runs : [];
   const artifacts = (Array.isArray(detail.artifacts) ? detail.artifacts : []).map((artifact) => ({
     ...artifact,
-    label: typeof artifact.metadata?.label === "string" ? artifact.metadata.label : artifact.path,
+    label: artifact.kind === "obsidian.markdown"
+      && typeof artifact.metadata?.vault_relative_path === "string"
+      ? artifact.metadata.vault_relative_path
+      : typeof artifact.metadata?.label === "string"
+        ? artifact.metadata.label
+        : artifact.path,
     href: artifactHref(artifact.id),
   }));
   const actions = [...(STATE_ACTIONS[detail.state] ?? [])];

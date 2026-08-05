@@ -2,7 +2,11 @@ import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { runtimeDirectory as defaultRuntimeDirectory } from "../config.js";
+import {
+  knowledgePaths,
+  runtimeDirectory as defaultRuntimeDirectory,
+} from "../config.js";
+import { ArticleWorkflowBlockedError } from "../article/context-pack.js";
 import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redaction.js";
 import { decideSideEffect } from "../core/side-effect-policy.js";
 import type { WorkItem } from "../core/schema.js";
@@ -18,6 +22,11 @@ import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { terminateOwnedProcessGroup } from "./process.js";
+import {
+  ArticleWorkflow,
+  type CompletedArticleWorkflow,
+  type PreparedArticleWorkflow,
+} from "../workflows/article-workflow.js";
 
 export interface WorkerOptions {
   adapters?: readonly AgentAdapter[];
@@ -27,6 +36,7 @@ export interface WorkerOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
   runtimeDirectory?: string;
+  article?: { vaultRoot?: string; articleContextMaxBytes?: number };
   recoverProcess?: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   onError?: (message: string) => void;
 }
@@ -124,6 +134,19 @@ function finishInput(
   }
 }
 
+function articleFinishInput(
+  repository: AgentRepository,
+  result: CompletedArticleWorkflow,
+  maxOutputBytes: number,
+): FinishRunInput {
+  return {
+    state: result.state,
+    output: redactedText(repository, result.output, maxOutputBytes),
+    errorSummary: redactedText(repository, result.errorSummary, maxOutputBytes),
+    exitCode: result.exitCode,
+  };
+}
+
 function createRunDirectory(runtimeDirectory: string, runId: string): {
   runDirectory: string;
   homeDirectory: string;
@@ -147,6 +170,7 @@ export class Worker {
   private readonly timeoutMs: number;
   private readonly maxOutputBytes: number;
   private readonly runtimeDirectory: string;
+  private readonly articleWorkflow: ArticleWorkflow;
   private readonly recoverProcess: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   private readonly onError: ((message: string) => void) | undefined;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -166,6 +190,11 @@ export class Worker {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     this.runtimeDirectory = resolve(options.runtimeDirectory ?? defaultRuntimeDirectory);
+    const articlePaths = knowledgePaths(options.article);
+    this.articleWorkflow = new ArticleWorkflow({
+      wikiRoot: articlePaths.wikiRoot,
+      contextMaxBytes: articlePaths.articleContextMaxBytes,
+    });
     this.recoverProcess = options.recoverProcess ?? terminateOwnedProcessGroup;
     this.onError = options.onError;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1) {
@@ -354,38 +383,85 @@ export class Worker {
       },
     );
 
-    let result: AgentResult;
+    const recorder = {
+      event: (type: string, data: unknown) => {
+        this.repository.recordRunEvent(claim.run.id, claim.run.attemptToken, type, data);
+      },
+      artifact: (input: Parameters<AgentRepository["recordRunArtifact"]>[2]) => (
+        this.repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, input)
+      ),
+    };
+    let result: AgentResult | undefined;
+    let prepared: PreparedArticleWorkflow | undefined;
+    let articleResult: CompletedArticleWorkflow | undefined;
+    let preparationInput: FinishRunInput | undefined;
     try {
-      const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
-      const request: AgentRequest = {
-        prompt: promptFor(claim.workItem),
-        cwd: runDirectory,
-        homeDirectory,
-        onProcessStarted: (identity) => {
-          this.repository.recordProcessIdentity(
-            claim.run.id,
-            claim.run.attemptToken,
-            identity,
+      if (claim.workItem.workflow === "article") {
+        try {
+          prepared = this.articleWorkflow.prepare(claim.workItem, runDirectory, recorder);
+        } catch (error) {
+          if (error instanceof RunAttemptNotActiveError) {
+            fenced = true;
+            controller.abort();
+          } else {
+            preparationInput = {
+              state: error instanceof ArticleWorkflowBlockedError ? "blocked" : "failed",
+              output: "",
+              errorSummary: redactedText(
+                this.repository,
+                error instanceof Error ? error.message : String(error),
+                this.maxOutputBytes,
+              ),
+            };
+          }
+        }
+      }
+
+      if (!fenced && preparationInput === undefined) {
+        try {
+          const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
+          const request: AgentRequest = {
+            prompt: prepared?.prompt ?? promptFor(claim.workItem),
+            cwd: runDirectory,
+            homeDirectory,
+            onProcessStarted: (identity) => {
+              this.repository.recordProcessIdentity(
+                claim.run.id,
+                claim.run.attemptToken,
+                identity,
+              );
+            },
+            onProcessFinished: (identity) => {
+              this.repository.clearProcessIdentity(
+                claim.run.id,
+                claim.run.attemptToken,
+                identity,
+              );
+            },
+            timeoutMs: this.timeoutMs,
+            maxOutputBytes: this.maxOutputBytes,
+          };
+          result = await adapter.start(request, controller.signal);
+        } catch (error) {
+          result = {
+            status: error instanceof UnsupportedAdapterError ? "unsupported" : "failed",
+            output: "",
+            error: error instanceof Error ? error.message : String(error),
+            transient: !(error instanceof UnsupportedAdapterError),
+          };
+        }
+
+        if (prepared !== undefined) {
+          articleResult = this.articleWorkflow.complete(
+            claim.workItem,
+            runDirectory,
+            prepared,
+            result,
+            controller.signal,
+            recorder,
           );
-        },
-        onProcessFinished: (identity) => {
-          this.repository.clearProcessIdentity(
-            claim.run.id,
-            claim.run.attemptToken,
-            identity,
-          );
-        },
-        timeoutMs: this.timeoutMs,
-        maxOutputBytes: this.maxOutputBytes,
-      };
-      result = await adapter.start(request, controller.signal);
-    } catch (error) {
-      result = {
-        status: error instanceof UnsupportedAdapterError ? "unsupported" : "failed",
-        output: "",
-        error: error instanceof Error ? error.message : String(error),
-        transient: !(error instanceof UnsupportedAdapterError),
-      };
+        }
+      }
     } finally {
       heartbeatController.abort();
       await heartbeat;
@@ -401,9 +477,12 @@ export class Worker {
         }
         return true;
       }
-      const input = finishInput(this.repository, claim, result, this.maxOutputBytes);
+      const input = preparationInput
+        ?? (articleResult === undefined
+          ? finishInput(this.repository, claim, result!, this.maxOutputBytes)
+          : articleFinishInput(this.repository, articleResult, this.maxOutputBytes));
       let artifactPath: string | undefined;
-      if (result.status === "completed") {
+      if (claim.workItem.workflow !== "article" && result?.status === "completed") {
         artifactPath = join(runDirectory, "final.txt");
         writeFileSync(artifactPath, input.output ?? "", { encoding: "utf8", flag: "wx", mode: 0o600 });
         chmodSync(artifactPath, 0o400);
@@ -414,6 +493,7 @@ export class Worker {
         }];
       }
       const retry =
+        result !== undefined &&
         result.status !== "completed" &&
         result.status !== "cancelled" &&
         result.status !== "unsupported" &&
