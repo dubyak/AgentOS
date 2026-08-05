@@ -1,0 +1,293 @@
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, posix, win32 } from "node:path";
+
+import { z } from "zod";
+
+import type { WorkItem } from "../core/schema.js";
+
+export const articlePayloadSchema = z.object({
+  raw_relative_path: z.string().min(1),
+  canonical_url: z.url().optional(),
+  captured_at: z.iso.datetime(),
+  capture_channel: z.string().min(1),
+});
+
+export class ArticleWorkflowBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ArticleWorkflowBlockedError";
+  }
+}
+
+export interface ArticleContextPack {
+  prompt: string;
+  manifestPath: string;
+  selectedPaths: readonly string[];
+  hashes: Readonly<Record<string, string>>;
+  totalBytes: number;
+}
+
+interface ContextFile {
+  path: string;
+  content: string;
+  bytes: number;
+  sha256: string;
+  runPath: string;
+}
+
+interface CandidateFile extends ContextFile {
+  score: number;
+}
+
+const REQUIRED_PATHS = ["AGENTS.md", "index.md", "wiki/overview.md"] as const;
+const RAW_PREFIX = ["Research", "karpathy-llm-wiki", "raw"] as const;
+
+function comparePaths(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function sha256(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function blocked(message: string): ArticleWorkflowBlockedError {
+  return new ArticleWorkflowBlockedError(message);
+}
+
+function requireDirectory(path: string, label: string): void {
+  try {
+    const status = lstatSync(path);
+    if (status.isSymbolicLink()) throw blocked(`${label} must not be a symlink`);
+    if (!status.isDirectory()) throw blocked(`${label} must be a directory`);
+  } catch (error) {
+    if (error instanceof ArticleWorkflowBlockedError) throw error;
+    throw blocked(`${label} is missing or unavailable`);
+  }
+}
+
+function readRegularFile(path: string, label: string): string {
+  let descriptor: number | undefined;
+  try {
+    const status = lstatSync(path);
+    if (status.isSymbolicLink()) throw blocked(`${label} must not be a symlink`);
+    if (!status.isFile()) throw blocked(`${label} must be a regular file`);
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!fstatSync(descriptor).isFile()) throw blocked(`${label} must be a regular file`);
+    return readFileSync(descriptor, "utf8");
+  } catch (error) {
+    if (error instanceof ArticleWorkflowBlockedError) throw error;
+    if (error instanceof Error && "code" in error && error.code === "ELOOP") {
+      throw blocked(`${label} must not be a symlink`);
+    }
+    throw blocked(`${label} is missing or unavailable`);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+function rawPathSegments(rawRelativePath: string): string[] {
+  if (
+    isAbsolute(rawRelativePath)
+    || win32.isAbsolute(rawRelativePath)
+    || rawRelativePath.includes("\\")
+    || rawRelativePath.includes("\0")
+  ) {
+    throw blocked("Raw article path must be a relative path");
+  }
+  const segments = rawRelativePath.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw blocked("Raw article path must not contain traversal");
+  }
+  const canonicalPrefix = RAW_PREFIX.every((segment, index) => segments[index] === segment);
+  const beneathRaw = canonicalPrefix
+    ? segments.slice(RAW_PREFIX.length)
+    : segments[0] === "raw"
+      ? segments.slice(1)
+      : [];
+  if (beneathRaw.length === 0 || extname(beneathRaw.at(-1)!) !== ".md") {
+    throw blocked("Raw article path must identify a Markdown file beneath raw/");
+  }
+  return beneathRaw;
+}
+
+function readRawSource(wikiRoot: string, rawRelativePath: string): string {
+  requireDirectory(wikiRoot, "Wiki root");
+  const rawRoot = join(wikiRoot, "raw");
+  requireDirectory(rawRoot, "Raw article directory");
+  const segments = rawPathSegments(rawRelativePath);
+  let current = rawRoot;
+  for (const segment of segments.slice(0, -1)) {
+    current = join(current, segment);
+    requireDirectory(current, "Raw article path component");
+  }
+  return readRegularFile(join(current, segments.at(-1)!), "Raw article source");
+}
+
+function contextFile(path: string, content: string): ContextFile {
+  return {
+    path,
+    content,
+    bytes: Buffer.byteLength(content, "utf8"),
+    sha256: sha256(content),
+    runPath: posix.join("article-context", "files", path),
+  };
+}
+
+function tokens(value: string): Set<string> {
+  return new Set((value.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((term) => term.length >= 3));
+}
+
+function headings(content: string): string {
+  return [...content.matchAll(/^#{1,6}\s+(.+)$/gm)].map((match) => match[1]).join("\n");
+}
+
+function candidateScore(rawTerms: ReadonlySet<string>, path: string, content: string): number {
+  const candidateTerms = tokens(`${basename(path, ".md")}\n${headings(content)}`);
+  let score = 0;
+  for (const term of candidateTerms) {
+    if (rawTerms.has(term)) score += 1;
+  }
+  return score;
+}
+
+function listCandidatePaths(wikiRoot: string): string[] {
+  const wikiDirectory = join(wikiRoot, "wiki");
+  requireDirectory(wikiDirectory, "Wiki page directory");
+  const paths: string[] = [];
+  const visit = (directory: string, relativeDirectory: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true })
+        .sort((left, right) => comparePaths(left.name, right.name));
+    } catch {
+      throw blocked("Wiki page directory is unavailable");
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const absolutePath = join(directory, entry.name);
+      const relativePath = posix.join(relativeDirectory, entry.name);
+      if (entry.isDirectory()) {
+        visit(absolutePath, relativePath);
+      } else if (entry.isFile() && extname(entry.name) === ".md" && relativePath !== "wiki/overview.md") {
+        paths.push(relativePath);
+      }
+    }
+  };
+  visit(wikiDirectory, "wiki");
+  return paths;
+}
+
+function optionalCandidates(wikiRoot: string, rawTerms: ReadonlySet<string>): CandidateFile[] {
+  const candidates: CandidateFile[] = [];
+  for (const path of listCandidatePaths(wikiRoot)) {
+    let content: string;
+    try {
+      content = readRegularFile(join(wikiRoot, ...path.split("/")), `Wiki page ${path}`);
+    } catch {
+      continue;
+    }
+    const score = candidateScore(rawTerms, path, content);
+    if (score > 0) candidates.push({ ...contextFile(path, content), score });
+  }
+  return candidates.sort((left, right) => right.score - left.score || comparePaths(left.path, right.path));
+}
+
+function copyContextFile(runDirectory: string, file: ContextFile): void {
+  const destination = join(runDirectory, ...file.runPath.split("/"));
+  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  writeFileSync(destination, file.content, { encoding: "utf8", flag: "wx", mode: 0o400 });
+}
+
+function withoutLiveVault(value: string, wikiRoot: string): string {
+  return wikiRoot === "" ? value : value.replaceAll(wikiRoot, "[live-vault]");
+}
+
+export function buildArticleContextPack(
+  item: WorkItem,
+  options: {
+    wikiRoot: string;
+    runDirectory: string;
+    maxBytes: number;
+    workflowInstructions: string;
+  },
+): ArticleContextPack {
+  if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) {
+    throw blocked("Article context maximum must be a positive safe integer");
+  }
+  const payloadResult = articlePayloadSchema.safeParse(item.payload);
+  if (!payloadResult.success) throw blocked("Article work item has an invalid payload");
+  const payload = payloadResult.data;
+  const rawContent = readRawSource(options.wikiRoot, payload.raw_relative_path);
+  const rawFile: ContextFile = {
+    ...contextFile(payload.raw_relative_path, rawContent),
+    runPath: "article-context/raw.md",
+  };
+  const requiredFiles = REQUIRED_PATHS.map((path) => contextFile(
+    path,
+    readRegularFile(join(options.wikiRoot, ...path.split("/")), `Required context ${path}`),
+  ));
+  const requiredBytes = rawFile.bytes
+    + requiredFiles.reduce((total, file) => total + file.bytes, 0);
+  if (requiredBytes > options.maxBytes) {
+    throw blocked(`Required article context exceeds ${options.maxBytes} bytes`);
+  }
+
+  const rawTerms = tokens(`${item.title}\n${rawContent}`);
+  const selectedCandidates = optionalCandidates(options.wikiRoot, rawTerms).slice(0, 6);
+  let totalBytes = requiredBytes
+    + selectedCandidates.reduce((total, file) => total + file.bytes, 0);
+  while (totalBytes > options.maxBytes && selectedCandidates.length > 0) {
+    totalBytes -= selectedCandidates.pop()!.bytes;
+  }
+  const selectedFiles: ContextFile[] = [...requiredFiles, ...selectedCandidates];
+  const selectedPaths = selectedFiles.map((file) => file.path);
+  const hashes = Object.fromEntries(selectedFiles.map((file) => [file.path, file.sha256]));
+
+  requireDirectory(options.runDirectory, "Run directory");
+  copyContextFile(options.runDirectory, rawFile);
+  for (const file of selectedFiles) copyContextFile(options.runDirectory, file);
+
+  const manifestPath = join(options.runDirectory, "article-context.json");
+  const manifest = {
+    source_event_id: item.source_event_id,
+    selected_paths: selectedPaths,
+    total_bytes: totalBytes,
+    files: [rawFile, ...selectedFiles].map((file) => ({
+      path: file.path,
+      run_path: file.runPath,
+      sha256: file.sha256,
+      bytes: file.bytes,
+    })),
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+
+  const sections = [
+    "# Article workflow context",
+    `Source event: ${item.source_event_id}`,
+    `## ${rawFile.runPath}\n\n${rawFile.content}`,
+    ...selectedFiles.map((file) => `## ${file.runPath}\n\n${file.content}`),
+    `## Workflow instructions\n\n${options.workflowInstructions}`,
+  ];
+  return {
+    prompt: withoutLiveVault(sections.join("\n\n"), options.wikiRoot),
+    manifestPath,
+    selectedPaths,
+    hashes,
+    totalBytes,
+  };
+}

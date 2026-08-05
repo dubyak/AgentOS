@@ -1,0 +1,238 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  ArticleWorkflowBlockedError,
+  buildArticleContextPack,
+} from "../src/article/context-pack.js";
+import type { WorkItem } from "../src/core/schema.js";
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function writeMarkdown(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+function articleItem(rawRelativePath: string): WorkItem {
+  return {
+    id: "article-item",
+    source: "openclaw_article",
+    source_event_id: `url:${"a".repeat(64)}`,
+    title: "Agent harnesses at Anthropic",
+    workflow: "article",
+    payload: {
+      raw_relative_path: rawRelativePath,
+      canonical_url: "https://example.com/agent-harnesses",
+      captured_at: "2026-08-05T14:30:00.000Z",
+      capture_channel: "openclaw",
+    },
+    source_url: "https://example.com/agent-harnesses",
+    requested_engine: "fake",
+    classification: "internal",
+    project: "personal-knowledge",
+    state: "ready",
+    created_at: "2026-08-05T14:30:00.000Z",
+    updated_at: "2026-08-05T14:30:00.000Z",
+  };
+}
+
+function createWiki(options: { relevantPages?: boolean } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "agentos-article-context-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const wikiRoot = join(root, "Research", "karpathy-llm-wiki");
+  const runDirectory = join(root, "run");
+  const rawRelativePath = "Research/karpathy-llm-wiki/raw/article--aaaaaaaaaaaa.md";
+  mkdirSync(runDirectory, { recursive: true });
+  writeMarkdown(join(wikiRoot, "AGENTS.md"), "# Wiki instructions\n\nCross-link durable claims.\n");
+  writeMarkdown(join(wikiRoot, "index.md"), "# Index\n\nCatalog of maintained pages.\n");
+  writeMarkdown(join(wikiRoot, "wiki", "overview.md"), "# Overview\n\nPersistent knowledge.\n");
+  writeMarkdown(
+    join(wikiRoot, "raw", "article--aaaaaaaaaaaa.md"),
+    "# Agent Harnesses at Anthropic\n\nAnthropic uses agent harnesses for durable research.\n",
+  );
+  if (options.relevantPages) {
+    writeMarkdown(
+      join(wikiRoot, "wiki", "concepts", "agent-harnesses.md"),
+      "# Agent Harnesses\n\nA maintained concept page.\n",
+    );
+    writeMarkdown(
+      join(wikiRoot, "wiki", "entities", "anthropic.md"),
+      "# Anthropic\n\nA maintained entity page.\n",
+    );
+    for (let index = 0; index < 7; index += 1) {
+      writeMarkdown(
+        join(wikiRoot, "wiki", "concepts", `unrelated-${index}.md`),
+        `# Unrelated Topic ${index}\n\nAgent harnesses at Anthropic appears only in body text.\n`,
+      );
+    }
+  }
+  return { root, wikiRoot, runDirectory, rawRelativePath };
+}
+
+function build(
+  fixture: ReturnType<typeof createWiki>,
+  overrides: Partial<Parameters<typeof buildArticleContextPack>[1]> = {},
+) {
+  return buildArticleContextPack(articleItem(fixture.rawRelativePath), {
+    wikiRoot: fixture.wikiRoot,
+    runDirectory: fixture.runDirectory,
+    maxBytes: 160_000,
+    workflowInstructions: "Return the article workflow result and publication manifest.",
+    ...overrides,
+  });
+}
+
+describe("article context pack", () => {
+  it("selects relevant wiki pages deterministically and writes only run-local labels", () => {
+    const fixture = createWiki({ relevantPages: true });
+
+    const pack = build(fixture);
+
+    expect(pack.selectedPaths).toEqual([
+      "AGENTS.md",
+      "index.md",
+      "wiki/overview.md",
+      "wiki/concepts/agent-harnesses.md",
+      "wiki/entities/anthropic.md",
+    ]);
+    expect(pack.totalBytes).toBeLessThanOrEqual(160_000);
+    expect(pack.prompt).toContain("article-context/raw.md");
+    expect(pack.prompt).toContain("Return the article workflow result and publication manifest.");
+    expect(pack.prompt).not.toContain(fixture.wikiRoot);
+    expect(readFileSync(join(fixture.runDirectory, "article-context", "raw.md"), "utf8")).toContain(
+      "Anthropic uses agent harnesses",
+    );
+    const manifest = JSON.parse(readFileSync(pack.manifestPath, "utf8"));
+    expect(manifest).toMatchObject({
+      source_event_id: `url:${"a".repeat(64)}`,
+      selected_paths: pack.selectedPaths,
+      total_bytes: pack.totalBytes,
+    });
+    expect(manifest.files).toHaveLength(6);
+    expect(JSON.stringify(manifest)).not.toContain(fixture.wikiRoot);
+    expect(pack.hashes).toEqual(expect.objectContaining({
+      "AGENTS.md": expect.stringMatching(/^[0-9a-f]{64}$/),
+      "wiki/concepts/agent-harnesses.md": expect.stringMatching(/^[0-9a-f]{64}$/),
+    }));
+  });
+
+  it("rejects traversal and absolute raw source pointers", () => {
+    const fixture = createWiki();
+    for (const rawRelativePath of [
+      "/tmp/article.md",
+      "../raw/article.md",
+      "Research/karpathy-llm-wiki/raw/../wiki/overview.md",
+      "C:\\temp\\article.md",
+    ]) {
+      expect(() => buildArticleContextPack(articleItem(rawRelativePath), {
+        wikiRoot: fixture.wikiRoot,
+        runDirectory: fixture.runDirectory,
+        maxBytes: 160_000,
+        workflowInstructions: "instructions",
+      })).toThrow(ArticleWorkflowBlockedError);
+    }
+  });
+
+  it("rejects a symlinked raw source", () => {
+    const fixture = createWiki();
+    const outside = join(fixture.root, "outside.md");
+    writeFileSync(outside, "# Outside\n");
+    const linkedName = "linked--bbbbbbbbbbbb.md";
+    symlinkSync(outside, join(fixture.wikiRoot, "raw", linkedName), "file");
+
+    expect(() => buildArticleContextPack(
+      articleItem(`Research/karpathy-llm-wiki/raw/${linkedName}`),
+      {
+        wikiRoot: fixture.wikiRoot,
+        runDirectory: fixture.runDirectory,
+        maxBytes: 160_000,
+        workflowInstructions: "instructions",
+      },
+    )).toThrow(ArticleWorkflowBlockedError);
+  });
+
+  it("rejects non-regular, non-Markdown, and missing raw sources", () => {
+    const fixture = createWiki();
+    mkdirSync(join(fixture.wikiRoot, "raw", "directory.md"));
+    writeFileSync(join(fixture.wikiRoot, "raw", "article.txt"), "plain text");
+    for (const name of ["directory.md", "article.txt", "missing.md"]) {
+      expect(() => buildArticleContextPack(
+        articleItem(`Research/karpathy-llm-wiki/raw/${name}`),
+        {
+          wikiRoot: fixture.wikiRoot,
+          runDirectory: fixture.runDirectory,
+          maxBytes: 160_000,
+          workflowInstructions: "instructions",
+        },
+      )).toThrow(ArticleWorkflowBlockedError);
+    }
+  });
+
+  it("breaks equal relevance scores by ascending relative path", () => {
+    const fixture = createWiki();
+    writeMarkdown(join(fixture.wikiRoot, "wiki", "concepts", "zeta.md"), "# Agent Anthropic\n");
+    writeMarkdown(join(fixture.wikiRoot, "wiki", "concepts", "alpha.md"), "# Agent Anthropic\n");
+
+    expect(build(fixture).selectedPaths).toEqual([
+      "AGENTS.md",
+      "index.md",
+      "wiki/overview.md",
+      "wiki/concepts/alpha.md",
+      "wiki/concepts/zeta.md",
+    ]);
+  });
+
+  it("selects no more than six related candidate pages", () => {
+    const fixture = createWiki();
+    for (const name of ["a", "b", "c", "d", "e", "f", "g"]) {
+      writeMarkdown(
+        join(fixture.wikiRoot, "wiki", "concepts", `${name}.md`),
+        "# Agent Anthropic\n",
+      );
+    }
+
+    expect(build(fixture).selectedPaths).toEqual([
+      "AGENTS.md",
+      "index.md",
+      "wiki/overview.md",
+      "wiki/concepts/a.md",
+      "wiki/concepts/b.md",
+      "wiki/concepts/c.md",
+      "wiki/concepts/d.md",
+      "wiki/concepts/e.md",
+      "wiki/concepts/f.md",
+    ]);
+  });
+
+  it("blocks instead of truncating when required context exceeds the byte maximum", () => {
+    const fixture = createWiki();
+    const requiredBytes = [
+      join(fixture.wikiRoot, "raw", "article--aaaaaaaaaaaa.md"),
+      join(fixture.wikiRoot, "AGENTS.md"),
+      join(fixture.wikiRoot, "index.md"),
+      join(fixture.wikiRoot, "wiki", "overview.md"),
+    ].reduce((total, path) => total + Buffer.byteLength(readFileSync(path)), 0);
+
+    expect(() => build(fixture, { maxBytes: requiredBytes - 1 })).toThrow(
+      ArticleWorkflowBlockedError,
+    );
+    expect(() => build(fixture, { maxBytes: requiredBytes - 1 })).toThrow(
+      "Required article context exceeds",
+    );
+  });
+});
