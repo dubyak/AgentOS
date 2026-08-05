@@ -678,11 +678,12 @@ describe("CLI adapters", () => {
     });
   });
 
-  it("refuses to invoke isolated Claude without an API key", async () => {
+  it("refuses explicit Claude API-key mode without an API key", async () => {
     const adapter = new ClaudeAdapter({
       command: process.execPath,
       commandPrefix: [fixture, "probe-claude"],
       apiKey: null,
+      authMode: "api_key",
     });
     const request = adapterRequest();
     request.onProcessStarted = () => {
@@ -695,6 +696,67 @@ describe("CLI adapters", () => {
       status: "unsupported",
       error: expect.stringContaining("authentication"),
     });
+  });
+
+  it("uses a saved Claude subscription with isolated tools and configuration", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-claude-subscription-"));
+    const homeDirectory = join(directory, "home");
+    mkdirSync(homeDirectory);
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-subscription"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+    const started: string[] = [];
+    const finished: string[] = [];
+
+    const result = await adapter.start({
+      prompt: "prompt",
+      cwd: directory,
+      homeDirectory,
+      timeoutMs: 1_000,
+      onProcessStarted: (identity) => started.push(identity.ownershipToken),
+      onProcessFinished: (identity) => finished.push(identity.ownershipToken),
+    }, new AbortController().signal);
+    const invocation = JSON.parse(result.output);
+
+    expect(result.status).toBe("completed");
+    expect(invocation.env).toMatchObject({
+      HOME: "[REDACTED]",
+      CLAUDE_CONFIG_DIR: "[REDACTED]",
+    });
+    expect(invocation.env).not.toHaveProperty("ANTHROPIC_API_KEY");
+    expect(invocation.env).not.toHaveProperty("SSH_AUTH_SOCK");
+    expect(invocation.args).toEqual(expect.arrayContaining([
+      "--no-session-persistence",
+      "--strict-mcp-config",
+      "--tools",
+      "",
+      "--permission-mode",
+      "plan",
+    ]));
+    expect(started).toHaveLength(3);
+    expect(finished).toEqual(started);
+  });
+
+  it("blocks Claude subscription work when CLI login is required", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-subscription-missing"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      transient: false,
+      error: expect.stringContaining("claude"),
+    });
+    expect(result.error).toContain("/login");
   });
 
   it("invokes Claude with verbose stream output, no tools, no MCP, and no session persistence", async () => {

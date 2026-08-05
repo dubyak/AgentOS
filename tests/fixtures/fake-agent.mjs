@@ -146,6 +146,27 @@ if (mode === "success") {
     await readStdin();
     process.stdout.write('{"type":"result","result":"claude complete"}\n');
   }
+} else if (mode === "probe-claude-subscription" || mode === "probe-claude-subscription-missing") {
+  if (process.argv.includes("auth") && process.argv.includes("status")) {
+    const loggedIn = mode === "probe-claude-subscription";
+    process.stdout.write(JSON.stringify({
+      loggedIn,
+      authMethod: loggedIn ? "claude.ai" : "none",
+      apiProvider: "firstParty",
+    }) + "\n");
+    if (!loggedIn) process.exitCode = 1;
+  } else if (process.argv.includes("--help")) {
+    process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
+  } else {
+    await readStdin();
+    const text = JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), env: {
+      HOME: process.env.HOME,
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+    }});
+    process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");
+  }
 } else if (mode === "probe-codex-isolated") {
   if (process.argv.includes("--help")) {
     process.stdout.write("--json --ephemeral -C --sandbox --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");

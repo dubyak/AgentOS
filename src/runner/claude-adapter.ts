@@ -9,6 +9,7 @@ export interface ClaudeAdapterOptions {
   command?: string;
   commandPrefix?: readonly string[];
   apiKey?: string | null;
+  authMode?: "auto" | "api_key" | "subscription";
 }
 
 const CLAUDE_REQUIRED_FLAGS = [
@@ -68,21 +69,27 @@ export class ClaudeAdapter implements AgentAdapter {
   private readonly command: string;
   private readonly commandPrefix: readonly string[];
   private readonly apiKey: string | undefined;
+  private readonly authMode: "auto" | "api_key" | "subscription";
 
   constructor(options: ClaudeAdapterOptions = {}) {
     this.command = options.command ?? "claude";
     this.commandPrefix = options.commandPrefix ?? [];
     this.apiKey = options.apiKey === undefined ? process.env.ANTHROPIC_API_KEY : options.apiKey ?? undefined;
+    this.authMode = options.authMode ?? "auto";
   }
 
   async start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult> {
     if (signal.aborted) return { status: "cancelled", output: "" };
     const apiKey = this.apiKey?.trim();
-    if (!apiKey) {
+    const selectedAuthMode = this.authMode === "auto"
+      ? apiKey ? "api_key" : "subscription"
+      : this.authMode;
+    if (selectedAuthMode === "api_key" && !apiKey) {
       return {
         status: "unsupported",
         output: "",
         error: "Claude authentication is unavailable; set ANTHROPIC_API_KEY",
+        transient: false,
       };
     }
     const claudeConfigDirectory = join(request.homeDirectory, ".claude");
@@ -92,8 +99,8 @@ export class ClaudeAdapter implements AgentAdapter {
     const environment: NodeJS.ProcessEnv = {
       HOME: request.homeDirectory,
       CLAUDE_CONFIG_DIR: claudeConfigDirectory,
-      ANTHROPIC_API_KEY: apiKey,
     };
+    if (selectedAuthMode === "api_key") environment.ANTHROPIC_API_KEY = apiKey;
     let helpIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
     let help: ProcessResult;
     try {
@@ -124,6 +131,45 @@ export class ClaudeAdapter implements AgentAdapter {
         output: "",
         error: `Claude is missing required capabilities: ${missing.join(", ") || "--help"}`,
       };
+    }
+
+    if (selectedAuthMode === "subscription") {
+      let authIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
+      let auth: ProcessResult;
+      try {
+        auth = await runProcess({
+          command: this.command,
+          args: [...this.commandPrefix, "auth", "status"],
+          stdin: "",
+          signal,
+          cwd: request.cwd,
+          timeoutMs: Math.min(request.timeoutMs ?? 5_000, 5_000),
+          maxOutputBytes: 64 * 1024,
+          env: environment,
+          onProcessStarted: (identity) => {
+            authIdentity = identity;
+            request.onProcessStarted(identity);
+          },
+        });
+      } finally {
+        if (authIdentity !== undefined) request.onProcessFinished(authIdentity);
+      }
+      if (auth.status === "cancelled") return processFailure(auth);
+      let loggedIn = false;
+      if (auth.status === "completed") {
+        try {
+          const status = JSON.parse(auth.output) as { loggedIn?: unknown };
+          loggedIn = status.loggedIn === true;
+        } catch {}
+      }
+      if (!loggedIn) {
+        return {
+          status: "unsupported",
+          output: "",
+          error: "Claude subscription login is required; run claude and use /login",
+          transient: false,
+        };
+      }
     }
 
     let processIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
