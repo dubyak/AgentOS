@@ -26,9 +26,25 @@ export AGENTOS_DATA_DIR="/absolute/path/to/agentos-data"
 AGENTOS_REQUIRED_ADAPTERS="codex,claude" ./scripts/agentos doctor
 ```
 
-Codex passes the adapter check only when the required safety flags and a nonempty `OPENAI_API_KEY` are available. Interactive Codex login state and `auth.json` are deliberately ignored because a read-only agent could still read a real credential directory. Every run uses a private, empty `CODEX_HOME` under its isolated home; the API key is passed only to the Codex process, excluded from the agent shell environment, and redacted as an exact value from captured output.
+AgentOS uses provider subscription sessions by default. Check or establish them interactively before starting the service:
 
-Claude runs use an isolated configuration directory and require `ANTHROPIC_API_KEY`; an interactive Claude login outside AgentOS does not make the isolated adapter available.
+```bash
+codex login status
+codex login                 # only when status reports no login
+
+claude auth status
+claude                      # then use /login when login is required
+```
+
+`doctor` reports one of four provider states under `adapters.details`: `ready`, `login_required`, `unsupported`, or `unavailable`. A ready provider also reports `subscription` or `api_key` as its authentication mode. The command never initiates login.
+
+Codex subscription runs let the Codex parent process use the existing `CODEX_HOME`, but model-generated commands receive an isolated `HOME`, no inherited shell environment, ignored user config and rules, and a permission profile that denies reads outside the run workspace except for minimal system runtime paths. Codex runs are ephemeral.
+
+Claude subscription runs rely on the authentication owned by Claude Code. On macOS, Claude Code accesses its credential through Keychain. Model execution still receives an isolated `HOME` and configuration directory, an empty MCP configuration, no tools, plan permission mode, and no session persistence.
+
+If `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is explicitly present in the service environment, AgentOS uses that provider's API-key mode instead. API keys are passed only to the provider parent process and redacted from captured output. Do not place API keys or OAuth tokens directly in a LaunchAgent plist.
+
+Missing login, expired authentication, unsupported safety flags, and exhausted provider limits block the affected work item without automatic retry. Other adapters and queued work remain available.
 
 ## Start and stop
 
