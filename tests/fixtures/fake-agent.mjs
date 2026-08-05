@@ -211,7 +211,7 @@ if (mode === "success") {
   if (process.argv.includes("--help")) {
     process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
   } else {
-    process.stderr.write("429 rate limit exceeded; retry after 2 seconds\n");
+    process.stderr.write("Server is temporarily limiting requests (not your usage limit)\n");
     process.exitCode = 1;
   }
 } else if (mode === "probe-codex-isolated") {

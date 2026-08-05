@@ -41,7 +41,7 @@ function processFailure(
   authMode?: "api_key" | "subscription",
 ): AgentResult {
   const failureText = `${result.output}\n${result.error}`;
-  const nonRetryableLimit = /\busage\s+limit(?:\s+(?:reached|exhausted))?\b|\bquota\s+(?:exhausted|depleted|reached)\b|\bcredits?\s+(?:exhausted|depleted)\b/i
+  const nonRetryableLimit = /\busage\s+limit\s+(?:reached|exhausted)\b|\bquota\s+(?:exhausted|depleted|reached)\b|\bcredits?\s+(?:exhausted|depleted)\b/i
     .test(failureText);
   const authenticationFailure = /\b401\b|authentication_error|oauth.{0,40}(?:expired|revoked)|(?:token|session).{0,40}(?:expired|revoked)|not logged in|unauthorized/i
     .test(failureText);

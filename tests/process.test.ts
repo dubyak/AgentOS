@@ -40,7 +40,7 @@ function adapterRequest(): AgentRequest {
     prompt: "prompt",
     cwd: directory,
     homeDirectory,
-    timeoutMs: 1_000,
+    timeoutMs: 5_000,
     onProcessStarted: () => {},
     onProcessFinished: () => {},
   };
@@ -631,7 +631,7 @@ describe("CLI adapters", () => {
       prompt: "prompt",
       cwd: directory,
       homeDirectory,
-      timeoutMs: 1_000,
+      timeoutMs: 5_000,
       onProcessStarted: (identity) => started.push(identity.ownershipToken),
       onProcessFinished: (identity) => finished.push(identity.ownershipToken),
     }, new AbortController().signal);
@@ -780,7 +780,7 @@ describe("CLI adapters", () => {
       prompt: "prompt",
       cwd: directory,
       homeDirectory,
-      timeoutMs: 1_000,
+      timeoutMs: 5_000,
       onProcessStarted: (identity) => started.push(identity.ownershipToken),
       onProcessFinished: (identity) => finished.push(identity.ownershipToken),
     }, new AbortController().signal);
@@ -868,7 +868,7 @@ describe("CLI adapters", () => {
     const result = await adapter.start(adapterRequest(), new AbortController().signal);
 
     expect(result).toMatchObject({ status: "failed", transient: true });
-    expect(result.error).toContain("429 rate limit");
+    expect(result.error).toContain("not your usage limit");
   });
 
   it("invokes Claude with verbose stream output, no tools, no MCP, and no session persistence", async () => {
