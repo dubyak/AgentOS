@@ -54,6 +54,25 @@ Missing login, expired authentication, unsupported safety flags, and exhausted p
 
 Open <http://127.0.0.1:4310>. When prompted, enter the local access key stored in the runtime directory's `install-secret` file. Stop the foreground service with `Ctrl-C`.
 
+For the installed macOS LaunchAgent, rebuild before restarting the exact service label. Unload only this AgentOS service, then reload its existing plist:
+
+```bash
+npm run build
+launchctl bootout "gui/$(id -u)/com.example.agentos" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.example.agentos.plist"
+```
+
+Verify the installation and the nonce-bound health response without printing the install secret:
+
+```bash
+./scripts/agentos doctor
+health_nonce="$(openssl rand -hex 32)"
+curl --fail --silent --show-error \
+  "http://127.0.0.1:4310/api/health?nonce=$health_nonce"
+```
+
+The health JSON must identify `service` as `agentos`, echo the nonce, and include a 64-character hexadecimal proof. `doctor` verifies that proof against the private install secret.
+
 ## Ingest work
 
 ```bash

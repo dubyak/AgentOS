@@ -28,6 +28,7 @@ describe("operational Kanban browser", () => {
   let origin: string;
   let reviewItemId: string;
   let completedItemId: string;
+  let articleItemId: string;
   let server: ReturnType<typeof buildServer>;
   let database: ReturnType<typeof openDatabase>;
   let repository: AgentRepository;
@@ -91,6 +92,50 @@ describe("operational Kanban browser", () => {
       exitCode: 0,
     });
 
+    const articleItem = repository.ingest({
+      source: "openclaw_article",
+      source_event_id: `url:${"a".repeat(64)}`,
+      title: "Published article snapshot",
+      workflow: "article",
+      payload: {
+        raw_relative_path: "Research/karpathy-llm-wiki/raw/test-article--aaaaaaaaaaaa.md",
+        canonical_url: "https://example.com/test-article",
+        captured_at: "2026-08-05T14:30:00.000Z",
+        capture_channel: "openclaw",
+      },
+      requested_engine: "fake",
+      classification: "internal",
+      project: "personal-knowledge",
+    });
+    articleItemId = articleItem.id;
+    repository.transition(articleItem.id, "ready");
+    const articleRun = repository.claimNext({ engine: "fake" })!;
+    const articleArtifactDirectory = join(directory, "runs", articleRun.run.id, "published", "wiki", "sources");
+    mkdirSync(articleArtifactDirectory, { recursive: true });
+    const articleArtifactPath = join(articleArtifactDirectory, "test-article--aaaaaaaaaaaa.md");
+    writeFileSync(articleArtifactPath, "# Test article snapshot\n");
+    database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      "artifact-article-snapshot",
+      articleItem.id,
+      articleRun.run.id,
+      "obsidian.markdown",
+      articleArtifactPath,
+      JSON.stringify({
+        label: "wiki/sources/test-article--aaaaaaaaaaaa.md",
+        media_type: "text/markdown",
+        vault_relative_path: "wiki/sources/test-article--aaaaaaaaaaaa.md",
+      }),
+      new Date().toISOString(),
+    );
+    repository.finishRun(articleRun.run.id, articleRun.run.attemptToken, {
+      state: "completed",
+      output: "Published article knowledge.",
+      exitCode: 0,
+    });
+
     const port = await reservePort();
     origin = `http://127.0.0.1:${port}`;
     server = buildServer({
@@ -129,6 +174,10 @@ describe("operational Kanban browser", () => {
     await expect(page.locator(`.queue-item[data-id="${reviewItemId}"]`).count()).resolves.toBe(1);
     await expect(page.locator(`.queue-item[data-id="${completedItemId}"]`).count()).resolves.toBe(0);
     await expect(page.locator(`.history-item[data-id="${completedItemId}"]`).count()).resolves.toBe(1);
+    await expect(page.locator(`.history-item[data-id="${articleItemId}"]`).count()).resolves.toBe(1);
+    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "0", "1"]);
+    await expect(page.locator("#attention-count").textContent()).resolves.toBe("1");
+    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("1");
     await expect(page.getByRole("button", { name: "Attention" }).getAttribute("aria-pressed")).resolves.toBe("true");
 
     const reviewCard = page.locator(`.run-card[data-id="${reviewItemId}"]`);
@@ -187,6 +236,27 @@ describe("operational Kanban browser", () => {
     await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Completed browser work");
     await expect(page.locator(".detail-actions button").count()).resolves.toBe(0);
     await expect(page.locator(".detail-actions").textContent()).resolves.toContain("No actions are valid in this state.");
+
+    await page.keyboard.press("Escape");
+    await page.locator(`.history-item[data-id="${articleItemId}"]`).click();
+    await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Published article snapshot");
+    expect(await page.locator(".execution-stage").allTextContents()).toEqual([
+      "Captured",
+      "Planned",
+      "Running",
+      "Human review",
+      "Published",
+    ]);
+    await expect(page.locator('.execution-stage').last().getAttribute("data-status")).resolves.toBe("complete");
+    await expect(page.locator('.artifact-list a').textContent()).resolves.toBe(
+      "wiki/sources/test-article--aaaaaaaaaaaa.md · obsidian.markdown",
+    );
+    await expect(page.locator('.artifact-list a').getAttribute("href")).resolves.toBe(
+      "/api/artifacts/artifact-article-snapshot",
+    );
+    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "0", "1"]);
+    await expect(page.locator("#attention-count").textContent()).resolves.toBe("1");
+    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("1");
     await page.close();
   }, 20_000);
 

@@ -1,0 +1,8 @@
+{
+  "source_url": "https://example.com/test-article",
+  "title": "Test article",
+  "raw_markdown": "# Test article\n\nThis harmless public fixture describes restart-safe article publication.",
+  "captured_at": "2026-08-05T14:30:00.000Z",
+  "capture_channel": "openclaw",
+  "requested_engine": "fake"
+}
