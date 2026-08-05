@@ -235,4 +235,52 @@ describe("article context pack", () => {
       "Required article context exceeds",
     );
   });
+
+  it("counts prompt scaffolding in the byte maximum", () => {
+    const fixture = createWiki();
+    const requiredContentBytes = [
+      join(fixture.wikiRoot, "raw", "article--aaaaaaaaaaaa.md"),
+      join(fixture.wikiRoot, "AGENTS.md"),
+      join(fixture.wikiRoot, "index.md"),
+      join(fixture.wikiRoot, "wiki", "overview.md"),
+    ].reduce((total, path) => total + Buffer.byteLength(readFileSync(path)), 0);
+
+    expect(() => build(fixture, {
+      maxBytes: requiredContentBytes,
+      workflowInstructions: "",
+    })).toThrow("Required article context exceeds");
+  });
+
+  it("counts UTF-8 workflow instructions in the byte maximum", () => {
+    const fixture = createWiki();
+    const requiredContentBytes = [
+      join(fixture.wikiRoot, "raw", "article--aaaaaaaaaaaa.md"),
+      join(fixture.wikiRoot, "AGENTS.md"),
+      join(fixture.wikiRoot, "index.md"),
+      join(fixture.wikiRoot, "wiki", "overview.md"),
+    ].reduce((total, path) => total + Buffer.byteLength(readFileSync(path)), 0);
+
+    expect(() => build(fixture, {
+      maxBytes: requiredContentBytes + 1,
+      workflowInstructions: "é".repeat(400),
+    })).toThrow("Required article context exceeds");
+  });
+
+  it("drops optional pages before blocking on the final prompt byte maximum", () => {
+    const unlimitedFixture = createWiki({ relevantPages: true });
+    const unlimited = build(unlimitedFixture);
+    const maxBytes = Buffer.byteLength(unlimited.prompt, "utf8") - 1;
+    const cappedFixture = createWiki({ relevantPages: true });
+
+    const capped = build(cappedFixture, { maxBytes });
+
+    expect(capped.selectedPaths).toEqual([
+      "AGENTS.md",
+      "index.md",
+      "wiki/overview.md",
+      "wiki/concepts/agent-harnesses.md",
+    ]);
+    expect(capped.totalBytes).toBe(Buffer.byteLength(capped.prompt, "utf8"));
+    expect(capped.totalBytes).toBeLessThanOrEqual(maxBytes);
+  });
 });

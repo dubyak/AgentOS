@@ -213,6 +213,23 @@ function withoutLiveVault(value: string, wikiRoot: string): string {
   return wikiRoot === "" ? value : value.replaceAll(wikiRoot, "[live-vault]");
 }
 
+function buildPrompt(
+  item: WorkItem,
+  rawFile: ContextFile,
+  selectedFiles: readonly ContextFile[],
+  workflowInstructions: string,
+  wikiRoot: string,
+): string {
+  const sections = [
+    "# Article workflow context",
+    `Source event: ${item.source_event_id}`,
+    `## ${rawFile.runPath}\n\n${rawFile.content}`,
+    ...selectedFiles.map((file) => `## ${file.runPath}\n\n${file.content}`),
+    `## Workflow instructions\n\n${workflowInstructions}`,
+  ];
+  return withoutLiveVault(sections.join("\n\n"), wikiRoot);
+}
+
 export function buildArticleContextPack(
   item: WorkItem,
   options: {
@@ -237,20 +254,33 @@ export function buildArticleContextPack(
     path,
     readRegularFile(join(options.wikiRoot, ...path.split("/")), `Required context ${path}`),
   ));
-  const requiredBytes = rawFile.bytes
-    + requiredFiles.reduce((total, file) => total + file.bytes, 0);
-  if (requiredBytes > options.maxBytes) {
-    throw blocked(`Required article context exceeds ${options.maxBytes} bytes`);
-  }
 
   const rawTerms = tokens(`${item.title}\n${rawContent}`);
   const selectedCandidates = optionalCandidates(options.wikiRoot, rawTerms).slice(0, 6);
-  let totalBytes = requiredBytes
-    + selectedCandidates.reduce((total, file) => total + file.bytes, 0);
+  let selectedFiles: ContextFile[] = [...requiredFiles, ...selectedCandidates];
+  let prompt = buildPrompt(
+    item,
+    rawFile,
+    selectedFiles,
+    options.workflowInstructions,
+    options.wikiRoot,
+  );
+  let totalBytes = Buffer.byteLength(prompt, "utf8");
   while (totalBytes > options.maxBytes && selectedCandidates.length > 0) {
-    totalBytes -= selectedCandidates.pop()!.bytes;
+    selectedCandidates.pop();
+    selectedFiles = [...requiredFiles, ...selectedCandidates];
+    prompt = buildPrompt(
+      item,
+      rawFile,
+      selectedFiles,
+      options.workflowInstructions,
+      options.wikiRoot,
+    );
+    totalBytes = Buffer.byteLength(prompt, "utf8");
   }
-  const selectedFiles: ContextFile[] = [...requiredFiles, ...selectedCandidates];
+  if (totalBytes > options.maxBytes) {
+    throw blocked(`Required article context exceeds ${options.maxBytes} bytes`);
+  }
   const selectedPaths = selectedFiles.map((file) => file.path);
   const hashes = Object.fromEntries(selectedFiles.map((file) => [file.path, file.sha256]));
 
@@ -276,15 +306,8 @@ export function buildArticleContextPack(
     mode: 0o600,
   });
 
-  const sections = [
-    "# Article workflow context",
-    `Source event: ${item.source_event_id}`,
-    `## ${rawFile.runPath}\n\n${rawFile.content}`,
-    ...selectedFiles.map((file) => `## ${file.runPath}\n\n${file.content}`),
-    `## Workflow instructions\n\n${options.workflowInstructions}`,
-  ];
   return {
-    prompt: withoutLiveVault(sections.join("\n\n"), options.wikiRoot),
+    prompt,
     manifestPath,
     selectedPaths,
     hashes,
