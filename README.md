@@ -32,3 +32,9 @@ To provision Chromium explicitly before running tests:
 ```sh
 npm run browser:install
 ```
+
+## OpenClaw article capture
+
+OpenClaw is the initial phone adapter for article capture. Install the capture-only `agentos-article` skill with the preview-first commands in [the runbook](docs/runbook.md); it submits readable Markdown to AgentOS over stdin and performs no wiki curation or downstream Slack/Jira action.
+
+Direct Slack intake is outside this slice. Ordinary AgentOS runs remain MCP-free.

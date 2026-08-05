@@ -5,7 +5,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -190,5 +192,122 @@ describe("routine installer", () => {
 
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout.trim()).toMatch(/^[0-9a-f-]{36}$/);
+  });
+});
+
+describe("OpenClaw article handoff", () => {
+  function createOpenClawLayout() {
+    const root = mkdtempSync(join(tmpdir(), "agentos-openclaw-installer-"));
+    const target = join(root, "skills");
+    mkdirSync(target);
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    return { root, target };
+  }
+
+  function runOpenClawInstaller(target: string, apply = false, extra: string[] = []) {
+    return spawnSync(
+      "scripts/install-openclaw-routine.sh",
+      ["--target", target, ...(apply ? ["--apply"] : []), ...extra],
+      { cwd: process.cwd(), encoding: "utf8" },
+    );
+  }
+
+  it("defines a capture-only phone-channel skill with explicit natural-language intent", () => {
+    const skill = readFileSync("routines/openclaw-article/SKILL.md", "utf8");
+
+    expect(skill).toContain("name: agentos-article");
+    expect(skill).toMatch(/existing OpenClaw phone channel/i);
+    expect(skill).toMatch(/save this article|process this article/i);
+    expect(skill).toMatch(/bare URL.*insufficient/i);
+    expect(skill).toMatch(/readable.*Markdown/i);
+    expect(skill).toContain('"capture_channel": "openclaw"');
+    expect(skill).toContain('"requested_engine": "codex"');
+    expect(skill.match(/agentos capture-article --json -/g)).toHaveLength(1);
+    expect(skill).toMatch(/exactly once/i);
+    expect(skill).toMatch(/stdin/i);
+    expect(skill).toMatch(/never.*argv/i);
+  });
+
+  it("stops after submission and retries only the identical uncertain payload", () => {
+    const skill = readFileSync("routines/openclaw-article/SKILL.md", "utf8");
+
+    expect(skill).toMatch(/retry the identical (JSON )?payload/i);
+    expect(skill).toMatch(/uncertain submission/i);
+    expect(skill).toMatch(/capture fails[\s\S]*originating OpenClaw conversation/i);
+    expect(skill).toMatch(/do not submit.*partial/i);
+    expect(skill).toMatch(/do not write.*wiki[\s\S]*source[\s\S]*concept[\s\S]*index[\s\S]*log/i);
+    expect(skill).toMatch(/do not post to Slack/i);
+    expect(skill).toMatch(/do not create Jira/i);
+    expect(skill).toMatch(/do not advance AgentOS state/i);
+  });
+
+  it("previews the one skill destination without copying", () => {
+    const { target } = createOpenClawLayout();
+
+    const result = runOpenClawInstaller(target);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(
+      `${join(process.cwd(), "routines", "openclaw-article", "SKILL.md")} -> ${join(target, "agentos-article", "SKILL.md")}`,
+    );
+    expect(existsSync(join(target, "agentos-article"))).toBe(false);
+  });
+
+  it("applies only the OpenClaw skill and preserves executable installer behavior", () => {
+    const { target } = createOpenClawLayout();
+    const configPath = join(target, "openclaw.json");
+    writeFileSync(configPath, "keep-config\n");
+
+    const result = runOpenClawInstaller(target, true);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(target, "agentos-article", "SKILL.md"), "utf8")).toBe(
+      readFileSync("routines/openclaw-article/SKILL.md", "utf8"),
+    );
+    expect(readFileSync(configPath, "utf8")).toBe("keep-config\n");
+    expect(readdirSync(target).sort()).toEqual(["agentos-article", "openclaw.json"]);
+    expect(() => accessSync("scripts/install-openclaw-routine.sh", constants.X_OK)).not.toThrow();
+  });
+
+  it("requires an existing real target directory and exact arguments", () => {
+    const { root, target } = createOpenClawLayout();
+    const missing = join(root, "missing");
+    const file = join(root, "file-target");
+    const linked = join(root, "linked-target");
+    writeFileSync(file, "not a directory\n");
+    symlinkSync(target, linked, "dir");
+
+    for (const result of [
+      runOpenClawInstaller(missing),
+      runOpenClawInstaller(file),
+      runOpenClawInstaller(linked),
+      runOpenClawInstaller(target, false, ["--unknown"]),
+    ]) {
+      expect(result.status).not.toBe(0);
+    }
+  });
+
+  it("refuses existing file, directory, and symlink destinations without overwriting", () => {
+    for (const kind of ["file", "directory", "symlink"] as const) {
+      const { root, target } = createOpenClawLayout();
+      const destination = join(target, "agentos-article");
+      const marker = join(root, `${kind}-marker`);
+      writeFileSync(marker, "keep me\n");
+      if (kind === "file") writeFileSync(destination, "keep me\n");
+      if (kind === "directory") {
+        mkdirSync(destination);
+        writeFileSync(join(destination, "marker.txt"), "keep me\n");
+      }
+      if (kind === "symlink") symlinkSync(marker, destination, "file");
+
+      const result = runOpenClawInstaller(target, true);
+
+      expect(result.status, kind).not.toBe(0);
+      if (kind === "file") expect(readFileSync(destination, "utf8")).toBe("keep me\n");
+      if (kind === "directory") {
+        expect(readFileSync(join(destination, "marker.txt"), "utf8")).toBe("keep me\n");
+      }
+      if (kind === "symlink") expect(readFileSync(marker, "utf8")).toBe("keep me\n");
+    }
   });
 });

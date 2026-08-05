@@ -117,6 +117,26 @@ export PATH="$HOME/.local/bin:$PATH"
 agentos doctor
 ```
 
+## Install the OpenClaw article capture skill
+
+OpenClaw remains the initial phone adapter for article capture. Its `agentos-article` workspace skill extracts readable source Markdown and metadata, submits one JSON envelope to the local `agentos capture-article --json -` command over stdin, and stops. It does not curate the wiki, advance AgentOS state, or contact Slack or Jira.
+
+Preview the single destination first:
+
+```bash
+./scripts/install-openclaw-routine.sh --target "$HOME/Documents/vault/skills"
+```
+
+Apply only after the preview is correct:
+
+```bash
+./scripts/install-openclaw-routine.sh --target "$HOME/Documents/vault/skills" --apply
+```
+
+The target directory must already exist and must not be a symlink. The installer refuses an existing `agentos-article` destination and does not edit any OpenClaw skill, channel, memory, heartbeat, or configuration file.
+
+Direct Slack intake is outside this article-capture slice. Ordinary AgentOS provider runs remain MCP-free.
+
 ## Back up the database
 
 Stop AgentOS with `Ctrl-C` before copying the SQLite database, then run:
