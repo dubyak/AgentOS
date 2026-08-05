@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants,
+  fstatSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -35,6 +38,14 @@ interface CaptureMetadata {
   capturedAt?: string;
 }
 
+interface LiteralArticleUrlParts {
+  protocol: "http:" | "https:";
+  hostname: string;
+  port?: string;
+  path: string;
+  query: string;
+}
+
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -43,20 +54,57 @@ function canonicalRawMarkdown(value: string): string {
   return `${value.replace(/\r\n?/g, "\n").replace(/\n+$/g, "")}\n`;
 }
 
-export function normalizeArticleUrl(value: string): string {
-  const url = new URL(value);
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
+function literalArticleUrlParts(value: string): LiteralArticleUrlParts {
+  const match = value.match(
+    /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(?:#.*)?$/s,
+  );
+  if (!match) throw new Error("Invalid article URL");
+  const parsed = new URL(value);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Article URL must use HTTP(S)");
   }
-  if (url.username !== "" || url.password !== "") {
+  if (parsed.username !== "" || parsed.password !== "" || match[2]!.includes("@")) {
     throw new Error("Article URL must not contain credentials");
   }
-  url.hash = "";
-  if ((url.protocol === "http:" && url.port === "80")
-    || (url.protocol === "https:" && url.port === "443")) {
-    url.port = "";
+
+  const authority = match[2]!;
+  let hostname: string;
+  let port: string | undefined;
+  if (authority.startsWith("[")) {
+    const closingBracket = authority.indexOf("]");
+    if (closingBracket === -1) throw new Error("Invalid article URL");
+    hostname = authority.slice(0, closingBracket + 1);
+    const suffix = authority.slice(closingBracket + 1);
+    if (suffix !== "") {
+      if (!/^:\d+$/.test(suffix)) throw new Error("Invalid article URL");
+      port = suffix.slice(1);
+    }
+  } else {
+    const separator = authority.lastIndexOf(":");
+    if (separator === -1) {
+      hostname = authority;
+    } else {
+      hostname = authority.slice(0, separator);
+      port = authority.slice(separator + 1);
+      if (!/^\d+$/.test(port)) throw new Error("Invalid article URL");
+    }
   }
-  return url.href;
+  if (hostname === "") throw new Error("Invalid article URL");
+  return {
+    protocol: parsed.protocol,
+    hostname,
+    port,
+    path: match[3]!,
+    query: match[4] ?? "",
+  };
+}
+
+export function normalizeArticleUrl(value: string): string {
+  const parts = literalArticleUrlParts(value);
+  const defaultPort = (parts.protocol === "http:" && Number(parts.port) === 80)
+    || (parts.protocol === "https:" && Number(parts.port) === 443);
+  const port = parts.port === undefined || defaultPort ? "" : `:${parts.port}`;
+  return `${parts.protocol}//${parts.hostname.toLowerCase()}${port}${parts.path}${parts.query}`;
 }
 
 export function articleSourceEventId(input: ArticleCaptureInput): string {
@@ -77,8 +125,8 @@ function slugify(value: string): string {
 
 function articleSlug(input: ParsedArticleCaptureInput, normalizedUrl?: string): string {
   if (normalizedUrl !== undefined) {
-    const url = new URL(normalizedUrl);
-    const segments = url.pathname.split("/").filter(Boolean);
+    const url = literalArticleUrlParts(normalizedUrl);
+    const segments = url.path.split("/").filter(Boolean);
     const candidate = segments.at(-1) ?? url.hostname;
     try {
       return slugify(decodeURIComponent(candidate));
@@ -91,7 +139,24 @@ function articleSlug(input: ParsedArticleCaptureInput, normalizedUrl?: string): 
 }
 
 function captureMetadata(path: string): CaptureMetadata {
-  const markdown = readFileSync(path, "utf8");
+  const status = lstatSync(path);
+  if (status.isSymbolicLink()) throw new Error("Article raw capture must not be a symlink");
+  let descriptor: number | undefined;
+  let markdown: string;
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!fstatSync(descriptor).isFile()) {
+      throw new Error("Article raw capture must be a regular file");
+    }
+    markdown = readFileSync(descriptor, "utf8");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ELOOP") {
+      throw new Error("Article raw capture must not be a symlink");
+    }
+    throw error;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
   const frontmatter = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
   if (frontmatter === undefined) throw new Error("Article raw capture is missing frontmatter");
   const sourceMatch = frontmatter.match(/^source_event_id:\s*(.+)$/m);
@@ -163,7 +228,30 @@ function fallbackTitle(input: ParsedArticleCaptureInput, normalizedUrl?: string)
   if (input.title !== undefined) return input.title;
   const heading = input.raw_markdown.match(/^#\s+(.+)$/m)?.[1]?.trim();
   if (heading) return heading;
-  return normalizedUrl === undefined ? "Captured article" : new URL(normalizedUrl).hostname;
+  return normalizedUrl === undefined
+    ? "Captured article"
+    : literalArticleUrlParts(normalizedUrl).hostname;
+}
+
+function requireDirectoryWithoutSymlinks(path: string): void {
+  const status = lstatSync(path);
+  if (status.isSymbolicLink()) throw new Error("Article capture path must not contain a symlink");
+  if (!status.isDirectory()) throw new Error("Article capture path must contain only directories");
+}
+
+function ensureRawDirectory(vaultRoot: string): string {
+  requireDirectoryWithoutSymlinks(vaultRoot);
+  let current = vaultRoot;
+  for (const segment of ["Research", "karpathy-llm-wiki", "raw"]) {
+    current = join(current, segment);
+    try {
+      mkdirSync(current, { mode: 0o700 });
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    }
+    requireDirectoryWithoutSymlinks(current);
+  }
+  return current;
 }
 
 export function captureArticle(
@@ -178,13 +266,7 @@ export function captureArticle(
   const sourceEventId = articleSourceEventId(parsed);
   const digest = sourceEventId.slice(sourceEventId.indexOf(":") + 1);
   const shortHash = digest.slice(0, 12);
-  const rawDirectory = join(
-    options.vaultRoot,
-    "Research",
-    "karpathy-llm-wiki",
-    "raw",
-  );
-  mkdirSync(rawDirectory, { recursive: true });
+  const rawDirectory = ensureRawDirectory(options.vaultRoot);
 
   const existingNames = readdirSync(rawDirectory)
     .filter((name) => name.endsWith(`--${shortHash}.md`));

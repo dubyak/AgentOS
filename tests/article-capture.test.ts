@@ -1,4 +1,11 @@
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,6 +47,9 @@ describe("article capture identity", () => {
     );
     expect(normalizeArticleUrl("http://EXAMPLE.com:8080/A?b=2&b=1")).toBe(
       "http://example.com:8080/A?b=2&b=1",
+    );
+    expect(normalizeArticleUrl("HTTPS://Example.COM:443/a/../b?next=/x/../y#section")).toBe(
+      "https://example.com/a/../b?next=/x/../y",
     );
   });
 
@@ -208,6 +218,46 @@ describe("immutable raw article capture", () => {
     expect(() => captureArticle(repository, input, { vaultRoot })).toThrow(
       "missing source_event_id",
     );
+    expect(repository.listWorkItems()).toHaveLength(0);
+  });
+
+  it("rejects a symlinked directory in the configured raw path", () => {
+    const { repository, vaultRoot } = temporaryRepository();
+    const outside = join(vaultRoot, "..", "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, join(vaultRoot, "Research"), "dir");
+
+    expect(() => captureArticle(repository, {
+      source_url: "https://example.com/symlinked-directory",
+      raw_markdown: "must stay inside the vault",
+    }, { vaultRoot })).toThrow("symlink");
+    expect(readdirSync(outside)).toEqual([]);
+    expect(repository.listWorkItems()).toHaveLength(0);
+  });
+
+  it("rejects an existing raw capture symlink without following it", () => {
+    const { repository, vaultRoot } = temporaryRepository();
+    const input = {
+      source_url: "https://example.com/symlinked-capture",
+      raw_markdown: "must not follow the raw file",
+    };
+    const sourceId = articleSourceEventId(input);
+    const shortHash = sourceId.slice("url:".length, "url:".length + 12);
+    const rawRoot = join(vaultRoot, "Research", "karpathy-llm-wiki", "raw");
+    mkdirSync(rawRoot, { recursive: true });
+    const outside = join(vaultRoot, "..", "outside-capture.md");
+    writeFileSync(outside, [
+      "---",
+      `source_event_id: ${JSON.stringify(sourceId)}`,
+      "---",
+      "",
+      "outside",
+      "",
+    ].join("\n"));
+    symlinkSync(outside, join(rawRoot, `symlinked-capture--${shortHash}.md`), "file");
+
+    expect(() => captureArticle(repository, input, { vaultRoot })).toThrow("symlink");
+    expect(readFileSync(outside, "utf8")).toContain("outside");
     expect(repository.listWorkItems()).toHaveLength(0);
   });
 });
