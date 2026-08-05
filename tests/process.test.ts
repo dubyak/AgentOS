@@ -656,7 +656,7 @@ describe("CLI adapters", () => {
       'permissions.agentos-readonly={ filesystem = { ":root" = "deny", ":minimal" = "read", ":workspace_roots" = { "." = "read" } }, network = { enabled = false } }',
     ]));
     expect(invocation.args).not.toContain("--sandbox");
-    expect(started).toHaveLength(3);
+    expect(started).toHaveLength(4);
     expect(finished).toEqual(started);
   });
 
@@ -692,6 +692,54 @@ describe("CLI adapters", () => {
       transient: false,
       error: expect.stringContaining("Usage limit"),
     });
+  });
+
+  it("blocks Codex without retry when subscription authentication expires after preflight", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-subscription-auth-expired"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      transient: false,
+      error: expect.stringContaining("codex login"),
+    });
+  });
+
+  it("rejects Codex subscription execution when permission profiles are unsupported", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-subscription-profile-unsupported"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      transient: false,
+      error: expect.stringContaining("permission profile"),
+    });
+  });
+
+  it("keeps API-key Codex throttling retryable", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-api-throttle"],
+      apiKey: "test-openai-key",
+      authMode: "api_key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({ status: "failed", transient: true });
+    expect(result.error).toContain("429 rate limit");
   });
 
   it("refuses explicit Claude API-key mode without an API key", async () => {
@@ -775,7 +823,7 @@ describe("CLI adapters", () => {
     expect(result.error).toContain("/login");
   });
 
-  it("blocks Claude subscription work without retry when its rate limit is exhausted", async () => {
+  it("blocks Claude subscription work without retry when its usage limit is exhausted", async () => {
     const adapter = new ClaudeAdapter({
       command: process.execPath,
       commandPrefix: [fixture, "probe-claude-subscription-quota"],
@@ -788,8 +836,39 @@ describe("CLI adapters", () => {
     expect(result).toMatchObject({
       status: "unsupported",
       transient: false,
-      error: expect.stringContaining("Rate limit"),
+      error: expect.stringContaining("usage limit"),
     });
+  });
+
+  it("blocks Claude without retry when subscription authentication expires after preflight", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-subscription-auth-expired"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      transient: false,
+      error: expect.stringContaining("/login"),
+    });
+  });
+
+  it("keeps API-key Claude throttling retryable", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-api-throttle"],
+      apiKey: "test-anthropic-key",
+      authMode: "api_key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({ status: "failed", transient: true });
+    expect(result.error).toContain("429 rate limit");
   });
 
   it("invokes Claude with verbose stream output, no tools, no MCP, and no session persistence", async () => {

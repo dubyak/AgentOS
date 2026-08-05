@@ -18,7 +18,11 @@ import { openDatabase } from "./db/database.js";
 import { AgentRepository } from "./db/repository.js";
 import { runUntilSignalled } from "./main.js";
 import { claudeAuthenticationAvailable, claudeMissingCapabilities } from "./runner/claude-adapter.js";
-import { codexAuthenticationAvailable, codexCapabilityStatus } from "./runner/codex-adapter.js";
+import {
+  codexAuthenticationAvailable,
+  codexCapabilityStatus,
+  codexPermissionProfileProbeArgs,
+} from "./runner/codex-adapter.js";
 import { runCapabilityProbe } from "./runner/process.js";
 
 interface CliIo {
@@ -119,6 +123,23 @@ async function adapterStatus(name: "codex" | "claude"): Promise<AdapterProbe> {
     ? codexAuthenticationAvailable()
     : claudeAuthenticationAvailable();
   if (apiKeyAvailable) return { ok: true, status: "ready", authMode: "api_key" };
+
+  if (name === "codex") {
+    const profile = await runCapabilityProbe({
+      command: name,
+      args: codexPermissionProfileProbeArgs(process.cwd()),
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+      env: environment,
+    });
+    if (profile.status !== "completed") {
+      return {
+        ok: false,
+        status: "unsupported",
+        missingCapabilities: ["named permission profiles"],
+      };
+    }
+  }
 
   const auth = await runCapabilityProbe({
     command: name,

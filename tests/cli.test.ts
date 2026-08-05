@@ -321,6 +321,8 @@ if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
   printf '%s\\n' '--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config'
 elif [ "$1" = "login" ] && [ "$2" = "status" ]; then
   printf '%s\\n' 'Logged in using ChatGPT'
+elif [ "$1" = "sandbox" ] && [ "$2" = "--permission-profile" ]; then
+  exit 0
 else
   exit 2
 fi
@@ -344,6 +346,44 @@ fi
       codex: true,
       details: {
         codex: { ok: true, status: "ready", authMode: "subscription" },
+      },
+    });
+  });
+
+  it("rejects a Codex subscription CLI without named permission-profile support", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-profile-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const binDirectory = join(parent, "bin");
+    mkdirSync(binDirectory);
+    const codex = join(binDirectory, "codex");
+    writeFileSync(codex, `#!/bin/sh
+if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
+  printf '%s\\n' '--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config'
+elif [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  printf '%s\\n' 'Logged in using ChatGPT'
+elif [ "$1" = "sandbox" ] && [ "$2" = "--permission-profile" ]; then
+  printf '%s\\n' 'unknown permission profile configuration' >&2
+  exit 2
+else
+  exit 2
+fi
+`);
+    chmodSync(codex, 0o755);
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    openDatabase(config.databasePath).close();
+
+    const result = runCli(dataDirectory, ["doctor"], undefined, {
+      AGENTOS_REQUIRED_ADAPTERS: "codex",
+      OPENAI_API_KEY: "",
+      PATH: binDirectory,
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout).adapters).toMatchObject({
+      codex: false,
+      details: {
+        codex: { ok: false, status: "unsupported" },
       },
     });
   });

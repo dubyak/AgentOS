@@ -36,21 +36,35 @@ export function claudeAuthenticationAvailable(environment: NodeJS.ProcessEnv = p
   return Boolean(environment.ANTHROPIC_API_KEY?.trim());
 }
 
-function processFailure(result: ProcessResult): AgentResult {
-  const nonRetryableLimit = /\b(?:usage|rate)\s+limit\b|\bquota\b|\bcredits?\s+(?:exhausted|depleted)\b|\b429\b/i
-    .test(`${result.output}\n${result.error}`);
+function processFailure(
+  result: ProcessResult,
+  authMode?: "api_key" | "subscription",
+): AgentResult {
+  const failureText = `${result.output}\n${result.error}`;
+  const nonRetryableLimit = /\busage\s+limit(?:\s+(?:reached|exhausted))?\b|\bquota\s+(?:exhausted|depleted|reached)\b|\bcredits?\s+(?:exhausted|depleted)\b/i
+    .test(failureText);
+  const authenticationFailure = /\b401\b|authentication_error|oauth.{0,40}(?:expired|revoked)|(?:token|session).{0,40}(?:expired|revoked)|not logged in|unauthorized/i
+    .test(failureText);
+  const blocked = nonRetryableLimit || authenticationFailure;
   const diagnostics = result.lines
     .filter((line) => line.malformed)
     .map((line) => String(redactForPersistence(line.text)));
   return {
-    status: nonRetryableLimit ? "unsupported" : result.status,
+    status: blocked ? "unsupported" : result.status,
     output: result.lines
       .filter((line) => line.stream === "stdout" && !line.malformed)
       .map((line) => line.text)
       .join("\n"),
-    error: result.error || undefined,
+    error: authenticationFailure
+      ? [
+          result.error.trim(),
+          authMode === "api_key"
+            ? "Claude API-key authentication was rejected; update ANTHROPIC_API_KEY"
+            : "Claude subscription authentication expired; run claude and use /login",
+        ].filter(Boolean).join("\n")
+      : result.error || undefined,
     exitCode: result.exitCode,
-    transient: nonRetryableLimit ? false : result.status === "failed" || result.status === "timed_out",
+    transient: blocked ? false : result.status === "failed" || result.status === "timed_out",
     truncated: result.truncated,
     diagnostics,
   };
@@ -123,7 +137,7 @@ export class ClaudeAdapter implements AgentAdapter {
     } finally {
       if (helpIdentity !== undefined) request.onProcessFinished(helpIdentity);
     }
-    if (help.status === "cancelled") return processFailure(help);
+    if (help.status === "cancelled") return processFailure(help, selectedAuthMode);
 
     const capabilities = `${help.output}\n${help.error}`;
     const missing = claudeMissingCapabilities(capabilities);
@@ -156,7 +170,7 @@ export class ClaudeAdapter implements AgentAdapter {
       } finally {
         if (authIdentity !== undefined) request.onProcessFinished(authIdentity);
       }
-      if (auth.status === "cancelled") return processFailure(auth);
+      if (auth.status === "cancelled") return processFailure(auth, selectedAuthMode);
       let loggedIn = false;
       if (auth.status === "completed") {
         try {
@@ -215,7 +229,7 @@ export class ClaudeAdapter implements AgentAdapter {
     } finally {
       if (processIdentity !== undefined) request.onProcessFinished(processIdentity);
     }
-    if (result.status !== "completed") return processFailure(result);
+    if (result.status !== "completed") return processFailure(result, selectedAuthMode);
     const diagnostics = result.lines
       .filter((line) => line.malformed)
       .map((line) => String(redactForPersistence(line.text)));

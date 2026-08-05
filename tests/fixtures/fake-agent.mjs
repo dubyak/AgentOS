@@ -93,7 +93,13 @@ if (mode === "success") {
     await readStdin();
     process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"codex complete"}}\n');
   }
-} else if (["probe-codex-subscription", "probe-codex-subscription-missing", "probe-codex-subscription-quota"].includes(mode)) {
+} else if ([
+  "probe-codex-subscription",
+  "probe-codex-subscription-missing",
+  "probe-codex-subscription-quota",
+  "probe-codex-subscription-auth-expired",
+  "probe-codex-subscription-profile-unsupported",
+].includes(mode)) {
   if (process.argv.includes("login") && process.argv.includes("status")) {
     if (mode !== "probe-codex-subscription-missing") {
       process.stdout.write("Logged in using ChatGPT\n");
@@ -103,8 +109,16 @@ if (mode === "success") {
     }
   } else if (process.argv.includes("--help")) {
     process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else if (process.argv.includes("sandbox") && process.argv.includes("--permission-profile")) {
+    if (mode === "probe-codex-subscription-profile-unsupported") {
+      process.stderr.write("unknown permission profile configuration\n");
+      process.exitCode = 2;
+    }
   } else if (mode === "probe-codex-subscription-quota") {
     process.stderr.write("Usage limit reached for this subscription\n");
+    process.exitCode = 1;
+  } else if (mode === "probe-codex-subscription-auth-expired") {
+    process.stderr.write("401 authentication_error: OAuth token expired\n");
     process.exitCode = 1;
   } else {
     if (process.argv.some((argument) => argument.startsWith("permissions.agentos-readonly.filesystem."))) {
@@ -121,6 +135,13 @@ if (mode === "success") {
     }, authPresent: existsSync(`${process.env.CODEX_HOME}/auth.json`),
     codexHomeInsideIsolatedHome: process.env.CODEX_HOME === `${process.env.HOME}/.codex` });
     process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
+  }
+} else if (mode === "probe-codex-api-throttle") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else {
+    process.stderr.write("429 rate limit exceeded; retry after 2 seconds\n");
+    process.exitCode = 1;
   }
 } else if (mode === "probe-codex-no-approval") {
   if (process.argv.includes("--help")) {
@@ -154,7 +175,12 @@ if (mode === "success") {
     await readStdin();
     process.stdout.write('{"type":"result","result":"claude complete"}\n');
   }
-} else if (["probe-claude-subscription", "probe-claude-subscription-missing", "probe-claude-subscription-quota"].includes(mode)) {
+} else if ([
+  "probe-claude-subscription",
+  "probe-claude-subscription-missing",
+  "probe-claude-subscription-quota",
+  "probe-claude-subscription-auth-expired",
+].includes(mode)) {
   if (process.argv.includes("auth") && process.argv.includes("status")) {
     const loggedIn = mode !== "probe-claude-subscription-missing";
     process.stdout.write(JSON.stringify({
@@ -166,7 +192,10 @@ if (mode === "success") {
   } else if (process.argv.includes("--help")) {
     process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
   } else if (mode === "probe-claude-subscription-quota") {
-    process.stderr.write("Rate limit reached; try again later\n");
+    process.stderr.write("Monthly usage limit exhausted for this subscription\n");
+    process.exitCode = 1;
+  } else if (mode === "probe-claude-subscription-auth-expired") {
+    process.stderr.write("401 authentication_error: OAuth session revoked\n");
     process.exitCode = 1;
   } else {
     await readStdin();
@@ -177,6 +206,13 @@ if (mode === "success") {
       SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
     }});
     process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");
+  }
+} else if (mode === "probe-claude-api-throttle") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
+  } else {
+    process.stderr.write("429 rate limit exceeded; retry after 2 seconds\n");
+    process.exitCode = 1;
   }
 } else if (mode === "probe-codex-isolated") {
   if (process.argv.includes("--help")) {

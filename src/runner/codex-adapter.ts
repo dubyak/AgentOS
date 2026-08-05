@@ -31,6 +31,23 @@ const CODEX_REQUIRED_FLAGS = [
   "--strict-config",
 ] as const;
 
+export const CODEX_PERMISSION_PROFILE_NAME = "agentos-readonly";
+export const CODEX_PERMISSION_PROFILE_CONFIG =
+  'permissions.agentos-readonly={ filesystem = { ":root" = "deny", ":minimal" = "read", ":workspace_roots" = { "." = "read" } }, network = { enabled = false } }';
+
+export function codexPermissionProfileProbeArgs(cwd: string): string[] {
+  return [
+    "sandbox",
+    "--permission-profile",
+    CODEX_PERMISSION_PROFILE_NAME,
+    "-C",
+    cwd,
+    "--config",
+    CODEX_PERMISSION_PROFILE_CONFIG,
+    "/usr/bin/true",
+  ];
+}
+
 export function codexCapabilityStatus(capabilities: string): CodexCapabilityStatus {
   const flags = new Set(capabilities.match(/--?[A-Za-z][A-Za-z0-9-]*/g) ?? []);
   const missing: string[] = CODEX_REQUIRED_FLAGS.filter((flag) => !flags.has(flag));
@@ -49,21 +66,35 @@ export function codexAuthenticationAvailable(environment: NodeJS.ProcessEnv = pr
   return Boolean(environment.OPENAI_API_KEY?.trim());
 }
 
-function processFailure(result: ProcessResult): AgentResult {
-  const nonRetryableLimit = /\b(?:usage|rate)\s+limit\b|\bquota\b|\bcredits?\s+(?:exhausted|depleted)\b|\b429\b/i
-    .test(`${result.output}\n${result.error}`);
+function processFailure(
+  result: ProcessResult,
+  authMode?: "api_key" | "subscription",
+): AgentResult {
+  const failureText = `${result.output}\n${result.error}`;
+  const nonRetryableLimit = /\busage\s+limit(?:\s+(?:reached|exhausted))?\b|\bquota\s+(?:exhausted|depleted|reached)\b|\bcredits?\s+(?:exhausted|depleted)\b/i
+    .test(failureText);
+  const authenticationFailure = /\b401\b|authentication_error|oauth.{0,40}(?:expired|revoked)|(?:token|session).{0,40}(?:expired|revoked)|not logged in|unauthorized/i
+    .test(failureText);
+  const blocked = nonRetryableLimit || authenticationFailure;
   const diagnostics = result.lines
     .filter((line) => line.malformed)
     .map((line) => String(redactForPersistence(line.text)));
   return {
-    status: nonRetryableLimit ? "unsupported" : result.status,
+    status: blocked ? "unsupported" : result.status,
     output: result.lines
       .filter((line) => line.stream === "stdout" && !line.malformed)
       .map((line) => line.text)
       .join("\n"),
-    error: result.error || undefined,
+    error: authenticationFailure
+      ? [
+          result.error.trim(),
+          authMode === "api_key"
+            ? "Codex API-key authentication was rejected; update OPENAI_API_KEY"
+            : "Codex subscription authentication expired; run codex login",
+        ].filter(Boolean).join("\n")
+      : result.error || undefined,
     exitCode: result.exitCode,
-    transient: nonRetryableLimit ? false : result.status === "failed" || result.status === "timed_out",
+    transient: blocked ? false : result.status === "failed" || result.status === "timed_out",
     truncated: result.truncated,
     diagnostics,
   };
@@ -141,7 +172,7 @@ export class CodexAdapter implements AgentAdapter {
       } finally {
         if (helpIdentity !== undefined) request.onProcessFinished(helpIdentity);
       }
-      if (help.status === "cancelled") return processFailure(help);
+      if (help.status === "cancelled") return processFailure(help, selectedAuthMode);
 
       const capabilities = `${help.output}\n${help.error}`;
       const { missing, approvalFlag } = codexCapabilityStatus(capabilities);
@@ -154,6 +185,36 @@ export class CodexAdapter implements AgentAdapter {
       }
 
       if (selectedAuthMode === "subscription") {
+        let profileIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
+        let profile: ProcessResult;
+        try {
+          profile = await runProcess({
+            command: this.command,
+            args: [...this.commandPrefix, ...codexPermissionProfileProbeArgs(request.cwd)],
+            stdin: "",
+            signal,
+            cwd: request.cwd,
+            timeoutMs: Math.min(request.timeoutMs ?? 5_000, 5_000),
+            maxOutputBytes: 64 * 1024,
+            env: environment,
+            onProcessStarted: (identity) => {
+              profileIdentity = identity;
+              request.onProcessStarted(identity);
+            },
+          });
+        } finally {
+          if (profileIdentity !== undefined) request.onProcessFinished(profileIdentity);
+        }
+        if (profile.status === "cancelled") return processFailure(profile, selectedAuthMode);
+        if (profile.status !== "completed") {
+          return {
+            status: "unsupported",
+            output: "",
+            error: "Codex permission profile is unsupported by the installed CLI",
+            transient: false,
+          };
+        }
+
         let loginIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
         let login: ProcessResult;
         try {
@@ -174,7 +235,7 @@ export class CodexAdapter implements AgentAdapter {
         } finally {
           if (loginIdentity !== undefined) request.onProcessFinished(loginIdentity);
         }
-        if (login.status === "cancelled") return processFailure(login);
+        if (login.status === "cancelled") return processFailure(login, selectedAuthMode);
         if (login.status !== "completed") {
           return {
             status: "unsupported",
@@ -195,7 +256,7 @@ export class CodexAdapter implements AgentAdapter {
             "--config",
             'default_permissions="agentos-readonly"',
             "--config",
-            'permissions.agentos-readonly={ filesystem = { ":root" = "deny", ":minimal" = "read", ":workspace_roots" = { "." = "read" } }, network = { enabled = false } }',
+            CODEX_PERMISSION_PROFILE_CONFIG,
           ];
       let processIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
       let result: ProcessResult;
@@ -233,7 +294,7 @@ export class CodexAdapter implements AgentAdapter {
       } finally {
         if (processIdentity !== undefined) request.onProcessFinished(processIdentity);
       }
-      if (result.status !== "completed") return processFailure(result);
+      if (result.status !== "completed") return processFailure(result, selectedAuthMode);
       const diagnostics = result.lines
         .filter((line) => line.malformed)
         .map((line) => String(redactForPersistence(line.text)));
