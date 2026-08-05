@@ -9,6 +9,8 @@ npm ci
 npm run build
 ```
 
+The repository launcher compiles the source when build output is absent, so the installed `agentos` command does not depend on a pre-existing `dist` directory. Run `npm ci` first to install the pinned compiler and runtime dependencies, and run `npm run build` after changing source.
+
 AgentOS stores its database and install secret in `~/Library/Application Support/AgentOS` by default. To use another location for every command in a session:
 
 ```bash

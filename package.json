@@ -1,10 +1,11 @@
 {
+  "name": "agentos-v1",
   "type": "module",
   "scripts": {
     "browser:install": "playwright install chromium",
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/main.ts",
-    "pretest": "npm run browser:install",
+    "pretest": "npm run build && npm run browser:install",
     "start": "./scripts/agentos start",
     "test": "vitest run --no-file-parallelism"
   },
