@@ -571,7 +571,7 @@ describe("CLI adapters", () => {
     expect(existsSync(join(homeDirectory, ".codex", "auth.json"))).toBe(false);
   });
 
-  it("refuses file-login Codex even when a host auth.json exists", async () => {
+  it("refuses explicit Codex API-key mode when only host subscription auth exists", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-codex-no-auth-"));
     const homeDirectory = join(directory, "home");
     const hostCodexHome = join(directory, "host-codex");
@@ -589,6 +589,7 @@ describe("CLI adapters", () => {
       command: process.execPath,
       commandPrefix: [fixture, "probe-codex-isolated"],
       apiKey: null,
+      authMode: "api_key",
     });
 
     const result = await adapter.start({
@@ -605,6 +606,75 @@ describe("CLI adapters", () => {
     expect(result).toMatchObject({
       status: "unsupported",
       error: expect.stringContaining("authentication"),
+    });
+  });
+
+  it("uses a saved Codex subscription without exposing its home to agent commands", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-codex-subscription-"));
+    const homeDirectory = join(directory, "home");
+    const codexHome = join(directory, "host-codex");
+    mkdirSync(homeDirectory);
+    mkdirSync(codexHome);
+    writeFileSync(join(codexHome, "auth.json"), "fixture-subscription");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-subscription"],
+      apiKey: null,
+      authMode: "subscription",
+      codexHome,
+    });
+    const started: string[] = [];
+    const finished: string[] = [];
+
+    const result = await adapter.start({
+      prompt: "prompt",
+      cwd: directory,
+      homeDirectory,
+      timeoutMs: 1_000,
+      onProcessStarted: (identity) => started.push(identity.ownershipToken),
+      onProcessFinished: (identity) => finished.push(identity.ownershipToken),
+    }, new AbortController().signal);
+    const invocation = JSON.parse(result.output);
+
+    expect(result.status).toBe("completed");
+    expect(invocation).toMatchObject({
+      env: {
+        HOME: "[REDACTED]",
+        CODEX_HOME: "[REDACTED]",
+      },
+      authPresent: true,
+      codexHomeInsideIsolatedHome: false,
+    });
+    expect(invocation.env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(invocation.env).not.toHaveProperty("SSH_AUTH_SOCK");
+    expect(invocation.args).toEqual(expect.arrayContaining([
+      "--ignore-user-config",
+      "--ignore-rules",
+      "--strict-config",
+      'default_permissions="agentos-readonly"',
+      'permissions.agentos-readonly.filesystem.":root"="deny"',
+      'permissions.agentos-readonly.filesystem.":workspace_roots"."."="read"',
+    ]));
+    expect(invocation.args).not.toContain("--sandbox");
+    expect(started).toHaveLength(3);
+    expect(finished).toEqual(started);
+  });
+
+  it("blocks Codex subscription work when CLI login is required", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-subscription-missing"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      transient: false,
+      error: expect.stringContaining("codex login"),
     });
   });
 

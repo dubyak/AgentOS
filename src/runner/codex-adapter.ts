@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { redactForPersistence } from "../core/redaction.js";
@@ -9,6 +10,8 @@ export interface CodexAdapterOptions {
   command?: string;
   commandPrefix?: readonly string[];
   apiKey?: string | null;
+  authMode?: "auto" | "api_key" | "subscription";
+  codexHome?: string;
 }
 
 export interface CodexCapabilityStatus {
@@ -82,30 +85,40 @@ export class CodexAdapter implements AgentAdapter {
   private readonly command: string;
   private readonly commandPrefix: readonly string[];
   private readonly apiKey: string | undefined;
+  private readonly authMode: "auto" | "api_key" | "subscription";
+  private readonly codexHome: string;
 
   constructor(options: CodexAdapterOptions = {}) {
     this.command = options.command ?? "codex";
     this.commandPrefix = options.commandPrefix ?? [];
     this.apiKey = options.apiKey === undefined ? process.env.OPENAI_API_KEY : options.apiKey ?? undefined;
+    this.authMode = options.authMode ?? "auto";
+    this.codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
   }
 
   async start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult> {
     if (signal.aborted) return { status: "cancelled", output: "" };
     const apiKey = this.apiKey?.trim();
-    if (!apiKey) {
+    const selectedAuthMode = this.authMode === "auto"
+      ? apiKey ? "api_key" : "subscription"
+      : this.authMode;
+    if (selectedAuthMode === "api_key" && !apiKey) {
       return {
         status: "unsupported",
         output: "",
         error: "Codex authentication is unavailable; set OPENAI_API_KEY",
+        transient: false,
       };
     }
-    const codexHome = join(request.homeDirectory, ".codex");
-    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+    const codexHome = selectedAuthMode === "api_key"
+      ? join(request.homeDirectory, ".codex")
+      : this.codexHome;
+    if (selectedAuthMode === "api_key") mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     const environment: NodeJS.ProcessEnv = {
       HOME: request.homeDirectory,
       CODEX_HOME: codexHome,
-      OPENAI_API_KEY: apiKey,
     };
+    if (selectedAuthMode === "api_key") environment.OPENAI_API_KEY = apiKey;
       let helpIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
       let help: ProcessResult;
       try {
@@ -138,9 +151,56 @@ export class CodexAdapter implements AgentAdapter {
         };
       }
 
-      const safetyArgs = approvalFlag === "--ask-for-approval"
-        ? ["--sandbox", "read-only", "--ask-for-approval", "never"]
-        : ["--sandbox", "read-only", approvalFlag!, 'approval_policy="never"'];
+      if (selectedAuthMode === "subscription") {
+        let loginIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
+        let login: ProcessResult;
+        try {
+          login = await runProcess({
+            command: this.command,
+            args: [...this.commandPrefix, "login", "status"],
+            stdin: "",
+            signal,
+            cwd: request.cwd,
+            timeoutMs: Math.min(request.timeoutMs ?? 5_000, 5_000),
+            maxOutputBytes: 64 * 1024,
+            env: environment,
+            onProcessStarted: (identity) => {
+              loginIdentity = identity;
+              request.onProcessStarted(identity);
+            },
+          });
+        } finally {
+          if (loginIdentity !== undefined) request.onProcessFinished(loginIdentity);
+        }
+        if (login.status === "cancelled") return processFailure(login);
+        if (login.status !== "completed") {
+          return {
+            status: "unsupported",
+            output: "",
+            error: "Codex subscription login is required; run codex login",
+            transient: false,
+          };
+        }
+      }
+
+      const approvalArgs = approvalFlag === "--ask-for-approval"
+        ? ["--ask-for-approval", "never"]
+        : [approvalFlag!, 'approval_policy="never"'];
+      const safetyArgs = selectedAuthMode === "api_key"
+        ? ["--sandbox", "read-only", ...approvalArgs]
+        : [
+            ...approvalArgs,
+            "--config",
+            'default_permissions="agentos-readonly"',
+            "--config",
+            'permissions.agentos-readonly.filesystem.":root"="deny"',
+            "--config",
+            'permissions.agentos-readonly.filesystem.":minimal"="read"',
+            "--config",
+            'permissions.agentos-readonly.filesystem.":workspace_roots"."."="read"',
+            "--config",
+            "permissions.agentos-readonly.network.enabled=false",
+          ];
       let processIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
       let result: ProcessResult;
       try {

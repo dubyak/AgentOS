@@ -93,6 +93,27 @@ if (mode === "success") {
     await readStdin();
     process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"codex complete"}}\n');
   }
+} else if (mode === "probe-codex-subscription" || mode === "probe-codex-subscription-missing") {
+  if (process.argv.includes("login") && process.argv.includes("status")) {
+    if (mode === "probe-codex-subscription") {
+      process.stdout.write("Logged in using ChatGPT\n");
+    } else {
+      process.stderr.write("Not logged in\n");
+      process.exitCode = 1;
+    }
+  } else if (process.argv.includes("--help")) {
+    process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else {
+    await readStdin();
+    const text = JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), env: {
+      HOME: process.env.HOME,
+      CODEX_HOME: process.env.CODEX_HOME,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+    }, authPresent: existsSync(`${process.env.CODEX_HOME}/auth.json`),
+    codexHomeInsideIsolatedHome: process.env.CODEX_HOME === `${process.env.HOME}/.codex` });
+    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
+  }
 } else if (mode === "probe-codex-no-approval") {
   if (process.argv.includes("--help")) {
     process.stdout.write("--json --ephemeral -C --sandbox --color --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
