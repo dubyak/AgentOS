@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer as createNetServer } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
@@ -83,17 +85,57 @@ function secretCheck(path: string): DoctorCheck {
   }
 }
 
-async function adapterAvailable(name: "codex" | "claude"): Promise<boolean> {
+type AdapterProbeStatus = "ready" | "login_required" | "unsupported" | "unavailable";
+
+interface AdapterProbe extends DoctorCheck {
+  ok: boolean;
+  status: AdapterProbeStatus;
+  authMode?: "api_key" | "subscription";
+  missingCapabilities?: string[];
+}
+
+async function adapterStatus(name: "codex" | "claude"): Promise<AdapterProbe> {
+  const environment: NodeJS.ProcessEnv = { HOME: homedir() };
+  if (name === "codex") {
+    environment.CODEX_HOME = process.env.CODEX_HOME ?? join(homedir(), ".codex");
+  } else if (process.env.CLAUDE_CONFIG_DIR) {
+    environment.CLAUDE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR;
+  }
   const result = await runCapabilityProbe({
     command: name,
     args: name === "codex" ? ["exec", "--help"] : ["--help"],
     timeoutMs: 5_000,
+    env: environment,
   });
-  if (result.status !== "completed") return false;
+  if (result.status !== "completed") return { ok: false, status: "unavailable" };
   const capabilities = `${result.output}\n${result.error}`;
-  return name === "codex"
-    ? codexCapabilityStatus(capabilities).missing.length === 0 && codexAuthenticationAvailable()
-    : claudeMissingCapabilities(capabilities).length === 0 && claudeAuthenticationAvailable();
+  const missingCapabilities = name === "codex"
+    ? codexCapabilityStatus(capabilities).missing
+    : claudeMissingCapabilities(capabilities);
+  if (missingCapabilities.length > 0) {
+    return { ok: false, status: "unsupported", missingCapabilities };
+  }
+  const apiKeyAvailable = name === "codex"
+    ? codexAuthenticationAvailable()
+    : claudeAuthenticationAvailable();
+  if (apiKeyAvailable) return { ok: true, status: "ready", authMode: "api_key" };
+
+  const auth = await runCapabilityProbe({
+    command: name,
+    args: name === "codex" ? ["login", "status"] : ["auth", "status"],
+    timeoutMs: 5_000,
+    env: environment,
+  });
+  if (auth.status !== "completed") return { ok: false, status: "login_required" };
+  if (name === "claude") {
+    try {
+      const parsed = JSON.parse(auth.output) as { loggedIn?: unknown };
+      if (parsed.loggedIn !== true) return { ok: false, status: "login_required" };
+    } catch {
+      return { ok: false, status: "login_required" };
+    }
+  }
+  return { ok: true, status: "ready", authMode: "subscription" };
 }
 
 async function probeAgentOS(secret: string | undefined): Promise<boolean> {
@@ -172,14 +214,14 @@ async function doctor(io: CliIo): Promise<number> {
     } catch {}
   }
   const port = await portCheck(DEFAULT_HOST, DEFAULT_PORT, installSecret);
-  const [codexAvailable, claudeAvailable] = await Promise.all([
-    adapterAvailable("codex"),
-    adapterAvailable("claude"),
+  const [codexStatus, claudeStatus] = await Promise.all([
+    adapterStatus("codex"),
+    adapterStatus("claude"),
   ]);
   const availableAdapters: Record<string, boolean> = {
     fake: true,
-    codex: codexAvailable,
-    claude: claudeAvailable,
+    codex: codexStatus.ok,
+    claude: claudeStatus.ok,
   };
   const required = requiredAdapters();
   const missing = required.filter((name) => availableAdapters[name] !== true);
@@ -188,6 +230,11 @@ async function doctor(io: CliIo): Promise<number> {
     required,
     missing,
     ...availableAdapters,
+    details: {
+      fake: { ok: true, status: "ready", authMode: "built_in" },
+      codex: codexStatus,
+      claude: claudeStatus,
+    },
   };
   const result = { database, secret, port, adapters };
   writeJson(io, result);

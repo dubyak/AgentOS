@@ -195,10 +195,16 @@ describe("CLI", () => {
     const listener = createNetServer((socket) => {
       sockets.add(socket);
       socket.once("close", () => sockets.delete(socket));
+      let request = "";
       socket.on("data", (chunk) => {
-        capturedRequest += chunk.toString("utf8");
-        if (!capturedRequest.includes("\r\n\r\n")) return;
-        const requestTarget = capturedRequest.split("\r\n", 1)[0]!.split(" ")[1]!;
+        request += chunk.toString("utf8");
+        if (!request.includes("\r\n\r\n")) return;
+        const requestTarget = request.split("\r\n", 1)[0]!.split(" ")[1]!;
+        if (!requestTarget.startsWith("/api/health?")) {
+          socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+          return;
+        }
+        capturedRequest = request;
         const nonce = new URL(requestTarget, "http://127.0.0.1:4310").searchParams.get("nonce");
         const body = JSON.stringify({ service: "agentos", nonce, proof: "0".repeat(64) });
         socket.end(
@@ -266,6 +272,9 @@ describe("CLI", () => {
       required: ["codex"],
       missing: ["codex"],
       codex: false,
+      details: {
+        codex: { ok: false, status: "unavailable" },
+      },
     });
   });
 
@@ -292,10 +301,13 @@ describe("CLI", () => {
       required: ["codex"],
       missing: ["codex"],
       codex: false,
+      details: {
+        codex: { ok: false, status: "unsupported" },
+      },
     });
   });
 
-  it("fails when Codex has safety capabilities and host auth.json but no API key", () => {
+  it("accepts a signed-in Codex subscription without an API key", () => {
     const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-auth-"));
     cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
     const dataDirectory = join(parent, "runtime");
@@ -303,9 +315,16 @@ describe("CLI", () => {
     const codexHome = join(parent, "host-codex");
     mkdirSync(binDirectory);
     mkdirSync(codexHome);
-    writeFileSync(join(codexHome, "auth.json"), "must-not-be-used");
     const codex = join(binDirectory, "codex");
-    writeFileSync(codex, "#!/bin/sh\nprintf '%s\\n' '--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config'\n");
+    writeFileSync(codex, `#!/bin/sh
+if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
+  printf '%s\\n' '--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config'
+elif [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  printf '%s\\n' 'Logged in using ChatGPT'
+else
+  exit 2
+fi
+`);
     chmodSync(codex, 0o755);
     const config = ensureRuntime({ runtimeDirectory: dataDirectory });
     openDatabase(config.databasePath).close();
@@ -317,23 +336,35 @@ describe("CLI", () => {
       PATH: binDirectory,
     });
 
-    expect(result.status, result.stderr).toBe(1);
+    expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout).adapters).toMatchObject({
-      ok: false,
+      ok: true,
       required: ["codex"],
-      missing: ["codex"],
-      codex: false,
+      missing: [],
+      codex: true,
+      details: {
+        codex: { ok: true, status: "ready", authMode: "subscription" },
+      },
     });
   });
 
-  it("fails when Claude has safety capabilities but no isolated authentication source", () => {
+  it("reports when Claude subscription login is required", () => {
     const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-claude-auth-"));
     cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
     const dataDirectory = join(parent, "runtime");
     const binDirectory = join(parent, "bin");
     mkdirSync(binDirectory);
     const claude = join(binDirectory, "claude");
-    writeFileSync(claude, "#!/bin/sh\nprintf '%s\\n' '--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode'\n");
+    writeFileSync(claude, `#!/bin/sh
+if [ "$1" = "--help" ]; then
+  printf '%s\\n' '--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode'
+elif [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf '%s\\n' '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}'
+  exit 1
+else
+  exit 2
+fi
+`);
     chmodSync(claude, 0o755);
     const config = ensureRuntime({ runtimeDirectory: dataDirectory });
     openDatabase(config.databasePath).close();
@@ -350,7 +381,38 @@ describe("CLI", () => {
       required: ["claude"],
       missing: ["claude"],
       claude: false,
+      details: {
+        claude: { ok: false, status: "login_required" },
+      },
     });
+  });
+
+  it("accepts API-key authentication without exposing the key", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-api-key-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const binDirectory = join(parent, "bin");
+    mkdirSync(binDirectory);
+    const codex = join(binDirectory, "codex");
+    writeFileSync(codex, "#!/bin/sh\nprintf '%s\\n' '--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config'\n");
+    chmodSync(codex, 0o755);
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    openDatabase(config.databasePath).close();
+
+    const result = runCli(dataDirectory, ["doctor"], undefined, {
+      AGENTOS_REQUIRED_ADAPTERS: "codex",
+      OPENAI_API_KEY: "doctor-secret-key",
+      PATH: binDirectory,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).adapters).toMatchObject({
+      codex: true,
+      details: {
+        codex: { ok: true, status: "ready", authMode: "api_key" },
+      },
+    });
+    expect(result.stdout).not.toContain("doctor-secret-key");
   });
 
   it("cancels an active run through the authenticated loopback API", async () => {
