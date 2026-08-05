@@ -11,9 +11,11 @@ import {
   DEFAULT_HOST,
   DEFAULT_PORT,
   ensureRuntime,
+  knowledgePaths,
   runtimePaths,
   type RuntimeConfig,
 } from "./config.js";
+import { captureArticle } from "./article/capture.js";
 import { openDatabase } from "./db/database.js";
 import { AgentRepository } from "./db/repository.js";
 import { runUntilSignalled } from "./main.js";
@@ -308,6 +310,19 @@ export async function runCli(
       io.stdout.write(`${item.id}\n`);
       return 0;
     }
+    case "capture-article": {
+      if (args[0] !== "--json" || args[1] !== "-" || args.length !== 2) {
+        throw new Error("Usage: agentos capture-article --json -");
+      }
+      const input = JSON.parse(await io.readStdin()) as unknown;
+      const item = withRepository((repository) => captureArticle(
+        repository,
+        input,
+        { vaultRoot: knowledgePaths().vaultRoot },
+      ));
+      io.stdout.write(`${item.id}\n`);
+      return 0;
+    }
     case "list":
       writeJson(io, withRepository((repository) => repository.listWorkItems()));
       return 0;
@@ -362,7 +377,7 @@ export async function runCli(
       return doctor(io);
     default:
       io.stderr.write(
-        "Usage: agentos <start|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
+        "Usage: agentos <start|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
       );
       return 1;
   }

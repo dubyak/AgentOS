@@ -55,6 +55,30 @@ function runCliAsync(dataDirectory: string, args: string[], environment: NodeJS.
 }
 
 describe("CLI", () => {
+  it("captures duplicate articles from stdin into one work item", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-article-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const vaultRoot = join(parent, "vault");
+    mkdirSync(vaultRoot);
+    const input = JSON.stringify({
+      source_url: "HTTPS://Example.COM:443/article#section",
+      title: "CLI article",
+      raw_markdown: "# CLI article\n\nCaptured once.",
+      captured_at: "2026-08-05T14:30:00.000Z",
+      requested_engine: "fake",
+    });
+    const environment = { AGENTOS_VAULT_ROOT: vaultRoot };
+
+    const first = runCli(dataDirectory, ["capture-article", "--json", "-"], input, environment);
+    const duplicate = runCli(dataDirectory, ["capture-article", "--json", "-"], input, environment);
+
+    expect(first.status, first.stderr).toBe(0);
+    expect(duplicate.status, duplicate.stderr).toBe(0);
+    expect(first.stdout.trim()).toMatch(/^[0-9a-f-]{36}$/);
+    expect(duplicate.stdout.trim()).toBe(first.stdout.trim());
+  });
+
   it("reads one JSON envelope from stdin and returns its stable work ID", () => {
     const parent = mkdtempSync(join(tmpdir(), "agentos-cli-"));
     cleanups.push(() => rmSync(parent, { recursive: true, force: true }));

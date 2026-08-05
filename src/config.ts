@@ -10,6 +10,18 @@ export const secretPath = join(runtimeDirectory, "install-secret");
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 4310;
 export const CANONICAL_ORIGIN = `http://${DEFAULT_HOST}:${DEFAULT_PORT}`;
+export const DEFAULT_ARTICLE_CONTEXT_MAX_BYTES = 160_000;
+
+export interface KnowledgePathOptions {
+  vaultRoot?: string;
+  articleContextMaxBytes?: number;
+}
+
+export interface KnowledgePaths {
+  vaultRoot: string;
+  wikiRoot: string;
+  articleContextMaxBytes: number;
+}
 
 export interface RuntimeOptions {
   runtimeDirectory?: string;
@@ -21,6 +33,24 @@ export interface RuntimeConfig {
   databasePath: string;
   secretPath: string;
   secret: string;
+}
+
+export function knowledgePaths(options: KnowledgePathOptions = {}): KnowledgePaths {
+  const vaultRoot = options.vaultRoot
+    ?? process.env.AGENTOS_VAULT_ROOT
+    ?? join(homedir(), "Documents", "vault");
+  const configuredMaximum = options.articleContextMaxBytes
+    ?? (process.env.AGENTOS_ARTICLE_CONTEXT_MAX_BYTES === undefined
+      ? DEFAULT_ARTICLE_CONTEXT_MAX_BYTES
+      : Number(process.env.AGENTOS_ARTICLE_CONTEXT_MAX_BYTES));
+  if (!Number.isSafeInteger(configuredMaximum) || configuredMaximum <= 0) {
+    throw new Error("Article context maximum must be a positive safe integer");
+  }
+  return {
+    vaultRoot,
+    wikiRoot: join(vaultRoot, "Research", "karpathy-llm-wiki"),
+    articleContextMaxBytes: configuredMaximum,
+  };
 }
 
 export function runtimePaths(options: RuntimeOptions = {}): Omit<RuntimeConfig, "secret"> {

@@ -1,0 +1,231 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join, posix } from "node:path";
+
+import { z } from "zod";
+
+import { shouldAutoReady } from "../core/intake-policy.js";
+import type { WorkItem } from "../core/schema.js";
+import type { AgentRepository } from "../db/repository.js";
+
+export const articleCaptureInputSchema = z.object({
+  source_url: z.url().optional(),
+  title: z.string().trim().min(1).optional(),
+  raw_markdown: z.string().min(1),
+  captured_at: z.iso.datetime().optional(),
+  capture_channel: z.string().trim().min(1).default("openclaw"),
+  requested_engine: z.enum(["codex", "claude", "fake"]).default("codex"),
+});
+
+export type ArticleCaptureInput = z.input<typeof articleCaptureInputSchema>;
+type ParsedArticleCaptureInput = z.output<typeof articleCaptureInputSchema>;
+
+interface CaptureMetadata {
+  sourceEventId: string;
+  capturedAt?: string;
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function canonicalRawMarkdown(value: string): string {
+  return `${value.replace(/\r\n?/g, "\n").replace(/\n+$/g, "")}\n`;
+}
+
+export function normalizeArticleUrl(value: string): string {
+  const url = new URL(value);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("Article URL must use HTTP(S)");
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new Error("Article URL must not contain credentials");
+  }
+  url.hash = "";
+  if ((url.protocol === "http:" && url.port === "80")
+    || (url.protocol === "https:" && url.port === "443")) {
+    url.port = "";
+  }
+  return url.href;
+}
+
+export function articleSourceEventId(input: ArticleCaptureInput): string {
+  const parsed = articleCaptureInputSchema.parse(input);
+  return parsed.source_url === undefined
+    ? `content:${sha256(canonicalRawMarkdown(parsed.raw_markdown))}`
+    : `url:${sha256(normalizeArticleUrl(parsed.source_url))}`;
+}
+
+function slugify(value: string): string {
+  const slug = value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return slug || "article";
+}
+
+function articleSlug(input: ParsedArticleCaptureInput, normalizedUrl?: string): string {
+  if (normalizedUrl !== undefined) {
+    const url = new URL(normalizedUrl);
+    const segments = url.pathname.split("/").filter(Boolean);
+    const candidate = segments.at(-1) ?? url.hostname;
+    try {
+      return slugify(decodeURIComponent(candidate));
+    } catch {
+      return slugify(candidate);
+    }
+  }
+  const heading = input.raw_markdown.match(/^#\s+(.+)$/m)?.[1];
+  return slugify(heading ?? "article");
+}
+
+function captureMetadata(path: string): CaptureMetadata {
+  const markdown = readFileSync(path, "utf8");
+  const frontmatter = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
+  if (frontmatter === undefined) throw new Error("Article raw capture is missing frontmatter");
+  const sourceMatch = frontmatter.match(/^source_event_id:\s*(.+)$/m);
+  if (!sourceMatch) throw new Error("Article raw capture is missing source_event_id");
+  const capturedMatch = frontmatter.match(/^captured_at:\s*(.+)$/m);
+  try {
+    return {
+      sourceEventId: JSON.parse(sourceMatch[1]!) as string,
+      capturedAt: capturedMatch ? JSON.parse(capturedMatch[1]!) as string : undefined,
+    };
+  } catch {
+    throw new Error("Article raw capture has invalid frontmatter");
+  }
+}
+
+function requireMatchingCapture(path: string, sourceEventId: string): CaptureMetadata {
+  const metadata = captureMetadata(path);
+  if (metadata.sourceEventId !== sourceEventId) {
+    throw new Error("Article raw short hash collision");
+  }
+  return metadata;
+}
+
+function renderRawCapture(
+  input: ParsedArticleCaptureInput,
+  normalizedUrl: string | undefined,
+  sourceEventId: string,
+  capturedAt: string,
+): string {
+  return [
+    "---",
+    `source_url: ${normalizedUrl === undefined ? "null" : JSON.stringify(normalizedUrl)}`,
+    `captured_at: ${JSON.stringify(capturedAt)}`,
+    'capture_adapter: "openclaw"',
+    `source_event_id: ${JSON.stringify(sourceEventId)}`,
+    `title: ${input.title === undefined ? "null" : JSON.stringify(input.title)}`,
+    "---",
+    "",
+    canonicalRawMarkdown(input.raw_markdown),
+  ].join("\n");
+}
+
+function writeCaptureOnce(path: string, content: string, sourceEventId: string): CaptureMetadata {
+  const temporaryPath = `${path}.${randomUUID()}.tmp`;
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(temporaryPath, "wx", 0o600);
+    writeFileSync(descriptor, content, "utf8");
+    fsyncSync(descriptor);
+    closeSync(descriptor);
+    descriptor = undefined;
+    try {
+      linkSync(temporaryPath, path);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    }
+    return requireMatchingCapture(path, sourceEventId);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+    try {
+      unlinkSync(temporaryPath);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    }
+  }
+}
+
+function fallbackTitle(input: ParsedArticleCaptureInput, normalizedUrl?: string): string {
+  if (input.title !== undefined) return input.title;
+  const heading = input.raw_markdown.match(/^#\s+(.+)$/m)?.[1]?.trim();
+  if (heading) return heading;
+  return normalizedUrl === undefined ? "Captured article" : new URL(normalizedUrl).hostname;
+}
+
+export function captureArticle(
+  repository: AgentRepository,
+  input: unknown,
+  options: { vaultRoot: string; now?: Date },
+): WorkItem {
+  const parsed = articleCaptureInputSchema.parse(input);
+  const normalizedUrl = parsed.source_url === undefined
+    ? undefined
+    : normalizeArticleUrl(parsed.source_url);
+  const sourceEventId = articleSourceEventId(parsed);
+  const digest = sourceEventId.slice(sourceEventId.indexOf(":") + 1);
+  const shortHash = digest.slice(0, 12);
+  const rawDirectory = join(
+    options.vaultRoot,
+    "Research",
+    "karpathy-llm-wiki",
+    "raw",
+  );
+  mkdirSync(rawDirectory, { recursive: true });
+
+  const existingNames = readdirSync(rawDirectory)
+    .filter((name) => name.endsWith(`--${shortHash}.md`));
+  if (existingNames.length > 1) throw new Error("Article raw short hash collision");
+
+  const defaultName = `${articleSlug(parsed, normalizedUrl)}--${shortHash}.md`;
+  const rawName = existingNames[0] ?? defaultName;
+  const rawPath = join(rawDirectory, rawName);
+  const requestedCapturedAt = parsed.captured_at ?? (options.now ?? new Date()).toISOString();
+  const metadata = existingNames.length === 1
+    ? requireMatchingCapture(rawPath, sourceEventId)
+    : writeCaptureOnce(
+      rawPath,
+      renderRawCapture(parsed, normalizedUrl, sourceEventId, requestedCapturedAt),
+      sourceEventId,
+    );
+  const capturedAt = metadata.capturedAt ?? requestedCapturedAt;
+  const rawRelativePath = posix.join(
+    "Research",
+    "karpathy-llm-wiki",
+    "raw",
+    rawName,
+  );
+  const envelope = {
+    source: "openclaw_article",
+    source_event_id: sourceEventId,
+    title: fallbackTitle(parsed, normalizedUrl),
+    workflow: "article" as const,
+    payload: {
+      raw_relative_path: rawRelativePath,
+      ...(normalizedUrl === undefined ? {} : { canonical_url: normalizedUrl }),
+      captured_at: capturedAt,
+      capture_channel: parsed.capture_channel,
+    },
+    ...(normalizedUrl === undefined ? {} : { source_url: normalizedUrl }),
+    requested_engine: parsed.requested_engine,
+    classification: "internal" as const,
+    project: "personal-knowledge",
+  };
+  const item = repository.ingest(envelope);
+  return item.state === "inbox" && shouldAutoReady(envelope)
+    ? repository.transition(item.id, "ready")
+    : item;
+}
