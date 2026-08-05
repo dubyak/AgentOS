@@ -20,7 +20,12 @@ if (( $# == 3 )); then
   apply=true
 fi
 
-if [[ -L "$target" || ! -d "$target" ]]; then
+target_check="$target"
+while [[ "$target_check" != "/" && "$target_check" == */ ]]; do
+  target_check="${target_check%/}"
+done
+
+if [[ -L "$target_check" || ! -d "$target_check" ]]; then
   echo "Target must be an existing real directory: $target" >&2
   exit 2
 fi

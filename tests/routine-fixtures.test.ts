@@ -287,6 +287,19 @@ describe("OpenClaw article handoff", () => {
     }
   });
 
+  it("rejects a trailing-slash symlink target in dry-run and apply modes", () => {
+    for (const apply of [false, true]) {
+      const { root, target } = createOpenClawLayout();
+      const linked = join(root, apply ? "apply-linked-target" : "dry-linked-target");
+      symlinkSync(target, linked, "dir");
+
+      const result = runOpenClawInstaller(`${linked}/`, apply);
+
+      expect(result.status, result.stderr).not.toBe(0);
+      expect(existsSync(join(target, "agentos-article"))).toBe(false);
+    }
+  });
+
   it("refuses existing file, directory, and symlink destinations without overwriting", () => {
     for (const kind of ["file", "directory", "symlink"] as const) {
       const { root, target } = createOpenClawLayout();
