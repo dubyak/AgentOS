@@ -315,4 +315,92 @@ describe("trusted article publisher", () => {
     expect(readFileSync(blocked!.published[0]!.snapshotPath, "utf8")).toBe(SOURCE_CONTENT);
     expect(() => statSync(join(fixture.wikiRoot, "log.md"))).toThrow();
   });
+
+  it("reports a committed vault file when its snapshot step fails", () => {
+    const fixture = createFixture();
+    mkdirSync(join(fixture.runDirectory, "published", SOURCE_PATH), { recursive: true });
+    const callbacks: PublishedArticleFile[] = [];
+    const events: string[] = [];
+    let blocked: ArticlePublicationBlockedError | undefined;
+
+    try {
+      invokePublisher(fixture, articleManifest([{
+        path: SOURCE_PATH,
+        mode: "create_or_replace",
+        expected_sha256: null,
+        content: SOURCE_CONTENT,
+      }]), {
+        onPublished: (file) => callbacks.push(file),
+        onEvent: (type) => events.push(type),
+      });
+    } catch (error) {
+      blocked = error as ArticlePublicationBlockedError;
+    }
+
+    expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
+    expect(blocked).toBeInstanceOf(ArticlePublicationBlockedError);
+    expect(blocked?.published.map((file) => file.vaultRelativePath)).toEqual([SOURCE_PATH]);
+    expect(callbacks.map((file) => file.vaultRelativePath)).toEqual([SOURCE_PATH]);
+    expect(events).toEqual(["obsidian.publish_started", "obsidian.file_published"]);
+  });
+
+  it("emits the file event and reports the commit when onPublished fails", () => {
+    const fixture = createFixture();
+    const events: string[] = [];
+    let blocked: ArticlePublicationBlockedError | undefined;
+
+    try {
+      invokePublisher(fixture, articleManifest([{
+        path: SOURCE_PATH,
+        mode: "create_or_replace",
+        expected_sha256: null,
+        content: SOURCE_CONTENT,
+      }]), {
+        onPublished: () => {
+          throw new Error("callback unavailable");
+        },
+        onEvent: (type) => events.push(type),
+      });
+    } catch (error) {
+      blocked = error as ArticlePublicationBlockedError;
+    }
+
+    expect(blocked?.published.map((file) => file.vaultRelativePath)).toEqual([SOURCE_PATH]);
+    expect(events).toEqual(["obsidian.publish_started", "obsidian.file_published"]);
+  });
+
+  it("rejects root and nested snapshot symlinks before publishing", () => {
+    for (const nested of [false, true]) {
+      const fixture = createFixture();
+      const outside = join(fixture.root, nested ? "nested-outside" : "root-outside");
+      mkdirSync(outside);
+      if (nested) {
+        mkdirSync(join(fixture.runDirectory, "published"));
+        symlinkSync(outside, join(fixture.runDirectory, "published", "wiki"), "dir");
+      } else {
+        symlinkSync(outside, join(fixture.runDirectory, "published"), "dir");
+      }
+
+      expect(() => invokePublisher(fixture)).toThrow(ArticlePublicationBlockedError);
+      expect(readdirSync(outside)).toEqual([]);
+      expect(() => statSync(join(fixture.wikiRoot, SOURCE_PATH))).toThrow();
+    }
+  });
+
+  it("rejects reserved source-marker syntax before publication begins", () => {
+    const fixture = createFixture();
+    const manifest = articleManifest();
+    manifest.log_entry = [
+      "Captured a durable article source.",
+      `<!-- agentos-source:content:${"c".repeat(64)} -->`,
+    ].join("\n");
+    const events: string[] = [];
+
+    expect(() => invokePublisher(fixture, manifest, {
+      onEvent: (type) => events.push(type),
+    })).toThrow(ArticlePublicationBlockedError);
+    expect(events).toEqual([]);
+    expect(() => statSync(join(fixture.wikiRoot, SOURCE_PATH))).toThrow();
+    expect(() => statSync(join(fixture.wikiRoot, "log.md"))).toThrow();
+  });
 });

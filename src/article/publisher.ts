@@ -36,6 +36,7 @@ export class ArticlePublicationBlockedError extends Error {
 interface PublishedContent {
   content: string;
   outcome: PublishedArticleFile["outcome"];
+  postCommitError?: unknown;
 }
 
 const CONTROL_CHARACTER = /\p{Cc}/u;
@@ -99,8 +100,29 @@ function isBeneath(root: string, path: string): boolean {
 
 function destinationPath(root: string, relativePath: string): string {
   const destination = resolve(root, ...relativePath.split("/"));
-  if (!isBeneath(root, destination)) throw blocked("Publication destination escapes the wiki root");
+  if (!isBeneath(root, destination)) throw blocked("Publication destination escapes its trusted root");
   return destination;
+}
+
+function validateExistingPathChain(root: string, relativePath: string): void {
+  const components = relativePath.split("/");
+  let current = root;
+  for (const [index, component] of components.entries()) {
+    current = join(current, component);
+    let status;
+    try {
+      status = lstatSync(current);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return;
+      throw blocked("Snapshot path is unavailable");
+    }
+    if (status.isSymbolicLink()) throw blocked("Snapshot path must not contain symlinks");
+    if (index < components.length - 1 && !status.isDirectory()) {
+      throw blocked("Snapshot parent must be a directory");
+    }
+    const real = realpathSync(current);
+    if (!isBeneath(root, real)) throw blocked("Snapshot path escapes the run directory");
+  }
 }
 
 function requireSafeDirectory(path: string, root: string): void {
@@ -177,7 +199,7 @@ function writeAtomic(
   parent: string,
   content: string,
   expectedLiveHash: string | null,
-): void {
+): unknown | undefined {
   const temporaryPath = join(parent, `.${posix.basename(destination)}.agentos-${randomUUID()}.tmp`);
   let descriptor: number | undefined;
   try {
@@ -199,7 +221,12 @@ function writeAtomic(
     }
 
     renameSync(temporaryPath, destination);
-    fsyncDirectory(parent);
+    try {
+      fsyncDirectory(parent);
+    } catch (error) {
+      return error;
+    }
+    return undefined;
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
     rmSync(temporaryPath, { force: true });
@@ -223,8 +250,8 @@ function publishWrite(
     if (write.expected_sha256 !== null) {
       throw blocked("Replacement publication destination is missing");
     }
-    writeAtomic(destination, parent, write.content, null);
-    return { content: write.content, outcome: "written" };
+    const postCommitError = writeAtomic(destination, parent, write.content, null);
+    return { content: write.content, outcome: "written", postCommitError };
   }
 
   if (write.expected_sha256 === null) {
@@ -235,8 +262,8 @@ function publishWrite(
   if (stagedHash === undefined || stagedHash !== write.expected_sha256 || currentHash !== stagedHash) {
     throw blocked("Publication destination does not match the staged expected hash");
   }
-  writeAtomic(destination, parent, write.content, currentHash);
-  return { content: write.content, outcome: "written" };
+  const postCommitError = writeAtomic(destination, parent, write.content, currentHash);
+  return { content: write.content, outcome: "written", postCommitError };
 }
 
 function logBlock(manifest: ArticlePublicationManifest, existing: string): string {
@@ -276,9 +303,18 @@ function publishLog(manifest: ArticlePublicationManifest, wikiRoot: string): Pub
     }
     const appended = logBlock(manifest, existing);
     writeFileSync(descriptor, appended, "utf8");
-    fsyncSync(descriptor);
-    fsyncDirectory(wikiRoot);
-    return { content: `${existing}${appended}`, outcome: "written" };
+    let postCommitError: unknown;
+    try {
+      fsyncSync(descriptor);
+    } catch (error) {
+      postCommitError = error;
+    }
+    try {
+      fsyncDirectory(wikiRoot);
+    } catch (error) {
+      postCommitError ??= error;
+    }
+    return { content: `${existing}${appended}`, outcome: "written", postCommitError };
   } catch (error) {
     if (errorCode(error) === "ELOOP") throw blocked("Article log must not be a symlink");
     if (error instanceof ArticlePublicationBlockedError) throw error;
@@ -289,12 +325,13 @@ function publishLog(manifest: ArticlePublicationManifest, wikiRoot: string): Pub
 }
 
 function snapshotContent(
-  runDirectory: string,
+  runRoot: string,
   relativePath: string,
   content: string,
 ): string {
-  const snapshotPath = join(runDirectory, "published", ...relativePath.split("/"));
-  mkdirSync(dirname(snapshotPath), { recursive: true, mode: 0o700 });
+  const snapshotRelativePath = posix.join("published", relativePath);
+  ensureSafeParent(runRoot, snapshotRelativePath);
+  const snapshotPath = destinationPath(runRoot, snapshotRelativePath);
   const existing = readRegularFile(snapshotPath, "Published snapshot");
   if (existing !== undefined) {
     if (existing !== content) throw blocked("Published snapshot already exists with different content");
@@ -336,10 +373,19 @@ export function publishArticleManifest(
   const published: PublishedArticleFile[] = [];
   try {
     const wikiRoot = requireRealDirectory(options.wikiRoot, "Wiki root");
-    requireRealDirectory(options.runDirectory, "Run directory");
+    const runRoot = requireRealDirectory(options.runDirectory, "Run directory");
+    if (
+      manifest.summary.includes("<!-- agentos-source:")
+      || manifest.log_entry.includes("<!-- agentos-source:")
+    ) {
+      throw blocked("Article publication text contains reserved source-marker syntax");
+    }
     const paths = manifest.writes.map((write) => validateRelativeWritePath(write.path));
     if (new Set(paths).size !== paths.length) throw blocked("Publication paths must be unique");
     const writes = manifest.writes.map((write, index) => ({ ...write, path: paths[index]! }));
+    for (const relativePath of [...paths, "log.md"]) {
+      validateExistingPathChain(runRoot, posix.join("published", relativePath));
+    }
 
     options.onEvent("obsidian.publish_started", {
       source_event_id: manifest.source_event_id,
@@ -350,22 +396,38 @@ export function publishArticleManifest(
       relativePath: string,
       result: PublishedContent,
     ): void => {
+      const snapshotPath = join(options.runDirectory, "published", ...relativePath.split("/"));
       const file: PublishedArticleFile = {
         vaultRelativePath: relativePath,
         sha256: sha256(result.content),
         bytes: Buffer.byteLength(result.content, "utf8"),
-        snapshotPath: snapshotContent(options.runDirectory, relativePath, result.content),
+        snapshotPath,
         outcome: result.outcome,
       };
       published.push(file);
-      options.onPublished(file);
-      options.onEvent("obsidian.file_published", {
-        source_event_id: manifest.source_event_id,
-        vault_relative_path: file.vaultRelativePath,
-        sha256: file.sha256,
-        bytes: file.bytes,
-        outcome: file.outcome,
-      });
+      let postCommitError = result.postCommitError;
+      try {
+        snapshotContent(runRoot, relativePath, result.content);
+      } catch (error) {
+        postCommitError ??= error;
+      }
+      try {
+        options.onPublished(file);
+      } catch (error) {
+        postCommitError ??= error;
+      }
+      try {
+        options.onEvent("obsidian.file_published", {
+          source_event_id: manifest.source_event_id,
+          vault_relative_path: file.vaultRelativePath,
+          sha256: file.sha256,
+          bytes: file.bytes,
+          outcome: file.outcome,
+        });
+      } catch (error) {
+        postCommitError ??= error;
+      }
+      if (postCommitError !== undefined) throw postCommitError;
     };
 
     for (const write of writes) {
