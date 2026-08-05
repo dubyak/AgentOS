@@ -653,8 +653,7 @@ describe("CLI adapters", () => {
       "--ignore-rules",
       "--strict-config",
       'default_permissions="agentos-readonly"',
-      'permissions.agentos-readonly.filesystem.":root"="deny"',
-      'permissions.agentos-readonly.filesystem.":workspace_roots"."."="read"',
+      'permissions.agentos-readonly={ filesystem = { ":root" = "deny", ":minimal" = "read", ":workspace_roots" = { "." = "read" } }, network = { enabled = false } }',
     ]));
     expect(invocation.args).not.toContain("--sandbox");
     expect(started).toHaveLength(3);

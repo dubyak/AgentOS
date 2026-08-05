@@ -107,6 +107,11 @@ if (mode === "success") {
     process.stderr.write("Usage limit reached for this subscription\n");
     process.exitCode = 1;
   } else {
+    if (process.argv.some((argument) => argument.startsWith("permissions.agentos-readonly.filesystem."))) {
+      process.stderr.write("Error loading config.toml: invalid inline permission table\n");
+      process.exitCode = 1;
+      process.exit();
+    }
     await readStdin();
     const text = JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), env: {
       HOME: process.env.HOME,

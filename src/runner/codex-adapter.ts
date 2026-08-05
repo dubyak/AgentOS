@@ -195,13 +195,7 @@ export class CodexAdapter implements AgentAdapter {
             "--config",
             'default_permissions="agentos-readonly"',
             "--config",
-            'permissions.agentos-readonly.filesystem.":root"="deny"',
-            "--config",
-            'permissions.agentos-readonly.filesystem.":minimal"="read"',
-            "--config",
-            'permissions.agentos-readonly.filesystem.":workspace_roots"."."="read"',
-            "--config",
-            "permissions.agentos-readonly.network.enabled=false",
+            'permissions.agentos-readonly={ filesystem = { ":root" = "deny", ":minimal" = "read", ":workspace_roots" = { "." = "read" } }, network = { enabled = false } }',
           ];
       let processIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
       let result: ProcessResult;
