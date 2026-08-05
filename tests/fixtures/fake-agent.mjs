@@ -1,0 +1,157 @@
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+
+const mode = process.argv[2];
+
+async function readStdin() {
+  let input = "";
+  for await (const chunk of process.stdin) input += chunk;
+  return input;
+}
+
+if (mode === "success") {
+  const input = await readStdin();
+  process.stdout.write(`fixture complete: ${input}`);
+} else if (mode === "failure") {
+  process.stderr.write("fixture failed\n");
+  process.exitCode = 7;
+} else if (mode === "malformed") {
+  process.stdout.write('{"type":"progress","message":"first"}\nnot-json\n{"type":"result","result":"done"}\n');
+} else if (mode === "large") {
+  process.stdout.write("x".repeat(32_000));
+} else if (mode === "empty-lines") {
+  process.stdout.write("\n".repeat(100_000));
+} else if (mode === "emit-secrets") {
+  process.stdout.write(`Authorization: Bearer stdout-secret ${process.env.OPENAI_API_KEY}\n`);
+  process.stdout.write('{"authorization":"json-secret"}\n');
+  process.stdout.write(`home=${process.env.HOME}\n`);
+  process.stderr.write(`Authorization: Bearer stderr-secret ${process.env.OPENAI_API_KEY}\n`);
+} else if (mode === "inspect") {
+  const input = await readStdin();
+  process.stdout.write(JSON.stringify({ args: process.argv.slice(3), input, leaked: process.env.AGENTOS_TEST_SECRET }));
+} else if (mode === "write-environment") {
+  writeFileSync(process.argv[3], JSON.stringify({
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    AGENTOS_TEST_SECRET: process.env.AGENTOS_TEST_SECRET,
+  }));
+} else if (mode === "wait") {
+  process.on("SIGTERM", () => {});
+  if (process.argv[3]) appendFileSync(process.argv[3], "ready");
+  setInterval(() => {}, 1_000);
+} else if (mode === "spawn-child") {
+  const pidFile = process.argv[3];
+  const readyFile = `${pidFile}.ready`;
+  const child = spawn(process.execPath, [new URL(import.meta.url).pathname, "wait", readyFile], {
+    stdio: "ignore",
+  });
+  while (true) {
+    try {
+      if (readFileSync(readyFile, "utf8")) break;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  appendFileSync(pidFile, String(child.pid));
+  process.on("SIGTERM", () => {});
+  setInterval(() => {}, 1_000);
+} else if (mode === "spawn-child-parent-exits") {
+  const pidFile = process.argv[3];
+  const readyFile = `${pidFile}.ready`;
+  const child = spawn(process.execPath, [new URL(import.meta.url).pathname, "wait", readyFile], {
+    stdio: "ignore",
+  });
+  while (true) {
+    try {
+      if (readFileSync(readyFile, "utf8")) break;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  appendFileSync(pidFile, String(child.pid));
+  process.on("SIGTERM", () => process.exit(0));
+  setInterval(() => {}, 1_000);
+} else if (mode === "spawn-child-and-exit") {
+  const pidFile = process.argv[3];
+  const readyFile = `${pidFile}.ready`;
+  const child = spawn(process.execPath, [new URL(import.meta.url).pathname, "wait", readyFile], {
+    detached: false,
+    stdio: "ignore",
+  });
+  child.unref();
+  while (true) {
+    try {
+      if (readFileSync(readyFile, "utf8")) break;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  appendFileSync(pidFile, String(child.pid));
+} else if (mode === "probe-codex") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else {
+    await readStdin();
+    process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"codex complete"}}\n');
+  }
+} else if (mode === "probe-codex-no-approval") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--json --ephemeral -C --sandbox --color --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else {
+    await readStdin();
+    process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"unsafe"}}\n');
+  }
+} else if (mode === "probe-codex-long-config") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--json --ephemeral -C --sandbox --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else if (process.argv.includes("--config")) {
+    await readStdin();
+    process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"long config used"}}\n');
+  } else {
+    process.stderr.write("wrong config flag\n");
+    process.exitCode = 9;
+  }
+} else if (mode === "probe-codex-failure-secret") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else {
+    process.stdout.write("malformed Authorization: Bearer diagnostic-secret\n");
+    process.stderr.write("Authorization: Bearer failure-secret\n");
+    process.exitCode = 7;
+  }
+} else if (mode === "probe-claude") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
+  } else {
+    await readStdin();
+    process.stdout.write('{"type":"result","result":"claude complete"}\n');
+  }
+} else if (mode === "probe-codex-isolated") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--json --ephemeral -C --sandbox --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else {
+    await readStdin();
+    const text = JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), env: {
+      HOME: process.env.HOME,
+      CODEX_HOME: process.env.CODEX_HOME,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    }, authPresent: existsSync(`${process.env.CODEX_HOME}/auth.json`),
+    configPresent: existsSync(`${process.env.CODEX_HOME}/config.toml`),
+    codexHomeInsideIsolatedHome: process.env.CODEX_HOME === `${process.env.HOME}/.codex` });
+    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
+  }
+} else if (mode === "probe-claude-isolated") {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
+  } else {
+    await readStdin();
+    const text = JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), env: {
+      HOME: process.env.HOME,
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+      SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    }});
+    process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");
+  }
+}

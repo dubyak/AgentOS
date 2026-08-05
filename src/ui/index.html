@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>AgentOS Flight Deck</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#board">Skip to work lanes</a>
+    <header class="topbar">
+      <div class="identity">
+        <span class="identity-mark" aria-hidden="true">AOS</span>
+        <div>
+          <p class="kicker">Local mission control</p>
+          <h1>Flight deck</h1>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <p class="attention" aria-live="polite">
+          <span id="attention-count">0</span>
+          <span>need attention</span>
+        </p>
+        <div class="session-key">
+          <label for="session-secret">Local access key</label>
+          <input id="session-secret" name="session-secret" type="password" autocomplete="off" spellcheck="false">
+        </div>
+        <button class="primary-action" id="open-new-work" type="button">New work</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="board-tools" aria-label="Board filters">
+        <p id="board-status" role="status">Loading work items…</p>
+        <div class="filters">
+          <label for="workflow-filter">Workflow</label>
+          <select id="workflow-filter"><option value="">All workflows</option></select>
+          <label for="source-filter">Source</label>
+          <select id="source-filter"><option value="">All sources</option></select>
+        </div>
+      </section>
+
+      <section class="board" id="board" aria-label="Work items by state">
+        <section class="lane" data-state="inbox" aria-labelledby="inbox-heading">
+          <header class="lane-heading"><h2 id="inbox-heading">Inbox</h2><span class="lane-count" aria-label="0 items">0</span></header>
+          <div class="lane-items" data-items="inbox"></div>
+        </section>
+        <section class="lane" data-state="ready" aria-labelledby="ready-heading">
+          <header class="lane-heading"><h2 id="ready-heading">Ready</h2><span class="lane-count" aria-label="0 items">0</span></header>
+          <div class="lane-items" data-items="ready"></div>
+        </section>
+        <section class="lane" data-state="running" aria-labelledby="running-heading">
+          <header class="lane-heading"><h2 id="running-heading">Running</h2><span class="lane-count" aria-label="0 items">0</span></header>
+          <div class="lane-items" data-items="running"></div>
+        </section>
+        <section class="lane" data-state="needs_review" aria-labelledby="needs-review-heading">
+          <header class="lane-heading"><h2 id="needs-review-heading">Needs review</h2><span class="lane-count" aria-label="0 items">0</span></header>
+          <div class="lane-items" data-items="needs_review"></div>
+        </section>
+        <section class="lane" data-state="blocked" aria-labelledby="blocked-heading">
+          <header class="lane-heading"><h2 id="blocked-heading">Blocked</h2><span class="lane-count" aria-label="0 items">0</span></header>
+          <div class="lane-items" data-items="blocked"></div>
+        </section>
+        <section class="lane" data-state="failed" aria-labelledby="failed-heading">
+          <header class="lane-heading"><h2 id="failed-heading">Failed</h2><span class="lane-count" aria-label="0 items">0</span></header>
+          <div class="lane-items" data-items="failed"></div>
+        </section>
+        <section class="lane" data-state="cancelled" aria-labelledby="cancelled-heading">
+          <header class="lane-heading"><h2 id="cancelled-heading">Cancelled</h2><span class="lane-count" aria-label="0 items">0</span></header>
+          <div class="lane-items" data-items="cancelled"></div>
+        </section>
+        <section class="lane" data-state="completed" aria-labelledby="completed-heading">
+          <header class="lane-heading"><h2 id="completed-heading">Completed</h2><span class="lane-count" aria-label="0 items">0</span></header>
+          <div class="lane-items" data-items="completed"></div>
+        </section>
+      </section>
+    </main>
+
+    <dialog id="new-work-dialog" aria-labelledby="new-work-heading">
+      <form id="new-work-form" method="dialog">
+        <div class="dialog-heading">
+          <div><p class="kicker">Manual intake</p><h2 id="new-work-heading">Create work item</h2></div>
+          <button class="icon-button" type="button" data-close-dialog aria-label="Close new work form">×</button>
+        </div>
+        <label for="work-title">Title</label>
+        <input id="work-title" name="title" required maxlength="160">
+        <label for="work-source">Source</label>
+        <input id="work-source" name="source" value="manual" required maxlength="80">
+        <label for="work-workflow">Workflow</label>
+        <select id="work-workflow" name="workflow">
+          <option value="general">General</option>
+          <option value="article">Article</option>
+          <option value="meeting_followup">Meeting follow-up</option>
+          <option value="slack_task">Slack task</option>
+          <option value="research">Research</option>
+          <option value="coding">Coding</option>
+        </select>
+        <label for="work-notes">Instructions</label>
+        <textarea id="work-notes" name="notes" rows="5"></textarea>
+        <p class="form-error" id="new-work-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button class="secondary-action" type="button" data-close-dialog>Cancel</button>
+          <button class="primary-action" type="submit">Create work</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="drawer-scrim" hidden></div>
+    <aside class="drawer" id="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="detail-title" hidden>
+      <header class="drawer-heading">
+        <div><p class="kicker" id="detail-state">Work item</p><h2 id="detail-title">Details</h2></div>
+        <button class="icon-button" id="close-drawer" type="button" aria-label="Close details">×</button>
+      </header>
+      <div id="detail-content"></div>
+    </aside>
+
+    <template id="empty-lane-template"><p class="empty-lane">No work here</p></template>
+  </body>
+</html>

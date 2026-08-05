@@ -1,0 +1,686 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import type { AgentRequest } from "../src/runner/adapter.js";
+import { ClaudeAdapter } from "../src/runner/claude-adapter.js";
+import { CodexAdapter } from "../src/runner/codex-adapter.js";
+import {
+  runCapabilityProbe,
+  runProcess,
+  startProcess,
+  terminateOwnedProcessGroup,
+} from "../src/runner/process.js";
+
+const fixture = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-agent.mjs");
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function adapterRequest(): AgentRequest {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-adapter-request-"));
+  const homeDirectory = join(directory, "home");
+  mkdirSync(homeDirectory);
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  return {
+    prompt: "prompt",
+    cwd: directory,
+    homeDirectory,
+    timeoutMs: 1_000,
+    onProcessStarted: () => {},
+    onProcessFinished: () => {},
+  };
+}
+
+async function waitForProcessExit(pid: number): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Process ${pid} remained alive`);
+}
+
+describe("runProcess", () => {
+  it("kills capability-probe descendants when the probe times out", async () => {
+    if (process.platform === "win32") return;
+    const directory = mkdtempSync(join(tmpdir(), "agentos-capability-probe-"));
+    const pidFile = join(directory, "child.pid");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+
+    const result = await runCapabilityProbe({
+      command: process.execPath,
+      args: [fixture, "spawn-child", pidFile],
+      timeoutMs: 1_000,
+    });
+    const childPid = Number(readFileSync(pidFile, "utf8"));
+    cleanups.push(() => {
+      try {
+        process.kill(childPid, "SIGKILL");
+      } catch {}
+    });
+
+    expect(result.status).toBe("timed_out");
+    await waitForProcessExit(childPid);
+  });
+
+  it("passes the prompt through stdin and reports successful output", async () => {
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "success"],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+    });
+
+    expect(result.status).toBe("completed");
+    expect(result.output).toContain("fixture complete: prompt");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("reports a nonzero exit and stderr", async () => {
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "failure"],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.exitCode).toBe(7);
+    expect(result.error).toContain("fixture failed");
+  });
+
+  it("reports a missing executable as a failed process", async () => {
+    const result = await runProcess({
+      command: join(tmpdir(), `missing-agent-${crypto.randomUUID()}`),
+      args: [],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("ENOENT");
+  });
+
+  it("times out a process", async () => {
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "wait"],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+      timeoutMs: 20,
+      killGraceMs: 20,
+    });
+
+    expect(result.status).toBe("timed_out");
+  });
+
+  it("reports an aborted process as cancelled", async () => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 20);
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "wait"],
+      stdin: "prompt",
+      signal: controller.signal,
+      killGraceMs: 20,
+    });
+
+    expect(result.status).toBe("cancelled");
+  });
+
+  it("terminates the spawned process group when cancelled", async () => {
+    if (process.platform === "win32") return;
+    const directory = mkdtempSync(join(tmpdir(), "agentos-process-"));
+    const pidFile = join(directory, "child.pid");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const controller = new AbortController();
+    const resultPromise = runProcess({
+      command: process.execPath,
+      args: [fixture, "spawn-child", pidFile],
+      stdin: "prompt",
+      signal: controller.signal,
+      killGraceMs: 30,
+    });
+
+    while (true) {
+      try {
+        if (readFileSync(pidFile, "utf8")) break;
+      } catch {}
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const childPid = Number(readFileSync(pidFile, "utf8"));
+    controller.abort();
+
+    expect((await resultPromise).status).toBe("cancelled");
+    await waitForProcessExit(childPid);
+  });
+
+  it("force-kills a surviving group child after its parent exits on SIGTERM", async () => {
+    if (process.platform === "win32") return;
+    const directory = mkdtempSync(join(tmpdir(), "agentos-process-"));
+    const pidFile = join(directory, "child.pid");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const controller = new AbortController();
+    const resultPromise = runProcess({
+      command: process.execPath,
+      args: [fixture, "spawn-child-parent-exits", pidFile],
+      stdin: "prompt",
+      signal: controller.signal,
+      killGraceMs: 30,
+    });
+
+    while (true) {
+      try {
+        if (readFileSync(pidFile, "utf8")) break;
+      } catch {}
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const childPid = Number(readFileSync(pidFile, "utf8"));
+    controller.abort();
+
+    expect((await resultPromise).status).toBe("cancelled");
+    await waitForProcessExit(childPid);
+  });
+
+  it("reaps surviving process-group children before reporting successful completion", async () => {
+    if (process.platform === "win32") return;
+    const directory = mkdtempSync(join(tmpdir(), "agentos-process-success-cleanup-"));
+    const pidFile = join(directory, "child.pid");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "spawn-child-and-exit", pidFile],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+      killGraceMs: 30,
+    });
+    const childPid = Number(readFileSync(pidFile, "utf8"));
+    cleanups.push(() => {
+      try {
+        process.kill(childPid, "SIGKILL");
+      } catch {}
+    });
+
+    expect(result.status).toBe("completed");
+    await waitForProcessExit(childPid);
+  });
+
+  it("lets the persisted wrapper finish descendant cleanup after the worker host crashes", async () => {
+    if (process.platform === "win32") return;
+    const directory = mkdtempSync(join(tmpdir(), "agentos-process-crash-cleanup-"));
+    const pidFile = join(directory, "child.pid");
+    const identityFile = join(directory, "identity.json");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const processModule = new URL("../src/runner/process.ts", import.meta.url).href;
+    const hostSource = `
+      const { writeFileSync } = await import("node:fs");
+      const { startProcess } = await import(${JSON.stringify(processModule)});
+      const handle = startProcess({
+        command: process.execPath,
+        args: ${JSON.stringify([fixture, "spawn-child-and-exit", pidFile])},
+        stdin: "",
+        signal: new AbortController().signal,
+        killGraceMs: 500,
+        onProcessStarted: (identity) => writeFileSync(${JSON.stringify(identityFile)}, JSON.stringify(identity)),
+      });
+      await handle.result;
+    `;
+    const host = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", hostSource], {
+      cwd: process.cwd(),
+      stdio: "ignore",
+    });
+    cleanups.push(() => {
+      try {
+        host.kill("SIGKILL");
+      } catch {}
+    });
+
+    const deadline = Date.now() + 2_000;
+    while (true) {
+      try {
+        if (readFileSync(pidFile, "utf8") && readFileSync(identityFile, "utf8")) break;
+      } catch {}
+      if (Date.now() >= deadline) throw new Error("Worker host did not persist process identity");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const childPid = Number(readFileSync(pidFile, "utf8"));
+    cleanups.push(() => {
+      try {
+        process.kill(childPid, "SIGKILL");
+      } catch {}
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    host.kill("SIGKILL");
+    await new Promise<void>((resolve) => host.once("exit", () => resolve()));
+
+    await waitForProcessExit(childPid);
+  });
+
+  it("preserves malformed JSON lines as bounded diagnostics", async () => {
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "malformed"],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+      parseJsonLines: true,
+    });
+
+    expect(result.lines).toEqual([
+      { stream: "stdout", text: '{"type":"progress","message":"first"}', value: { type: "progress", message: "first" } },
+      { stream: "stdout", text: "not-json", malformed: true },
+      { stream: "stdout", text: '{"type":"result","result":"done"}', value: { type: "result", result: "done" } },
+    ]);
+  });
+
+  it("truncates captured output without stopping the child drain", async () => {
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "large"],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+      maxOutputBytes: 1_024,
+    });
+
+    expect(result.status).toBe("completed");
+    expect(Buffer.byteLength(result.output)).toBe(1_024);
+    expect(result.truncated).toBe(true);
+  });
+
+  it("bounds line record overhead when a child emits empty lines", async () => {
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "empty-lines"],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+      maxOutputBytes: 32,
+    });
+
+    expect(result.status).toBe("completed");
+    expect(result.truncated).toBe(true);
+    expect(result.lines.length).toBeLessThanOrEqual(1);
+  });
+
+  it("redacts bearer credentials and exact allowed environment secrets before return or broadcast", async () => {
+    const broadcast: unknown[] = [];
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "emit-secrets"],
+      stdin: "prompt",
+      signal: new AbortController().signal,
+      env: {
+        OPENAI_API_KEY: "opaque-allowed-secret",
+        HOME: "/private/exact-home-marker",
+      },
+      onLine: (line) => broadcast.push(line),
+    });
+    const visible = JSON.stringify({ result, broadcast });
+
+    expect(visible).not.toContain("stdout-secret");
+    expect(visible).not.toContain("stderr-secret");
+    expect(visible).not.toContain("json-secret");
+    expect(visible).not.toContain("opaque-allowed-secret");
+    expect(visible).not.toContain("/private/exact-home-marker");
+    expect(visible).toContain("[REDACTED]");
+  });
+
+  it("does not expose the prompt in argv or pass non-allowlisted environment values", async () => {
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "inspect", "visible"],
+      stdin: "private prompt",
+      signal: new AbortController().signal,
+      env: { AGENTOS_TEST_SECRET: "must-not-leak" },
+    });
+
+    expect(JSON.parse(result.output)).toEqual({ args: ["visible"], input: "private prompt" });
+  });
+
+  it("inherits no ambient home, config, SSH agent, or adapter credentials", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-process-environment-"));
+    const outputPath = join(directory, "environment.json");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const original = {
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    };
+    process.env.XDG_CONFIG_HOME = "/ambient/config";
+    process.env.SSH_AUTH_SOCK = "/ambient/ssh-agent";
+    process.env.ANTHROPIC_API_KEY = "ambient-anthropic-key";
+    cleanups.push(() => {
+      for (const [key, value] of Object.entries(original)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+
+    await runProcess({
+      command: process.execPath,
+      args: [fixture, "write-environment", outputPath],
+      stdin: "",
+      signal: new AbortController().signal,
+      env: { HOME: "/isolated/home" },
+    });
+
+    expect(JSON.parse(readFileSync(outputPath, "utf8"))).toEqual({ HOME: "/isolated/home" });
+  });
+
+  it("persists process ownership before releasing the child start gate", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-process-gate-"));
+    const outputPath = join(directory, "started.json");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    let identityPersisted = false;
+
+    const result = await runProcess({
+      command: process.execPath,
+      args: [fixture, "write-environment", outputPath],
+      stdin: "",
+      signal: new AbortController().signal,
+      onProcessStarted: (identity) => {
+        expect(identity.ownershipToken).toMatch(/^[0-9a-f-]{36}$/);
+        expect(() => readFileSync(outputPath)).toThrow();
+        identityPersisted = true;
+      },
+    });
+
+    expect(identityPersisted).toBe(true);
+    expect(result.status).toBe("completed");
+    expect(JSON.parse(readFileSync(outputPath, "utf8"))).toEqual({});
+  });
+
+  it("refuses to terminate a process group whose persisted start evidence does not match", async () => {
+    if (process.platform === "win32") return;
+    let identity: Parameters<typeof terminateOwnedProcessGroup>[0] | undefined;
+    const handle = startProcess({
+      command: process.execPath,
+      args: [fixture, "wait"],
+      stdin: "",
+      signal: new AbortController().signal,
+      killGraceMs: 20,
+      onProcessStarted: (actual) => {
+        identity = actual;
+      },
+    });
+    cleanups.push(() => {
+      try {
+        process.kill(-handle.pid, "SIGKILL");
+      } catch {}
+    });
+    expect(identity).toBeDefined();
+    expect(identity?.ownershipToken).toMatch(/^[0-9a-f-]{36}$/);
+
+    expect(await terminateOwnedProcessGroup(
+      { ...identity!, ownershipToken: crypto.randomUUID() },
+      { killGraceMs: 20 },
+    )).toBe("unverified");
+    expect(() => process.kill(handle.pid, 0)).not.toThrow();
+
+    expect(await terminateOwnedProcessGroup(
+      { ...identity!, startedAt: "2000-01-01T00:00:00.000Z" },
+      { killGraceMs: 20 },
+    )).toBe("unverified");
+    expect(() => process.kill(handle.pid, 0)).not.toThrow();
+
+    expect(await terminateOwnedProcessGroup(identity!, { killGraceMs: 20 })).toBe("terminated");
+    await handle.result;
+    await waitForProcessExit(handle.pid);
+  });
+});
+
+describe("CLI adapters", () => {
+  it("probes and invokes Codex with explicit execution safety flags", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex"],
+      apiKey: "test-openai-key",
+    });
+    const request = adapterRequest();
+    const started: string[] = [];
+    const finished: string[] = [];
+    request.onProcessStarted = (identity) => {
+      started.push(identity.ownershipToken);
+    };
+    request.onProcessFinished = (identity) => {
+      finished.push(identity.ownershipToken);
+    };
+    const result = await adapter.start(request, new AbortController().signal);
+    expect(result).toMatchObject({ status: "completed", output: "codex complete" });
+    expect(started).toHaveLength(2);
+    expect(finished).toEqual(started);
+  });
+
+  it("does not mistake another Codex flag for approval configuration support", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-no-approval"],
+      apiKey: "test-openai-key",
+    });
+    const result = await adapter.start(
+      adapterRequest(),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe("unsupported");
+    expect(result.error).toContain("--ask-for-approval or --config");
+  });
+
+  it("uses the long Codex config flag when that is the probed capability", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-long-config"],
+      apiKey: "test-openai-key",
+    });
+    const result = await adapter.start(
+      adapterRequest(),
+      new AbortController().signal,
+    );
+    expect(result).toMatchObject({ status: "completed", output: "long config used" });
+  });
+
+  it("redacts and preserves malformed diagnostics from failed adapters", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-failure-secret"],
+      apiKey: "test-openai-key",
+    });
+    const result = await adapter.start(
+      adapterRequest(),
+      new AbortController().signal,
+    );
+    const visible = JSON.stringify(result);
+
+    expect(result.status).toBe("failed");
+    expect(result.diagnostics).toEqual(expect.arrayContaining([expect.stringContaining("malformed")]));
+    expect(result.output).not.toContain("malformed");
+    expect(visible).not.toContain("diagnostic-secret");
+    expect(visible).not.toContain("failure-secret");
+  });
+
+  it("returns unsupported when a required Claude capability is absent", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "success"],
+      apiKey: "test-anthropic-key",
+    });
+    const result = await adapter.start(
+      adapterRequest(),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe("unsupported");
+    expect(result.error).toContain("--print");
+  });
+
+  it("invokes Codex with an API key and an empty CODEX_HOME inside the isolated home", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-codex-isolated-"));
+    const homeDirectory = join(directory, "home");
+    mkdirSync(homeDirectory);
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-isolated"],
+      apiKey: "isolated-api-key",
+    });
+
+    const result = await adapter.start({
+      prompt: "prompt",
+      cwd: directory,
+      homeDirectory,
+      timeoutMs: 1_000,
+      onProcessStarted: () => {},
+      onProcessFinished: () => {},
+    }, new AbortController().signal);
+    const invocation = JSON.parse(result.output);
+
+    expect(result.status).toBe("completed");
+    expect(invocation).toMatchObject({
+      cwd: realpathSync(directory),
+      env: {
+        HOME: "[REDACTED]",
+        CODEX_HOME: "[REDACTED]",
+        OPENAI_API_KEY: "[REDACTED]",
+      },
+      authPresent: false,
+      configPresent: false,
+      codexHomeInsideIsolatedHome: true,
+    });
+    expect(invocation.env).not.toHaveProperty("SSH_AUTH_SOCK");
+    expect(invocation.env).not.toHaveProperty("XDG_CONFIG_HOME");
+    expect(invocation.args).toEqual(expect.arrayContaining([
+      "--sandbox", "read-only", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
+    ]));
+    expect(invocation.args).not.toContain("workspace-write");
+    expect(existsSync(join(homeDirectory, ".codex", "auth.json"))).toBe(false);
+  });
+
+  it("refuses file-login Codex even when a host auth.json exists", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-codex-no-auth-"));
+    const homeDirectory = join(directory, "home");
+    const hostCodexHome = join(directory, "host-codex");
+    mkdirSync(homeDirectory);
+    mkdirSync(hostCodexHome);
+    writeFileSync(join(hostCodexHome, "auth.json"), "must-not-be-used");
+    const originalCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = hostCodexHome;
+    cleanups.push(() => {
+      if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = originalCodexHome;
+    });
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-isolated"],
+      apiKey: null,
+    });
+
+    const result = await adapter.start({
+      prompt: "prompt",
+      cwd: directory,
+      homeDirectory,
+      timeoutMs: 1_000,
+      onProcessStarted: () => {
+        throw new Error("Codex must not start without authentication");
+      },
+      onProcessFinished: () => {},
+    }, new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      error: expect.stringContaining("authentication"),
+    });
+  });
+
+  it("refuses to invoke isolated Claude without an API key", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude"],
+      apiKey: null,
+    });
+    const request = adapterRequest();
+    request.onProcessStarted = () => {
+      throw new Error("Claude must not start without authentication");
+    };
+
+    const result = await adapter.start(request, new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "unsupported",
+      error: expect.stringContaining("authentication"),
+    });
+  });
+
+  it("invokes Claude with verbose stream output, no tools, no MCP, and no session persistence", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-claude-isolated-"));
+    const homeDirectory = join(directory, "home");
+    mkdirSync(homeDirectory);
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-isolated"],
+      apiKey: "test-anthropic-key",
+    });
+
+    const started: string[] = [];
+    const finished: string[] = [];
+    const result = await adapter.start({
+      prompt: "prompt",
+      cwd: directory,
+      homeDirectory,
+      timeoutMs: 1_000,
+      onProcessStarted: (identity) => started.push(identity.ownershipToken),
+      onProcessFinished: (identity) => finished.push(identity.ownershipToken),
+    }, new AbortController().signal);
+    const invocation = JSON.parse(result.output);
+
+    expect(result.status).toBe("completed");
+    expect(invocation).toMatchObject({
+      cwd: realpathSync(directory),
+      env: { HOME: "[REDACTED]", CLAUDE_CONFIG_DIR: "[REDACTED]" },
+    });
+    expect(invocation.env).not.toHaveProperty("SSH_AUTH_SOCK");
+    expect(invocation.env).not.toHaveProperty("XDG_CONFIG_HOME");
+    expect(invocation.args).toEqual(expect.arrayContaining([
+      "--verbose",
+      "--no-session-persistence",
+      "--safe-mode",
+      "--strict-mcp-config",
+      "--disable-slash-commands",
+      "--permission-mode",
+      "plan",
+      "--tools",
+      "",
+    ]));
+    expect(started).toHaveLength(2);
+    expect(finished).toEqual(started);
+  });
+
+  it("returns unsupported when the Codex executable is absent", async () => {
+    const adapter = new CodexAdapter({
+      command: join(tmpdir(), `missing-codex-${crypto.randomUUID()}`),
+      apiKey: "test-openai-key",
+    });
+    const result = await adapter.start(
+      adapterRequest(),
+      new AbortController().signal,
+    );
+    expect(result.status).toBe("unsupported");
+  });
+});

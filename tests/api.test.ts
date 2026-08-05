@@ -1,0 +1,469 @@
+import { createHmac } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { buildServer } from "../src/api/server.js";
+import { ensureRuntime } from "../src/config.js";
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository } from "../src/db/repository.js";
+import { startAgentOS } from "../src/main.js";
+import type { AgentAdapter } from "../src/runner/adapter.js";
+import { Worker } from "../src/runner/worker.js";
+
+const envelope = {
+  source: "slack",
+  source_event_id: "1712345.000100",
+  title: "Draft the launch update",
+  workflow: "slack_task" as const,
+  payload: { channel: "C123", text: "Draft the launch update" },
+};
+
+const cleanups: Array<() => void | Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+function createApi() {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-api-"));
+  const database = openDatabase(join(directory, "agentos.sqlite"));
+  const repository = new AgentRepository(database);
+  const server = buildServer({
+    repository,
+    runtimeDirectory: directory,
+    secret: "install-secret",
+    csrfToken: "csrf-token",
+    allowedOrigins: ["http://127.0.0.1:4310"],
+  });
+  cleanups.push(async () => {
+    await server.close();
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return { database, repository, server, directory };
+}
+
+const mutationHeaders = {
+  host: "127.0.0.1:4310",
+  authorization: "Bearer install-secret",
+  origin: "http://127.0.0.1:4310",
+  "x-agentos-csrf": "csrf-token",
+};
+
+const readHeaders = {
+  host: "127.0.0.1:4310",
+  authorization: "Bearer install-secret",
+};
+
+describe("local API", () => {
+  it("proves service identity with a nonce without requiring or returning the install secret", async () => {
+    const { server } = createApi();
+    const nonce = "a".repeat(64);
+
+    const response = await server.inject({
+      method: "GET",
+      url: `/api/health?nonce=${nonce}`,
+      headers: { host: "127.0.0.1:4310" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      service: "agentos",
+      nonce,
+      proof: createHmac("sha256", "install-secret").update(nonce).digest("hex"),
+    });
+    expect(response.body).not.toContain("install-secret");
+    expect((await server.inject({
+      method: "GET",
+      url: "/api/health?nonce=invalid",
+      headers: { host: "127.0.0.1:4310" },
+    })).statusCode).toBe(400);
+  });
+
+  it("ingests idempotently and exposes list, detail, and event routes", async () => {
+    const { server } = createApi();
+
+    const first = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: mutationHeaders,
+      payload: envelope,
+    });
+    const duplicate = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: mutationHeaders,
+      payload: envelope,
+    });
+
+    expect(first.statusCode).toBe(201);
+    expect(duplicate.statusCode).toBe(200);
+    expect(duplicate.json().id).toBe(first.json().id);
+    expect((await server.inject({ method: "GET", url: "/api/work-items", headers: readHeaders })).json()).toEqual([
+      expect.objectContaining({ id: first.json().id, state: "inbox" }),
+    ]);
+    expect(
+      (await server.inject({ method: "GET", url: `/api/work-items/${first.json().id}`, headers: readHeaders })).json(),
+    ).toMatchObject({ id: first.json().id, title: envelope.title });
+    expect(
+      (await server.inject({ method: "GET", url: `/api/work-items/${first.json().id}/events`, headers: readHeaders })).json(),
+    ).toEqual([expect.objectContaining({ type: "work.ingested" })]);
+  });
+
+  it("applies valid work transitions and review decisions", async () => {
+    const { repository, server } = createApi();
+    const item = repository.ingest(envelope);
+
+    const ready = await server.inject({
+      method: "POST",
+      url: `/api/work-items/${item.id}/transition`,
+      headers: mutationHeaders,
+      payload: { state: "ready" },
+    });
+    expect(ready.statusCode).toBe(200);
+    expect(ready.json().state).toBe("ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      review: {
+        action: "agent.output",
+        payloadHash: "sha256:655c58e16658f5a151091c7d3edf642da5f1ea1f801042f7a327e2d2df6b08df",
+        payload: { output: "draft" },
+      },
+    });
+    const review = repository.listReviews(item.id)[0]!;
+    const rejectedHash = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${review.id}/approve`,
+      headers: mutationHeaders,
+      payload: { payloadHash: `sha256:${"0".repeat(64)}`, decidedBy: "local-user" },
+    });
+    expect(rejectedHash.statusCode).toBe(409);
+    expect(repository.getReview(review.id)?.status).toBe("pending");
+
+    const approved = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${review.id}/approve`,
+      headers: mutationHeaders,
+      payload: { payloadHash: review.payloadHash, decidedBy: "local-user" },
+    });
+    expect(approved.statusCode).toBe(200);
+    expect(approved.json().status).toBe("approved");
+    expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+  });
+
+  it("returns a conflict instead of completing an undispatched external action", async () => {
+    const { repository, server } = createApi();
+    const item = repository.ingest({ ...envelope, source_event_id: "api-missing-dispatcher" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(claim.run.id, claim.run.attemptToken, { state: "needs_review" });
+    const payload = { project: "SHARED", summary: "Do not dispatch" };
+    const review = repository.createReview(item.id, {
+      runId: claim.run.id,
+      action: "jira.create_issue",
+      payload,
+      payloadHash: repository.reviewPayloadHash(payload),
+    });
+
+    const response = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${review.id}/approve`,
+      headers: mutationHeaders,
+      payload: { payloadHash: review.payloadHash, decidedBy: "local-user" },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toContain("No trusted dispatcher");
+    expect(repository.getReview(review.id)?.status).toBe("pending");
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+  });
+
+  it("returns persisted runs, reviews, and artifacts in work-item detail", async () => {
+    const { database, repository, server } = createApi();
+    const item = repository.ingest(envelope);
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "Persisted launch draft",
+      exitCode: 0,
+    });
+    const review = repository.createReview(item.id, {
+      runId: claim.run.id,
+      action: "jira.create_issue",
+      payloadHash: "sha256:757532d3f41a7d5117407f6b09026ce2232b2b93e1f6c789ca06c9e69803b894",
+      payload: { project: "PERSONAL", summary: "Publish launch draft" },
+    });
+    database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      "artifact-detail",
+      item.id,
+      claim.run.id,
+      "markdown",
+      "/tmp/launch-draft.md",
+      JSON.stringify({ label: "Launch draft" }),
+      "2026-08-04T12:00:00.000Z",
+    );
+
+    const response = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${item.id}`,
+      headers: readHeaders,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      id: item.id,
+      runs: [{
+        id: claim.run.id,
+        status: "completed",
+        engine: "codex",
+        attemptNumber: 1,
+        output: "Persisted launch draft",
+      }],
+      reviews: [{
+        id: review.id,
+        status: "pending",
+        action: "jira.create_issue",
+        payload: { project: "PERSONAL", summary: "Publish launch draft" },
+      }],
+      artifacts: [{
+        id: "artifact-detail",
+        runId: claim.run.id,
+        kind: "markdown",
+        path: "/tmp/launch-draft.md",
+        metadata: { label: "Launch draft" },
+      }],
+    });
+    expect(response.body).not.toContain(claim.run.attemptToken);
+  });
+
+  it("serves only persisted artifacts contained by their private run directory", async () => {
+    const { database, repository, server, directory } = createApi();
+    const item = repository.ingest(envelope);
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    const runDirectory = join(directory, "runs", claim.run.id);
+    mkdirSync(runDirectory, { recursive: true });
+    const artifactPath = join(runDirectory, "final.txt");
+    writeFileSync(artifactPath, "contained artifact");
+    const outsidePath = join(directory, "outside.txt");
+    writeFileSync(outsidePath, "must not escape");
+    const insert = database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    insert.run(
+      "artifact-contained",
+      item.id,
+      claim.run.id,
+      "agent.final_text",
+      artifactPath,
+      JSON.stringify({ media_type: "text/plain" }),
+      new Date().toISOString(),
+    );
+    insert.run(
+      "artifact-outside",
+      item.id,
+      claim.run.id,
+      "agent.final_text",
+      outsidePath,
+      JSON.stringify({ media_type: "text/plain" }),
+      new Date().toISOString(),
+    );
+
+    const response = await server.inject({
+      method: "GET",
+      url: "/api/artifacts/artifact-contained",
+      headers: readHeaders,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toBe("contained artifact");
+    expect(response.headers["content-type"]).toContain("text/plain");
+    expect((await server.inject({
+      method: "GET",
+      url: "/api/artifacts/artifact-contained",
+      headers: { host: "127.0.0.1:4310" },
+    })).statusCode).toBe(401);
+    expect((await server.inject({
+      method: "GET",
+      url: "/api/artifacts/artifact-outside",
+      headers: readHeaders,
+    })).statusCode).toBe(404);
+  });
+
+  it("rejects mutations without the exact credentials or from a foreign origin", async () => {
+    const { server } = createApi();
+    const missingBearer = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: {
+        host: "127.0.0.1:4310",
+        origin: "http://127.0.0.1:4310",
+        "x-agentos-csrf": "csrf-token",
+      },
+      payload: envelope,
+    });
+    const foreignOrigin = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: { ...mutationHeaders, origin: "https://evil.example" },
+      payload: envelope,
+    });
+    const missingCsrf = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: {
+        host: "127.0.0.1:4310",
+        authorization: "Bearer install-secret",
+        origin: "http://127.0.0.1:4310",
+      },
+      payload: envelope,
+    });
+    const missingOrigin = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: {
+        authorization: "Bearer install-secret",
+        host: "127.0.0.1:4310",
+        "x-agentos-csrf": "csrf-token",
+      },
+      payload: envelope,
+    });
+
+    expect(missingBearer.statusCode).toBe(401);
+    expect(foreignOrigin.statusCode).toBe(403);
+    expect(missingCsrf.statusCode).toBe(403);
+    expect(missingOrigin.statusCode).toBe(403);
+  });
+
+  it("enforces the canonical Host on every request and bearer auth on confidential reads", async () => {
+    const { repository, server } = createApi();
+    repository.ingest(envelope);
+
+    const evilStatic = await server.inject({
+      method: "GET",
+      url: "/",
+      headers: { host: "evil.example" },
+    });
+    const evilRead = await server.inject({
+      method: "GET",
+      url: "/api/work-items",
+      headers: { host: "evil.example", authorization: "Bearer install-secret" },
+    });
+    const unauthenticatedRead = await server.inject({
+      method: "GET",
+      url: "/api/work-items",
+      headers: { host: "127.0.0.1:4310" },
+    });
+    const authenticatedRead = await server.inject({
+      method: "GET",
+      url: "/api/work-items",
+      headers: readHeaders,
+    });
+
+    expect(evilStatic.statusCode).toBe(403);
+    expect(evilRead.statusCode).toBe(403);
+    expect(unauthenticatedRead.statusCode).toBe(401);
+    expect(authenticatedRead.statusCode).toBe(200);
+  });
+
+  it("aborts an active adapter through the cancel route", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-api-cancel-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    const repository = new AgentRepository(database);
+    const item = repository.ingest({ ...envelope, requested_engine: "fake" });
+    repository.transition(item.id, "ready");
+    let adapterSawAbort = false;
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) =>
+        new Promise((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              adapterSawAbort = true;
+              resolve({ status: "cancelled", output: "" });
+            },
+            { once: true },
+          );
+        }),
+    };
+    const worker = new Worker(repository, { adapters: [adapter] });
+    const server = buildServer({
+      repository,
+      runtimeDirectory: directory,
+      worker,
+      secret: "install-secret",
+      csrfToken: "csrf-token",
+      allowedOrigins: ["http://127.0.0.1:4310"],
+    });
+    cleanups.push(async () => {
+      await worker.stop();
+      await server.close();
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const tick = worker.tick();
+    while (repository.getWorkItem(item.id)?.state !== "running") {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    const response = await server.inject({
+      method: "POST",
+      url: `/api/work-items/${item.id}/cancel`,
+      headers: mutationHeaders,
+    });
+    await tick;
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json().state).toBe("cancelled");
+    expect(adapterSawAbort).toBe(true);
+    expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
+  });
+
+  it("rejects read requests from non-loopback clients", async () => {
+    const { server } = createApi();
+    const response = await server.inject({
+      method: "GET",
+      url: "/api/work-items",
+      remoteAddress: "192.0.2.10",
+      headers: readHeaders,
+    });
+    expect(response.statusCode).toBe(403);
+  });
+});
+
+describe("runtime installation", () => {
+  it("rejects noncanonical production listen addresses", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-address-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+
+    await expect(
+      startAgentOS({ runtimeDirectory: join(parent, "host"), host: "0.0.0.0" }),
+    ).rejects.toThrow("127.0.0.1:4310");
+    await expect(
+      startAgentOS({ runtimeDirectory: join(parent, "port"), port: 4311 }),
+    ).rejects.toThrow("127.0.0.1:4310");
+  });
+
+  it("creates a private runtime directory and install secret", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-config-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const runtimeDirectory = join(parent, "runtime");
+
+    const config = ensureRuntime({ runtimeDirectory });
+
+    expect(statSync(runtimeDirectory).mode & 0o777).toBe(0o700);
+    expect(statSync(config.secretPath).mode & 0o777).toBe(0o600);
+    expect(readFileSync(config.secretPath, "utf8")).toBe(config.secret);
+    expect(Buffer.from(config.secret, "hex")).toHaveLength(32);
+  });
+});

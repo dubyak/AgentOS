@@ -1,0 +1,507 @@
+import {
+  STATE_LABELS,
+  cardViewModel,
+  detailViewModel,
+  handleDetailKeydown,
+} from "./view-model.js";
+
+const STATES = [
+  "inbox", "ready", "running", "needs_review", "blocked", "failed", "cancelled", "completed",
+];
+const REFRESH_INTERVAL_MS = 5_000;
+
+const state = {
+  items: [],
+  eventsByItem: new Map(),
+  selectedId: undefined,
+  csrfToken: undefined,
+  csrfExpiresAt: undefined,
+  accessKey: undefined,
+};
+
+const boardStatus = document.querySelector("#board-status");
+const detailDrawer = document.querySelector("#detail-drawer");
+const detailContent = document.querySelector("#detail-content");
+const detailTitle = document.querySelector("#detail-title");
+const detailState = document.querySelector("#detail-state");
+const drawerScrim = document.querySelector("#drawer-scrim");
+const sessionSecret = document.querySelector("#session-secret");
+const newWorkDialog = document.querySelector("#new-work-dialog");
+const workflowFilter = document.querySelector("#workflow-filter");
+const sourceFilter = document.querySelector("#source-filter");
+
+function formatTime(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf())
+    ? "Unknown"
+    : new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(date);
+}
+
+function textElement(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  element.textContent = text;
+  return element;
+}
+
+function createAttemptTicks(count) {
+  const strip = document.createElement("span");
+  strip.className = "attempt-ticks";
+  strip.setAttribute("aria-label", `${count} run ${count === 1 ? "attempt" : "attempts"}`);
+  const visibleTicks = Math.max(3, Math.min(5, count));
+  for (let index = 0; index < visibleTicks; index += 1) {
+    const tick = document.createElement("span");
+    tick.className = `attempt-tick${index < count ? " is-filled" : ""}`;
+    strip.append(tick);
+  }
+  return strip;
+}
+
+function createCard(item) {
+  const view = cardViewModel(item, state.eventsByItem.get(item.id) ?? []);
+  const card = document.createElement("button");
+  card.type = "button";
+  card.className = "run-card";
+  card.dataset.id = view.id;
+  card.dataset.state = view.state;
+  card.setAttribute("aria-label", `Open ${view.title}, ${view.stateLabel}`);
+
+  const meta = document.createElement("span");
+  meta.className = "card-meta";
+  meta.append(textElement("span", "card-stamp", view.source), textElement("time", "card-time", view.age));
+  const title = textElement("h3", "", view.title);
+  const attemptsRow = document.createElement("span");
+  attemptsRow.className = "attempt-strip";
+  attemptsRow.append(textElement("span", "attempt-label", view.attemptLabel), createAttemptTicks(view.attemptCount));
+  card.append(meta, title, attemptsRow);
+  return card;
+}
+
+function selectedItems() {
+  return state.items.filter((item) => {
+    return (!workflowFilter.value || item.workflow === workflowFilter.value)
+      && (!sourceFilter.value || item.source === sourceFilter.value);
+  });
+}
+
+function renderBoard() {
+  const visible = selectedItems();
+  for (const workState of STATES) {
+    const lane = document.querySelector(`[data-state="${workState}"]`);
+    const container = lane.querySelector(".lane-items");
+    const items = visible.filter((item) => item.state === workState);
+    container.replaceChildren();
+    if (items.length === 0) {
+      container.append(document.querySelector("#empty-lane-template").content.cloneNode(true));
+    } else {
+      container.append(...items.map(createCard));
+    }
+    const count = lane.querySelector(".lane-count");
+    count.textContent = String(items.length);
+    count.setAttribute("aria-label", `${items.length} ${items.length === 1 ? "item" : "items"}`);
+  }
+  const attentionStates = new Set(["inbox", "needs_review", "blocked", "failed"]);
+  document.querySelector("#attention-count").textContent = String(state.items.filter((item) => attentionStates.has(item.state)).length);
+  boardStatus.textContent = `${visible.length} of ${state.items.length} work items shown`;
+}
+
+function setFilterOptions(select, values, allLabel) {
+  const current = select.value;
+  select.replaceChildren(new Option(allLabel, ""), ...values.map((value) => new Option(value.replaceAll("_", " "), value)));
+  select.value = values.includes(current) ? current : "";
+}
+
+async function requestJson(url, options = {}) {
+  const secret = sessionSecret.value;
+  if (!secret) throw new Error("Enter the local access key to load AgentOS data");
+  const response = await fetch(url, {
+    ...options,
+    headers: {
+      "authorization": `Bearer ${secret}`,
+      ...(options.headers ?? {}),
+    },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(typeof body.error === "string" ? body.error : `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
+  return body;
+}
+
+async function openArtifact(event) {
+  event.preventDefault();
+  const link = event.currentTarget;
+  const popup = window.open("about:blank", "_blank");
+  if (popup) popup.opener = null;
+  try {
+    const secret = sessionSecret.value;
+    if (!secret) throw new Error("Enter the local access key to open artifacts");
+    const response = await fetch(link.href, {
+      headers: { "authorization": `Bearer ${secret}` },
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(typeof body.error === "string" ? body.error : `Request failed (${response.status})`);
+    }
+    const artifactUrl = URL.createObjectURL(await response.blob());
+    if (popup) popup.location.replace(artifactUrl);
+    else window.location.assign(artifactUrl);
+    window.setTimeout(() => URL.revokeObjectURL(artifactUrl), 60_000);
+  } catch (error) {
+    popup?.close();
+    boardStatus.textContent = error instanceof Error ? error.message : "Unable to open artifact";
+  }
+}
+
+async function bootstrapCsrf() {
+  const body = await requestJson("/api/bootstrap");
+  if (typeof body.csrfToken !== "string" || typeof body.expiresAt !== "number") {
+    throw new Error("CSRF bootstrap did not return a valid token");
+  }
+  state.csrfToken = body.csrfToken;
+  state.csrfExpiresAt = body.expiresAt;
+}
+
+async function mutation(url, body) {
+  const secret = sessionSecret.value;
+  if (!secret) {
+    sessionSecret.focus();
+    throw new Error("Enter the local mutation key to make changes");
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!state.csrfToken || !state.csrfExpiresAt || Date.now() >= state.csrfExpiresAt) {
+      await bootstrapCsrf();
+    }
+    try {
+      return await requestJson(url, {
+        method: "POST",
+        headers: {
+          "authorization": `Bearer ${secret}`,
+          "content-type": "application/json",
+          "x-agentos-csrf": state.csrfToken,
+        },
+        body: JSON.stringify(body ?? {}),
+      });
+    } catch (error) {
+      if (attempt === 0 && error?.status === 403 && /CSRF token/.test(error.message)) {
+        state.csrfToken = undefined;
+        state.csrfExpiresAt = undefined;
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error("Unable to refresh CSRF token");
+}
+
+async function fetchEvents(itemId) {
+  try {
+    return await requestJson(`/api/work-items/${encodeURIComponent(itemId)}/events`);
+  } catch {
+    return [];
+  }
+}
+
+async function loadBoard() {
+  boardStatus.textContent = "Loading work items…";
+  try {
+    const items = await requestJson("/api/work-items");
+    const eventEntries = await Promise.all(items.map(async (item) => [item.id, await fetchEvents(item.id)]));
+    state.items = items;
+    state.eventsByItem = new Map(eventEntries);
+    setFilterOptions(workflowFilter, [...new Set(items.map((item) => item.workflow))].sort(), "All workflows");
+    setFilterOptions(sourceFilter, [...new Set(items.map((item) => item.source))].sort(), "All sources");
+    renderBoard();
+  } catch (error) {
+    boardStatus.textContent = error instanceof Error ? error.message : "Unable to load work items";
+  }
+}
+
+async function refreshVisibleData() {
+  if (document.visibilityState !== "visible" || !sessionSecret.value) return;
+  await loadBoard();
+  const selectedId = state.selectedId;
+  if (selectedId && !detailDrawer.hidden && state.selectedId === selectedId) {
+    await loadDetail(selectedId);
+  }
+}
+
+function detailFact(label, value) {
+  const fact = document.createElement("div");
+  fact.className = "detail-fact";
+  fact.append(textElement("span", "detail-label", label), textElement("span", "detail-value", value || "—"));
+  return fact;
+}
+
+function detailSection(title) {
+  const section = document.createElement("section");
+  section.className = "detail-section";
+  section.append(textElement("h3", "", title));
+  return section;
+}
+
+function renderDetail(detail, events) {
+  const view = detailViewModel(detail);
+  detailTitle.textContent = detail.title;
+  detailState.textContent = STATE_LABELS[detail.state];
+  detailContent.replaceChildren();
+
+  const facts = document.createElement("div");
+  facts.className = "detail-facts";
+  facts.append(
+    detailFact("Source", detail.source),
+    detailFact("Workflow", detail.workflow.replaceAll("_", " ")),
+    detailFact("Engine", detail.requested_engine),
+    detailFact("Updated", formatTime(detail.updated_at)),
+  );
+  if (detail.source_url) {
+    const sourceLink = document.createElement("a");
+    sourceLink.href = detail.source_url;
+    sourceLink.target = "_blank";
+    sourceLink.rel = "noreferrer";
+    sourceLink.textContent = "Open source ↗";
+    facts.append(sourceLink);
+  }
+  detailContent.append(facts);
+
+  const actions = detailSection("Available actions");
+  const actionList = document.createElement("div");
+  actionList.className = "detail-actions";
+  for (const action of view.actions) {
+    const button = textElement("button", action.state === "cancelled" ? "danger-action" : "", action.label);
+    button.type = "button";
+    if (action.kind === "review") {
+      button.dataset.decision = action.decision;
+      button.dataset.reviewId = action.reviewId;
+      button.dataset.payloadHash = action.payloadHash;
+    } else {
+      button.dataset.state = action.state;
+    }
+    actionList.append(button);
+  }
+  if (actionList.childElementCount === 0) actionList.append(textElement("p", "empty-lane", "No actions are valid in this state."));
+  actions.append(actionList);
+  detailContent.append(actions);
+
+  const payloadSection = detailSection("Instructions");
+  const payload = textElement("pre", "payload", JSON.stringify(detail.payload, null, 2));
+  payloadSection.append(payload);
+  detailContent.append(payloadSection);
+
+  const runsSection = detailSection(view.sections.runs);
+  const runsList = document.createElement("div");
+  runsList.className = "detail-records";
+  for (const run of view.runs) {
+    const record = document.createElement("article");
+    record.className = "detail-record";
+    record.append(
+      textElement("h4", "", `Attempt ${run.attemptNumber} · ${run.engine}`),
+      textElement("p", "record-meta", `${run.status} · ${formatTime(run.startedAt)}`),
+    );
+    if (run.errorSummary) record.append(textElement("p", "record-error", run.errorSummary));
+    runsList.append(record);
+  }
+  if (view.empty.runs) runsList.append(textElement("p", "empty-lane", view.empty.runs));
+  runsSection.append(runsList);
+  detailContent.append(runsSection);
+
+  const outputSection = detailSection(view.sections.outputs);
+  for (const output of view.outputs) {
+    const record = document.createElement("article");
+    record.className = "output-record";
+    record.append(
+      textElement("p", "detail-label", `Attempt ${output.attemptNumber}`),
+      textElement("pre", "output", output.text),
+    );
+    outputSection.append(record);
+  }
+  if (view.empty.outputs) outputSection.append(textElement("p", "empty-lane", view.empty.outputs));
+  detailContent.append(outputSection);
+
+  const reviewsSection = detailSection(view.sections.reviews);
+  const reviewsList = document.createElement("div");
+  reviewsList.className = "detail-records";
+  for (const review of view.reviews) {
+    const record = document.createElement("article");
+    record.className = "detail-record";
+    record.append(
+      textElement("h4", "", review.action),
+      textElement("p", `review-status status-${review.status}`, review.status),
+      textElement("pre", "payload review-payload", JSON.stringify(review.payload, null, 2)),
+    );
+    if (review.decisionNote) record.append(textElement("p", "record-meta", review.decisionNote));
+    reviewsList.append(record);
+  }
+  if (view.empty.reviews) reviewsList.append(textElement("p", "empty-lane", view.empty.reviews));
+  reviewsSection.append(reviewsList);
+  detailContent.append(reviewsSection);
+
+  const artifactsSection = detailSection(view.sections.artifacts);
+  const artifactList = document.createElement("ul");
+  artifactList.className = "artifact-list";
+  for (const artifact of view.artifacts) {
+    const entry = document.createElement("li");
+    const label = `${artifact.label} · ${artifact.kind}`;
+    if (artifact.href) {
+      const link = document.createElement("a");
+      link.href = artifact.href;
+      link.textContent = label;
+      link.addEventListener("click", openArtifact);
+      entry.append(link);
+    } else {
+      entry.append(textElement("span", "", label));
+    }
+    entry.append(textElement("span", "record-meta", artifact.path));
+    artifactList.append(entry);
+  }
+  if (view.empty.artifacts) artifactList.append(textElement("li", "empty-lane", view.empty.artifacts));
+  artifactsSection.append(artifactList);
+  detailContent.append(artifactsSection);
+
+  const timelineSection = detailSection("Event timeline");
+  const timeline = document.createElement("ol");
+  timeline.className = "timeline";
+  for (const event of [...events].reverse()) {
+    const entry = document.createElement("li");
+    entry.append(
+      textElement("p", "event-title", event.type.replaceAll(".", " ")),
+      textElement("time", "event-time", formatTime(event.createdAt)),
+      textElement("p", "event-data", JSON.stringify(event.data)),
+    );
+    timeline.append(entry);
+  }
+  if (events.length === 0) timeline.append(textElement("li", "empty-lane", "No events recorded."));
+  timelineSection.append(timeline);
+  detailContent.append(timelineSection);
+}
+
+async function loadDetail(itemId) {
+  try {
+    const [detail, events] = await Promise.all([
+      requestJson(`/api/work-items/${encodeURIComponent(itemId)}`),
+      fetchEvents(itemId),
+    ]);
+    state.eventsByItem.set(itemId, events);
+    renderDetail(detail, events);
+  } catch (error) {
+    detailContent.append(textElement("p", "form-error", error instanceof Error ? error.message : "Unable to load details"));
+  }
+}
+
+async function openDetail(itemId) {
+  state.selectedId = itemId;
+  detailDrawer.hidden = false;
+  drawerScrim.hidden = false;
+  document.querySelector("main").inert = true;
+  document.querySelector(".topbar").inert = true;
+  detailTitle.textContent = "Loading…";
+  detailContent.replaceChildren();
+  document.querySelector("#close-drawer").focus();
+  await loadDetail(itemId);
+}
+
+function closeDetail() {
+  detailDrawer.hidden = true;
+  drawerScrim.hidden = true;
+  document.querySelector("main").inert = false;
+  document.querySelector(".topbar").inert = false;
+  const selectedId = state.selectedId;
+  state.selectedId = undefined;
+  document.querySelector(`.run-card[data-id="${CSS.escape(selectedId ?? "")}"]`)?.focus();
+}
+
+document.querySelector("#board").addEventListener("click", (event) => {
+  const card = event.target.closest(".run-card");
+  if (card) void openDetail(card.dataset.id);
+});
+
+document.querySelector("#open-new-work").addEventListener("click", () => newWorkDialog.showModal());
+for (const closeButton of document.querySelectorAll("[data-close-dialog]")) {
+  closeButton.addEventListener("click", () => newWorkDialog.close());
+}
+
+document.querySelector("#new-work-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const errorMessage = document.querySelector("#new-work-error");
+  const data = new FormData(form);
+  errorMessage.textContent = "";
+  try {
+    await mutation("/api/work-items", {
+      source: String(data.get("source")),
+      source_event_id: `manual-${Date.now()}-${crypto.randomUUID()}`,
+      title: String(data.get("title")),
+      workflow: String(data.get("workflow")),
+      payload: { instructions: String(data.get("notes")) },
+    });
+    form.reset();
+    document.querySelector("#work-source").value = "manual";
+    newWorkDialog.close();
+    await loadBoard();
+  } catch (error) {
+    errorMessage.textContent = error instanceof Error ? error.message : "Unable to create work";
+  }
+});
+
+detailContent.addEventListener("click", async (event) => {
+  const button = event.target.closest("button");
+  if (!button || !state.selectedId) return;
+  button.disabled = true;
+  try {
+    if (button.dataset.state === "cancelled") {
+      await mutation(`/api/work-items/${encodeURIComponent(state.selectedId)}/cancel`);
+    } else if (button.dataset.state) {
+      await mutation(`/api/work-items/${encodeURIComponent(state.selectedId)}/transition`, { state: button.dataset.state });
+    } else if (button.dataset.decision && button.dataset.reviewId && button.dataset.payloadHash) {
+      await mutation(`/api/reviews/${encodeURIComponent(button.dataset.reviewId)}/${button.dataset.decision}`, {
+        decidedBy: "local-user",
+        payloadHash: button.dataset.payloadHash,
+      });
+    }
+    await loadBoard();
+    await openDetail(state.selectedId);
+  } catch (error) {
+    button.disabled = false;
+    boardStatus.textContent = error instanceof Error ? error.message : "Action failed";
+  }
+});
+
+document.querySelector("#close-drawer").addEventListener("click", closeDetail);
+drawerScrim.addEventListener("click", closeDetail);
+document.addEventListener("keydown", (event) => handleDetailKeydown(event, !detailDrawer.hidden, closeDetail));
+workflowFilter.addEventListener("change", renderBoard);
+sourceFilter.addEventListener("change", renderBoard);
+
+async function activateSession() {
+  const accessKey = sessionSecret.value;
+  if (!accessKey || state.accessKey === accessKey) return;
+  state.accessKey = accessKey;
+  state.csrfToken = undefined;
+  state.csrfExpiresAt = undefined;
+  try {
+    await Promise.all([bootstrapCsrf(), loadBoard()]);
+  } catch (error) {
+    if (state.accessKey === accessKey) state.accessKey = undefined;
+    throw error;
+  }
+}
+
+sessionSecret.addEventListener("change", () => {
+  void activateSession().catch((error) => {
+    boardStatus.textContent = error instanceof Error ? error.message : "AgentOS is unavailable";
+  });
+});
+sessionSecret.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  void activateSession().catch((error) => {
+    boardStatus.textContent = error instanceof Error ? error.message : "AgentOS is unavailable";
+  });
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") void refreshVisibleData();
+});
+setInterval(() => void refreshVisibleData(), REFRESH_INTERVAL_MS);
+boardStatus.textContent = "Enter the local access key to load work items";

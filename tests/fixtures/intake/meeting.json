@@ -1,0 +1,14 @@
+{
+  "source": "google_meet",
+  "source_event_id": "calendar-event-7f3c9a",
+  "title": "Process follow-ups from AgentOS planning",
+  "workflow": "meeting_followup",
+  "payload": {
+    "calendar_event_id": "calendar-event-7f3c9a",
+    "notes_document_id": "1GeminiNotesDocumentId",
+    "notes_document_url": "https://docs.google.com/document/d/1GeminiNotesDocumentId/edit",
+    "ended_at": "2026-08-04T15:30:00Z"
+  },
+  "source_url": "https://docs.google.com/document/d/1GeminiNotesDocumentId/edit",
+  "classification": "confidential"
+}

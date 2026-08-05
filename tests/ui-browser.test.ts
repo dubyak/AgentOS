@@ -1,0 +1,277 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { chromium, type Browser } from "playwright";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { buildServer } from "../src/api/server.js";
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository } from "../src/db/repository.js";
+
+async function reservePort(): Promise<number> {
+  const reservation = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    reservation.once("error", reject);
+    reservation.listen(0, "127.0.0.1", resolve);
+  });
+  const address = reservation.address();
+  if (address === null || typeof address === "string") throw new Error("Unable to reserve browser-test port");
+  await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+  return address.port;
+}
+
+describe("operational Kanban browser", () => {
+  let browser: Browser;
+  let directory: string;
+  let origin: string;
+  let reviewItemId: string;
+  let completedItemId: string;
+  let server: ReturnType<typeof buildServer>;
+  let database: ReturnType<typeof openDatabase>;
+  let repository: AgentRepository;
+
+  beforeAll(async () => {
+    directory = mkdtempSync(join(tmpdir(), "agentos-ui-browser-test-"));
+    database = openDatabase(join(directory, "agentos.sqlite"));
+    repository = new AgentRepository(database);
+
+    const reviewItem = repository.ingest({
+      source: "slack",
+      source_event_id: "browser-review",
+      title: "Review persisted browser output",
+      workflow: "coding",
+      payload: { instructions: "Inspect the persisted artifact" },
+    });
+    reviewItemId = reviewItem.id;
+    repository.transition(reviewItem.id, "ready");
+    const reviewRun = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(reviewRun.run.id, reviewRun.run.attemptToken, {
+      state: "needs_review",
+      output: "Actual persisted browser output",
+      exitCode: 0,
+    });
+    repository.createReview(reviewItem.id, {
+      runId: reviewRun.run.id,
+      action: "agent.output",
+      payloadHash: "sha256:5046b26efc92db9af227fd6a22293eafe935d89135154ae4c61dbe08512c0974",
+      payload: { project: "PERSONAL", summary: "Publish browser output" },
+    });
+    const artifactDirectory = join(directory, "runs", reviewRun.run.id);
+    mkdirSync(artifactDirectory, { recursive: true });
+    const artifactPath = join(artifactDirectory, "persisted-browser-output.md");
+    writeFileSync(artifactPath, "# Browser artifact opened");
+    database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      "artifact-browser",
+      reviewItem.id,
+      reviewRun.run.id,
+      "markdown",
+      artifactPath,
+      JSON.stringify({ label: "Persisted browser output", media_type: "text/markdown" }),
+      new Date().toISOString(),
+    );
+
+    const completedItem = repository.ingest({
+      source: "manual",
+      source_event_id: "browser-completed",
+      title: "Completed browser work",
+      workflow: "general",
+      payload: { instructions: "Remain terminal" },
+    });
+    completedItemId = completedItem.id;
+    repository.transition(completedItem.id, "ready");
+    const completedRun = repository.claimNext({ engine: "claude" })!;
+    repository.finishRun(completedRun.run.id, completedRun.run.attemptToken, {
+      state: "completed",
+      output: "Completed output",
+      exitCode: 0,
+    });
+
+    const port = await reservePort();
+    origin = `http://127.0.0.1:${port}`;
+    server = buildServer({
+      repository,
+      secret: "browser-install-secret",
+      csrfToken: "initial-browser-csrf",
+      runtimeDirectory: directory,
+      allowedOrigins: [origin],
+    });
+    await server.listen({ host: "127.0.0.1", port });
+    browser = await chromium.launch({ headless: true });
+  }, 20_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+    database?.close();
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("renders cards and persisted operational detail, filters actions, and restores focus on Escape", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const apiRequests: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes("/api/")) apiRequests.push(request.url());
+    });
+    await page.goto(origin);
+    await page.waitForTimeout(100);
+    expect(apiRequests).toEqual([]);
+    await expect(page.locator("#board-status").textContent()).resolves.toContain("access key");
+    await page.fill("#session-secret", "browser-install-secret");
+    await page.press("#session-secret", "Enter");
+    await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
+
+    const reviewCard = page.locator(`.run-card[data-id="${reviewItemId}"]`);
+    await expect(reviewCard.locator("h3").textContent()).resolves.toBe("Review persisted browser output");
+    await expect(reviewCard.locator(".card-stamp").textContent()).resolves.toBe("slack");
+    await expect(reviewCard.locator(".attempt-tick.is-filled").count()).resolves.toBe(1);
+
+    await reviewCard.click();
+    await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent !== "Loading…");
+    expect(await page.locator("#detail-content .detail-section > h3").allTextContents()).toEqual([
+      "Available actions",
+      "Instructions",
+      "Runs",
+      "Output",
+      "Reviews",
+      "Artifacts",
+      "Event timeline",
+    ]);
+    await expect(page.locator(".output").last().textContent()).resolves.toBe("Actual persisted browser output");
+    await expect(page.locator(".review-payload").textContent()).resolves.toContain('"summary": "Publish browser output"');
+    await expect(page.locator(".review-status").textContent()).resolves.toBe("pending");
+    await expect(page.locator(".artifact-list a").textContent()).resolves.toBe("Persisted browser output · markdown");
+    await expect(page.locator(".artifact-list a").getAttribute("href")).resolves.toBe("/api/artifacts/artifact-browser");
+    const artifactResponse = page.waitForResponse((response) => (
+      response.url() === `${origin}/api/artifacts/artifact-browser`
+    ));
+    const artifactPopup = page.waitForEvent("popup");
+    await page.locator(".artifact-list a").click();
+    const openedArtifact = await artifactResponse;
+    expect(openedArtifact.status()).toBe(200);
+    expect((await openedArtifact.request().allHeaders()).authorization).toBe("Bearer browser-install-secret");
+    const popup = await artifactPopup;
+    await popup.waitForFunction(() => document.body.textContent?.includes("# Browser artifact opened"));
+    await popup.close();
+    expect(await page.locator(".detail-actions button").allTextContents()).toEqual([
+      "Approve agent.output",
+      "Reject",
+    ]);
+
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#detail-drawer").getAttribute("hidden")).resolves.not.toBeNull();
+    expect(await page.evaluate(() => document.activeElement?.getAttribute("data-id"))).toBe(reviewItemId);
+
+    await page.locator(`.run-card[data-id="${completedItemId}"]`).click();
+    await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Completed browser work");
+    await expect(page.locator(".detail-actions button").count()).resolves.toBe(0);
+    await expect(page.locator(".detail-actions").textContent()).resolves.toContain("No actions are valid in this state.");
+    await page.close();
+  }, 20_000);
+
+  it("sends the live bearer, current CSRF token, and browser Origin for mutations", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.goto(origin);
+    const bootstrapResponse = page.waitForResponse((response) => response.url() === `${origin}/api/bootstrap`);
+    await page.fill("#session-secret", "browser-install-secret");
+    await page.press("#session-secret", "Enter");
+    const bootstrap = await (await bootstrapResponse).json();
+    await page.locator(`.run-card[data-id="${reviewItemId}"]`).click();
+    await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Review persisted browser output");
+
+    const mutationRequest = page.waitForRequest((request) => (
+      request.method() === "POST"
+      && request.url().startsWith(`${origin}/api/reviews/`)
+      && request.url().endsWith("/approve")
+    ));
+    await page.getByRole("button", { name: "Approve agent.output" }).click();
+    const request = await mutationRequest;
+    const headers = await request.allHeaders();
+
+    expect(headers.authorization).toBe("Bearer browser-install-secret");
+    expect(headers.origin).toBe(origin);
+    expect(headers["x-agentos-csrf"]).toBe(bootstrap.csrfToken);
+    expect(request.postDataJSON()).toEqual({
+      decidedBy: "local-user",
+      payloadHash: "sha256:5046b26efc92db9af227fd6a22293eafe935d89135154ae4c61dbe08512c0974",
+    });
+    expect(bootstrap.csrfToken).not.toBe("initial-browser-csrf");
+    expect(bootstrap.expiresAt).toBeGreaterThan(Date.now());
+    await page.waitForFunction(
+      (id) => document.querySelector(`.run-card[data-id="${id}"]`)?.getAttribute("data-state") === "completed",
+      reviewItemId,
+    );
+    await page.close();
+  }, 20_000);
+
+  it("pauses background refresh while hidden and refreshes immediately when visible", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.addInitScript(() => {
+      const nativeSetInterval = window.setInterval.bind(window);
+      window.setInterval = ((handler: TimerHandler, _timeout?: number, ...args: unknown[]) => (
+        nativeSetInterval(handler, 25, ...args)
+      )) as typeof window.setInterval;
+    });
+    await page.goto(origin);
+    await page.fill("#session-secret", "browser-install-secret");
+    await page.press("#session-secret", "Enter");
+    await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.waitForTimeout(75);
+
+    const hiddenItem = repository.ingest({
+      source: "manual",
+      source_event_id: `visibility-refresh-${crypto.randomUUID()}`,
+      title: "Appears after returning to AgentOS",
+      workflow: "general",
+      payload: { instructions: "Verify visibility-aware refresh" },
+    });
+    await page.waitForTimeout(125);
+    await expect(page.locator(`.run-card[data-id="${hiddenItem.id}"]`).count()).resolves.toBe(0);
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.waitForSelector(`.run-card[data-id="${hiddenItem.id}"]`);
+    await page.close();
+  }, 20_000);
+
+  it("applies narrow-lane stacking and the reduced-motion stylesheet in Chromium", async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto(origin);
+    await page.waitForSelector(".board");
+
+    const responsive = await page.locator(".board").evaluate((board) => {
+      const style = getComputedStyle(board);
+      const lanes = [...board.querySelectorAll(".lane")].slice(0, 2).map((lane) => lane.getBoundingClientRect());
+      return {
+        gridAutoFlow: style.gridAutoFlow,
+        overflowX: style.overflowX,
+        secondLaneBelowFirst: lanes[1].top >= lanes[0].bottom,
+      };
+    });
+    expect(responsive).toEqual({
+      gridAutoFlow: "row",
+      overflowX: "visible",
+      secondLaneBelowFirst: true,
+    });
+    expect(await page.evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches)).toBe(true);
+    const reducedDuration = await page.evaluate(() => {
+      const probe = document.createElement("div");
+      probe.style.transitionDuration = "5s";
+      document.body.append(probe);
+      return Number.parseFloat(getComputedStyle(probe).transitionDuration);
+    });
+    expect(reducedDuration).toBeLessThan(0.001);
+    await page.close();
+  }, 20_000);
+});

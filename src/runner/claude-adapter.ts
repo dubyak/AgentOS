@@ -1,0 +1,182 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { redactForPersistence } from "../core/redaction.js";
+import type { AgentAdapter, AgentRequest, AgentResult } from "./adapter.js";
+import { runProcess, type ProcessResult } from "./process.js";
+
+export interface ClaudeAdapterOptions {
+  command?: string;
+  commandPrefix?: readonly string[];
+  apiKey?: string | null;
+}
+
+const CLAUDE_REQUIRED_FLAGS = [
+  "--print",
+  "--output-format",
+  "--input-format",
+  "--verbose",
+  "--no-session-persistence",
+  "--safe-mode",
+  "--strict-mcp-config",
+  "--mcp-config",
+  "--tools",
+  "--disable-slash-commands",
+  "--setting-sources",
+  "--permission-mode",
+] as const;
+
+export function claudeMissingCapabilities(capabilities: string): string[] {
+  const flags = new Set(capabilities.match(/--?[A-Za-z][A-Za-z0-9-]*/g) ?? []);
+  return CLAUDE_REQUIRED_FLAGS.filter((flag) => !flags.has(flag));
+}
+
+export function claudeAuthenticationAvailable(environment: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(environment.ANTHROPIC_API_KEY?.trim());
+}
+
+function processFailure(result: ProcessResult): AgentResult {
+  const diagnostics = result.lines
+    .filter((line) => line.malformed)
+    .map((line) => String(redactForPersistence(line.text)));
+  return {
+    status: result.status,
+    output: result.lines
+      .filter((line) => line.stream === "stdout" && !line.malformed)
+      .map((line) => line.text)
+      .join("\n"),
+    error: result.error || undefined,
+    exitCode: result.exitCode,
+    transient: result.status === "failed" || result.status === "timed_out",
+    truncated: result.truncated,
+    diagnostics,
+  };
+}
+
+function finalClaudeText(result: ProcessResult): string {
+  for (let index = result.lines.length - 1; index >= 0; index -= 1) {
+    const value = result.lines[index]?.value;
+    if (value === null || typeof value !== "object") continue;
+    const record = value as Record<string, unknown>;
+    if (record.type === "result" && typeof record.result === "string") return record.result;
+  }
+  return result.output;
+}
+
+export class ClaudeAdapter implements AgentAdapter {
+  readonly name = "claude";
+  private readonly command: string;
+  private readonly commandPrefix: readonly string[];
+  private readonly apiKey: string | undefined;
+
+  constructor(options: ClaudeAdapterOptions = {}) {
+    this.command = options.command ?? "claude";
+    this.commandPrefix = options.commandPrefix ?? [];
+    this.apiKey = options.apiKey === undefined ? process.env.ANTHROPIC_API_KEY : options.apiKey ?? undefined;
+  }
+
+  async start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult> {
+    if (signal.aborted) return { status: "cancelled", output: "" };
+    const apiKey = this.apiKey?.trim();
+    if (!apiKey) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Claude authentication is unavailable; set ANTHROPIC_API_KEY",
+      };
+    }
+    const claudeConfigDirectory = join(request.homeDirectory, ".claude");
+    mkdirSync(claudeConfigDirectory, { recursive: true, mode: 0o700 });
+    const mcpConfig = join(request.homeDirectory, "empty-mcp.json");
+    writeFileSync(mcpConfig, '{"mcpServers":{}}\n', { encoding: "utf8", flag: "wx", mode: 0o600 });
+    const environment: NodeJS.ProcessEnv = {
+      HOME: request.homeDirectory,
+      CLAUDE_CONFIG_DIR: claudeConfigDirectory,
+      ANTHROPIC_API_KEY: apiKey,
+    };
+    let helpIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
+    let help: ProcessResult;
+    try {
+      help = await runProcess({
+        command: this.command,
+        args: [...this.commandPrefix, "--help"],
+        stdin: "",
+        signal,
+        cwd: request.cwd,
+        timeoutMs: Math.min(request.timeoutMs ?? 5_000, 5_000),
+        maxOutputBytes: 64 * 1024,
+        env: environment,
+        onProcessStarted: (identity) => {
+          helpIdentity = identity;
+          request.onProcessStarted(identity);
+        },
+      });
+    } finally {
+      if (helpIdentity !== undefined) request.onProcessFinished(helpIdentity);
+    }
+    if (help.status === "cancelled") return processFailure(help);
+
+    const capabilities = `${help.output}\n${help.error}`;
+    const missing = claudeMissingCapabilities(capabilities);
+    if (help.status !== "completed" || missing.length > 0) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: `Claude is missing required capabilities: ${missing.join(", ") || "--help"}`,
+      };
+    }
+
+    let processIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
+    let result: ProcessResult;
+    try {
+      result = await runProcess({
+        command: this.command,
+        args: [
+          ...this.commandPrefix,
+          "--print",
+          "--verbose",
+          "--no-session-persistence",
+          "--safe-mode",
+          "--strict-mcp-config",
+          "--mcp-config",
+          mcpConfig,
+          "--tools",
+          "",
+          "--disable-slash-commands",
+          "--setting-sources",
+          "",
+          "--permission-mode",
+          "plan",
+          "--output-format",
+          "stream-json",
+          "--input-format",
+          "text",
+        ],
+        stdin: request.prompt,
+        signal,
+        cwd: request.cwd,
+        timeoutMs: request.timeoutMs,
+        maxOutputBytes: request.maxOutputBytes,
+        parseJsonLines: true,
+        env: environment,
+        onProcessStarted: (identity) => {
+          processIdentity = identity;
+          request.onProcessStarted(identity);
+        },
+      });
+    } finally {
+      if (processIdentity !== undefined) request.onProcessFinished(processIdentity);
+    }
+    if (result.status !== "completed") return processFailure(result);
+    const diagnostics = result.lines
+      .filter((line) => line.malformed)
+      .map((line) => String(redactForPersistence(line.text)));
+    return {
+      status: "completed",
+      output: finalClaudeText(result),
+      exitCode: result.exitCode,
+      truncated: result.truncated,
+      diagnostics,
+    };
+  }
+}

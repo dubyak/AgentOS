@@ -1,0 +1,402 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer as createNetServer, type Socket } from "node:net";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { ensureRuntime } from "../src/config.js";
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository } from "../src/db/repository.js";
+import { startAgentOS } from "../src/main.js";
+import type { AgentAdapter } from "../src/runner/adapter.js";
+
+const envelope = {
+  source: "slack",
+  source_event_id: "1712345.000100",
+  title: "Draft the launch update",
+  workflow: "slack_task",
+  payload: { channel: "C123", text: "Draft the launch update" },
+};
+
+const cleanups: Array<() => void | Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+function runCli(
+  dataDirectory: string,
+  args: string[],
+  input?: string,
+  environment: NodeJS.ProcessEnv = {},
+) {
+  return spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", ...args], {
+    cwd: process.cwd(),
+    env: { ...process.env, ...environment, AGENTOS_DATA_DIR: dataDirectory },
+    input,
+    encoding: "utf8",
+  });
+}
+
+function runCliAsync(dataDirectory: string, args: string[], environment: NodeJS.ProcessEnv = {}) {
+  return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", ...args], {
+      cwd: process.cwd(),
+      env: { ...process.env, ...environment, AGENTOS_DATA_DIR: dataDirectory },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+describe("CLI", () => {
+  it("reads one JSON envelope from stdin and returns its stable work ID", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+
+    const first = runCli(dataDirectory, ["ingest", "--json", "-"], JSON.stringify(envelope));
+    const duplicate = runCli(dataDirectory, ["ingest", "--json", "-"], JSON.stringify(envelope));
+
+    expect(first.status, first.stderr).toBe(0);
+    expect(duplicate.status, duplicate.stderr).toBe(0);
+    expect(first.stdout.trim()).toMatch(/^[0-9a-f-]{36}$/);
+    expect(duplicate.stdout.trim()).toBe(first.stdout.trim());
+  });
+
+  it("redacts the installation secret when CLI ingestion crosses the persistence boundary", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-secret-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory, secret: "exact-installation-secret" });
+
+    const result = runCli(
+      dataDirectory,
+      ["ingest", "--json", "-"],
+      JSON.stringify({
+        ...envelope,
+        source_event_id: "cli-install-secret",
+        payload: { note: "exact-installation-secret" },
+      }),
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    const database = openDatabase(config.databasePath);
+    cleanups.push(() => database.close());
+    const stored = JSON.stringify(database.prepare("SELECT payload_json FROM work_items").all());
+    expect(stored).not.toContain("exact-installation-secret");
+    expect(stored).toContain("[REDACTED]");
+  });
+
+  it("makes an inbox item ready and exposes it through list and show", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const ingest = runCli(dataDirectory, ["ingest", "--json", "-"], JSON.stringify(envelope));
+    const id = ingest.stdout.trim();
+
+    expect(runCli(dataDirectory, ["ready", id]).status).toBe(0);
+    expect(JSON.parse(runCli(dataDirectory, ["show", id]).stdout)).toMatchObject({
+      id,
+      state: "ready",
+      events: [
+        { type: "work.ingested" },
+        { type: "work.transitioned" },
+      ],
+    });
+    expect(JSON.parse(runCli(dataDirectory, ["list"]).stdout)).toEqual([
+      expect.objectContaining({ id, state: "ready" }),
+    ]);
+  });
+
+  it("shows persisted runs, reviews, and artifacts without exposing the attempt token", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-show-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    const database = openDatabase(config.databasePath);
+    const repository = new AgentRepository(database, { sensitiveValues: [config.secret] });
+    const item = repository.ingest({ ...envelope, source_event_id: "cli-show-detail" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    const reviewPayload = { output: "Persisted CLI output", exit_code: 0 };
+    repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "Persisted CLI output",
+      exitCode: 0,
+      review: {
+        action: "agent.output",
+        payload: reviewPayload,
+        payloadHash: repository.reviewPayloadHash(reviewPayload),
+      },
+      artifact: {
+        kind: "markdown",
+        path: "/tmp/agentos-cli-output.md",
+        metadata: { label: "CLI output" },
+      },
+    });
+    const review = repository.listReviews(item.id)[0]!;
+    const artifact = repository.listArtifacts(item.id)[0]!;
+    database.close();
+
+    const result = runCli(dataDirectory, ["show", item.id]);
+    const detail = JSON.parse(result.stdout);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(detail).toMatchObject({
+      id: item.id,
+      runs: [{ id: claim.run.id, status: "completed", output: "Persisted CLI output" }],
+      reviews: [{ id: review.id, status: "pending", payloadHash: review.payloadHash }],
+      artifacts: [{ id: artifact.id, runId: claim.run.id, path: "/tmp/agentos-cli-output.md" }],
+    });
+    expect(result.stdout).not.toContain(claim.run.attemptToken);
+
+    const staleApproval = runCli(dataDirectory, [
+      "approve",
+      review.id,
+      `sha256:${"0".repeat(64)}`,
+    ]);
+    expect(staleApproval.status).toBe(1);
+
+    const approval = runCli(dataDirectory, ["approve", review.id, review.payloadHash]);
+    expect(approval.status, approval.stderr).toBe(0);
+    expect(JSON.parse(approval.stdout)).toMatchObject({ id: review.id, status: "approved" });
+  });
+
+  it("runs doctor without creating or changing a missing installation", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "missing-runtime");
+
+    const result = runCli(dataDirectory, ["doctor"]);
+
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      database: { ok: false },
+      secret: { ok: false },
+      adapters: expect.any(Object),
+    });
+    expect(existsSync(dataDirectory)).toBe(false);
+  });
+
+  it("reports an arbitrary process occupying the AgentOS port as unhealthy", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-port-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    openDatabase(config.databasePath).close();
+    const sockets = new Set<Socket>();
+    let capturedRequest = "";
+    const listener = createNetServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      socket.on("data", (chunk) => {
+        capturedRequest += chunk.toString("utf8");
+        if (!capturedRequest.includes("\r\n\r\n")) return;
+        const requestTarget = capturedRequest.split("\r\n", 1)[0]!.split(" ")[1]!;
+        const nonce = new URL(requestTarget, "http://127.0.0.1:4310").searchParams.get("nonce");
+        const body = JSON.stringify({ service: "agentos", nonce, proof: "0".repeat(64) });
+        socket.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+        );
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      listener.once("error", reject);
+      listener.listen(4310, "127.0.0.1", resolve);
+    });
+    cleanups.push(() => new Promise<void>((resolve, reject) => {
+      for (const socket of sockets) socket.destroy();
+      listener.close((error) => error ? reject(error) : resolve());
+    }));
+
+    const result = await runCliAsync(dataDirectory, ["doctor"], {
+      AGENTOS_REQUIRED_ADAPTERS: "fake",
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout).port).toMatchObject({
+      ok: false,
+      available: false,
+      agentos: false,
+    });
+    expect(capturedRequest.toLowerCase()).not.toContain("authorization:");
+    expect(capturedRequest).not.toContain(config.secret);
+  });
+
+  it("recognizes a healthy AgentOS instance occupying its canonical port", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-running-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const running = await startAgentOS({ runtimeDirectory: dataDirectory });
+    cleanups.push(() => running.close());
+
+    const result = await runCliAsync(dataDirectory, ["doctor"], {
+      AGENTOS_REQUIRED_ADAPTERS: "fake",
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).port).toMatchObject({
+      ok: true,
+      available: false,
+      agentos: true,
+    });
+  });
+
+  it("fails when a configured required adapter is unavailable", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-adapter-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    openDatabase(config.databasePath).close();
+
+    const result = runCli(dataDirectory, ["doctor"], undefined, {
+      AGENTOS_REQUIRED_ADAPTERS: "codex",
+      PATH: "",
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout).adapters).toMatchObject({
+      ok: false,
+      required: ["codex"],
+      missing: ["codex"],
+      codex: false,
+    });
+  });
+
+  it("fails when a required adapter executable lacks mandatory safety capabilities", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-capabilities-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const binDirectory = join(parent, "bin");
+    mkdirSync(binDirectory);
+    const codex = join(binDirectory, "codex");
+    writeFileSync(codex, "#!/bin/sh\nprintf '%s\\n' '--json --ephemeral'\n");
+    chmodSync(codex, 0o755);
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    openDatabase(config.databasePath).close();
+
+    const result = runCli(dataDirectory, ["doctor"], undefined, {
+      AGENTOS_REQUIRED_ADAPTERS: "codex",
+      PATH: binDirectory,
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout).adapters).toMatchObject({
+      ok: false,
+      required: ["codex"],
+      missing: ["codex"],
+      codex: false,
+    });
+  });
+
+  it("fails when Codex has safety capabilities and host auth.json but no API key", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-auth-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const binDirectory = join(parent, "bin");
+    const codexHome = join(parent, "host-codex");
+    mkdirSync(binDirectory);
+    mkdirSync(codexHome);
+    writeFileSync(join(codexHome, "auth.json"), "must-not-be-used");
+    const codex = join(binDirectory, "codex");
+    writeFileSync(codex, "#!/bin/sh\nprintf '%s\\n' '--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config'\n");
+    chmodSync(codex, 0o755);
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    openDatabase(config.databasePath).close();
+
+    const result = runCli(dataDirectory, ["doctor"], undefined, {
+      AGENTOS_REQUIRED_ADAPTERS: "codex",
+      CODEX_HOME: codexHome,
+      OPENAI_API_KEY: "",
+      PATH: binDirectory,
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout).adapters).toMatchObject({
+      ok: false,
+      required: ["codex"],
+      missing: ["codex"],
+      codex: false,
+    });
+  });
+
+  it("fails when Claude has safety capabilities but no isolated authentication source", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-claude-auth-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const binDirectory = join(parent, "bin");
+    mkdirSync(binDirectory);
+    const claude = join(binDirectory, "claude");
+    writeFileSync(claude, "#!/bin/sh\nprintf '%s\\n' '--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode'\n");
+    chmodSync(claude, 0o755);
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    openDatabase(config.databasePath).close();
+
+    const result = runCli(dataDirectory, ["doctor"], undefined, {
+      AGENTOS_REQUIRED_ADAPTERS: "claude",
+      ANTHROPIC_API_KEY: "",
+      PATH: binDirectory,
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout).adapters).toMatchObject({
+      ok: false,
+      required: ["claude"],
+      missing: ["claude"],
+      claude: false,
+    });
+  });
+
+  it("cancels an active run through the authenticated loopback API", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-cancel-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    const database = openDatabase(config.databasePath);
+    const repository = new AgentRepository(database);
+    const item = repository.ingest({ ...envelope, requested_engine: "fake" });
+    repository.transition(item.id, "ready");
+    database.close();
+
+    let adapterSawAbort = false;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => (markStarted = resolve));
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) =>
+        new Promise((resolve) => {
+          markStarted();
+          signal.addEventListener(
+            "abort",
+            () => {
+              adapterSawAbort = true;
+              resolve({ status: "cancelled", output: "" });
+            },
+            { once: true },
+          );
+        }),
+    };
+    const running = await startAgentOS({
+      runtimeDirectory: dataDirectory,
+      worker: { adapters: [adapter], pollMs: 5 },
+    });
+    cleanups.push(() => running.close());
+    await started;
+
+    const result = await runCliAsync(dataDirectory, ["cancel", item.id]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ id: item.id, state: "cancelled" });
+    expect(adapterSawAbort).toBe(true);
+    const verificationDatabase = openDatabase(config.databasePath);
+    const verificationRepository = new AgentRepository(verificationDatabase);
+    expect(verificationRepository.getWorkItem(item.id)?.state).toBe("cancelled");
+    verificationDatabase.close();
+  });
+});

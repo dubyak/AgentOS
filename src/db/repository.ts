@@ -1,0 +1,1172 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+
+import { z } from "zod";
+
+import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redaction.js";
+import {
+  parseIntakeEnvelope,
+  type IntakeEnvelope,
+  type WorkItem,
+  type WorkState,
+  workItemSchema,
+} from "../core/schema.js";
+import { assertTransition } from "../core/transitions.js";
+
+type Row = Record<string, SQLOutputValue>;
+type JsonValue = z.infer<ReturnType<typeof z.json>>;
+
+export interface EventRecord {
+  id: number;
+  workItemId: string;
+  runId?: string;
+  type: string;
+  data: JsonValue;
+  createdAt: string;
+}
+
+export type RunStatus = "claimed" | "running" | "cancelling" | "completed" | "failed" | "cancelled";
+
+export interface RunRecord {
+  id: string;
+  workItemId: string;
+  status: RunStatus;
+  engine: string;
+  processId?: number;
+  processGroupId?: number;
+  processStartedAt?: string;
+  processOwnershipToken?: string;
+  attemptNumber: number;
+  attemptToken: string;
+  leaseExpiresAt?: string;
+  startedAt: string;
+  endedAt?: string;
+  exitCode?: number;
+  output?: string;
+  errorSummary?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PersistedProcessIdentity {
+  pid: number;
+  processGroupId: number;
+  startedAt: string;
+  ownershipToken: string;
+}
+
+export interface ArtifactRecord {
+  id: string;
+  workItemId: string;
+  runId?: string;
+  kind: string;
+  path: string;
+  metadata?: JsonValue;
+  createdAt: string;
+}
+
+export interface CreateArtifactInput {
+  kind: string;
+  path: string;
+  metadata?: unknown;
+}
+
+export interface ClaimOptions {
+  engine?: string;
+  leaseMs?: number;
+  now?: Date;
+}
+
+export interface ClaimedRun {
+  workItem: WorkItem;
+  run: RunRecord;
+}
+
+export interface StaleRunRecoveryClaim {
+  run: RunRecord;
+  recoveryToken: string;
+}
+
+export interface FinishRunInput {
+  state: "needs_review" | "blocked" | "failed" | "cancelled" | "completed";
+  output?: string;
+  errorSummary?: string;
+  exitCode?: number;
+  review?: Omit<CreateReviewInput, "runId">;
+  artifact?: CreateArtifactInput;
+}
+
+export class RunAttemptNotActiveError extends Error {
+  constructor() {
+    super("Run attempt is no longer active");
+  }
+}
+
+export interface CreateReviewInput {
+  runId?: string;
+  action: string;
+  payloadHash: string;
+  payload: unknown;
+}
+
+export type ReviewStatus = "pending" | "approved" | "rejected";
+
+export interface ReviewRecord {
+  id: string;
+  workItemId: string;
+  runId?: string;
+  action: string;
+  payloadHash: string;
+  payload: JsonValue;
+  status: ReviewStatus;
+  requestedAt: string;
+  decidedAt?: string;
+  decidedBy?: string;
+  decisionNote?: string;
+}
+
+export interface RepositoryOptions {
+  sensitiveValues?: readonly string[];
+}
+
+export interface WorkerFailureRecord {
+  id: number;
+  scope: string;
+  workItemId?: string;
+  runId?: string;
+  errorSummary: string;
+  createdAt: string;
+}
+
+export type ProcessRecoveryOutcome = "terminated" | "not_running" | "unverified";
+
+function transaction<T>(database: DatabaseSync, operation: () => T): T {
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    const result = operation();
+    database.exec("COMMIT");
+    return result;
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function value(row: Row, key: string): string {
+  const item = row[key];
+  if (typeof item !== "string") throw new Error(`Invalid database value for ${key}`);
+  return item;
+}
+
+function optionalString(row: Row, key: string): string | undefined {
+  const item = row[key];
+  if (item === null || item === undefined) return undefined;
+  if (typeof item !== "string") throw new Error(`Invalid database value for ${key}`);
+  return item;
+}
+
+function numberValue(row: Row, key: string): number {
+  const item = row[key];
+  if (typeof item !== "number" && typeof item !== "bigint") {
+    throw new Error(`Invalid database value for ${key}`);
+  }
+  return Number(item);
+}
+
+function optionalNumber(row: Row, key: string): number | undefined {
+  const item = row[key];
+  if (item === null || item === undefined) return undefined;
+  if (typeof item !== "number" && typeof item !== "bigint") {
+    throw new Error(`Invalid database value for ${key}`);
+  }
+  return Number(item);
+}
+
+function parseJson(text: string): JsonValue {
+  return z.json().parse(JSON.parse(text));
+}
+
+function mapWorkItem(row: Row): WorkItem {
+  return workItemSchema.parse({
+    id: value(row, "id"),
+    source: value(row, "source"),
+    source_event_id: value(row, "source_event_id"),
+    title: value(row, "title"),
+    workflow: value(row, "workflow"),
+    payload: parseJson(value(row, "payload_json")),
+    source_url: optionalString(row, "source_url"),
+    requested_engine: optionalString(row, "requested_engine"),
+    classification: optionalString(row, "classification"),
+    project: optionalString(row, "project"),
+    metadata: optionalString(row, "metadata_json")
+      ? parseJson(value(row, "metadata_json"))
+      : undefined,
+    state: value(row, "state"),
+    created_at: value(row, "created_at"),
+    updated_at: value(row, "updated_at"),
+  });
+}
+
+function mapRun(row: Row): RunRecord {
+  return {
+    id: value(row, "id"),
+    workItemId: value(row, "work_item_id"),
+    status: value(row, "status") as RunStatus,
+    engine: value(row, "engine"),
+    processId: optionalNumber(row, "process_id"),
+    processGroupId: optionalNumber(row, "process_group_id"),
+    processStartedAt: optionalString(row, "process_started_at"),
+    processOwnershipToken: optionalString(row, "process_ownership_token"),
+    attemptNumber: numberValue(row, "attempt_number"),
+    attemptToken: value(row, "attempt_token"),
+    leaseExpiresAt: optionalString(row, "lease_expires_at"),
+    startedAt: value(row, "started_at"),
+    endedAt: optionalString(row, "ended_at"),
+    exitCode: optionalNumber(row, "exit_code"),
+    output: optionalString(row, "output_text"),
+    errorSummary: optionalString(row, "error_summary"),
+    createdAt: value(row, "created_at"),
+    updatedAt: value(row, "updated_at"),
+  };
+}
+
+function mapReview(row: Row): ReviewRecord {
+  return {
+    id: value(row, "id"),
+    workItemId: value(row, "work_item_id"),
+    runId: optionalString(row, "run_id"),
+    action: value(row, "action"),
+    payloadHash: value(row, "payload_hash"),
+    payload: parseJson(value(row, "payload_json")),
+    status: value(row, "status") as ReviewStatus,
+    requestedAt: value(row, "requested_at"),
+    decidedAt: optionalString(row, "decided_at"),
+    decidedBy: optionalString(row, "decided_by"),
+    decisionNote: optionalString(row, "decision_note"),
+  };
+}
+
+function mapArtifact(row: Row): ArtifactRecord {
+  const metadata = optionalString(row, "metadata_json");
+  return {
+    id: value(row, "id"),
+    workItemId: value(row, "work_item_id"),
+    runId: optionalString(row, "run_id"),
+    kind: value(row, "kind"),
+    path: value(row, "path"),
+    metadata: metadata ? parseJson(metadata) : undefined,
+    createdAt: value(row, "created_at"),
+  };
+}
+
+export class AgentRepository {
+  private readonly sensitiveValues: readonly string[];
+
+  constructor(
+    private readonly database: DatabaseSync,
+    options: RepositoryOptions = {},
+  ) {
+    this.sensitiveValues = [
+      ...new Set([
+        ...sensitiveEnvironmentValues(process.env),
+        ...(options.sensitiveValues ?? []),
+      ]),
+    ];
+  }
+
+  ingest(input: unknown): WorkItem {
+    const envelope = parseIntakeEnvelope(input);
+    this.controlValue(envelope.source, "source");
+    this.controlValue(envelope.source_event_id, "source_event_id");
+    if (envelope.requested_engine !== undefined) {
+      this.controlValue(envelope.requested_engine, "requested_engine");
+    }
+    const payload = z.json().parse(this.redact(envelope.payload));
+    const metadata = envelope.metadata === undefined
+      ? undefined
+      : z.record(z.string(), z.json()).parse(this.redact(envelope.metadata));
+    const title = String(this.redact(envelope.title));
+    const sourceUrl = envelope.source_url === undefined
+      ? undefined
+      : String(this.redact(envelope.source_url));
+    const project = envelope.project === undefined
+      ? undefined
+      : String(this.redact(envelope.project));
+    return transaction(this.database, () => {
+      const now = new Date().toISOString();
+      const id = randomUUID();
+      const result = this.database
+        .prepare(`
+          INSERT INTO work_items (
+            id, source, source_event_id, title, workflow, payload_json, source_url,
+            requested_engine, classification, project, metadata_json, state, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?)
+          ON CONFLICT(source, source_event_id) DO NOTHING
+        `)
+        .run(
+          id,
+          envelope.source,
+          envelope.source_event_id,
+          title,
+          envelope.workflow,
+          JSON.stringify(payload),
+          sourceUrl ?? null,
+          envelope.requested_engine ?? null,
+          envelope.classification ?? null,
+          project ?? null,
+          metadata === undefined ? null : JSON.stringify(metadata),
+          now,
+          now,
+        );
+
+      const row = this.findBySource(envelope);
+      if (!row) throw new Error("Failed to persist work item");
+      if (result.changes === 1) {
+        this.appendEvent(row.id, undefined, "work.ingested", {
+          source: envelope.source,
+          source_event_id: envelope.source_event_id,
+        }, now);
+      }
+      return this.requireWorkItem(row.id);
+    });
+  }
+
+  getWorkItem(id: string): WorkItem | undefined {
+    const row = this.database.prepare("SELECT * FROM work_items WHERE id = ?").get(id);
+    return row ? mapWorkItem(row) : undefined;
+  }
+
+  listWorkItems(): WorkItem[] {
+    return this.database
+      .prepare("SELECT * FROM work_items ORDER BY created_at, id")
+      .all()
+      .map(mapWorkItem);
+  }
+
+  events(workItemId: string): EventRecord[] {
+    return this.database
+      .prepare("SELECT * FROM events WHERE work_item_id = ? ORDER BY id")
+      .all(workItemId)
+      .map((row) => ({
+        id: numberValue(row, "id"),
+        workItemId: value(row, "work_item_id"),
+        runId: optionalString(row, "run_id"),
+        type: value(row, "type"),
+        data: parseJson(value(row, "data_json")),
+        createdAt: value(row, "created_at"),
+      }));
+  }
+
+  listRuns(workItemId: string): RunRecord[] {
+    return this.database
+      .prepare("SELECT * FROM runs WHERE work_item_id = ? ORDER BY attempt_number, id")
+      .all(workItemId)
+      .map(mapRun);
+  }
+
+  retryFailureCount(workItemId: string): number {
+    const row = this.database
+      .prepare(`
+        SELECT COUNT(*) AS failures FROM runs
+        WHERE work_item_id = ? AND status = 'failed' AND retry_consumed = 1
+      `)
+      .get(workItemId);
+    return numberValue(row!, "failures");
+  }
+
+  listStaleRuns(now = new Date()): RunRecord[] {
+    return this.database
+      .prepare(`
+        SELECT * FROM runs
+        WHERE status IN ('claimed', 'running', 'cancelling')
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at < ?
+        ORDER BY started_at, id
+      `)
+      .all(now.toISOString())
+      .map(mapRun);
+  }
+
+  transition(id: string, to: WorkState): WorkItem {
+    return transaction(this.database, () => {
+      const item = this.requireWorkItem(id);
+      if (to === "running" || item.state === "running") {
+        throw new Error("Run-owned transition must use claimNext() or finishRun()");
+      }
+      if (item.state === "needs_review" && this.hasPendingReview(id)) {
+        throw new Error("Pending review must be resolved through a review decision");
+      }
+      assertTransition(item.state, to);
+      const now = new Date().toISOString();
+      this.database.prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?").run(to, now, id);
+      this.appendEvent(id, undefined, "work.transitioned", { from: item.state, to }, now);
+      return this.requireWorkItem(id);
+    });
+  }
+
+  claimNext(options: ClaimOptions = {}): ClaimedRun | undefined {
+    return transaction(this.database, () => {
+      const candidate = this.database
+        .prepare("SELECT id, state, requested_engine FROM work_items WHERE state = 'ready' ORDER BY created_at, id LIMIT 1")
+        .get();
+      if (!candidate) return undefined;
+
+      const now = (options.now ?? new Date()).toISOString();
+      const leaseMs = options.leaseMs ?? 30_000;
+      const leaseExpiresAt = new Date(Date.parse(now) + leaseMs).toISOString();
+      const workItemId = value(candidate, "id");
+      const engine = this.controlValue(
+        options.engine ?? optionalString(candidate, "requested_engine") ?? "codex",
+        "engine",
+      );
+      const id = randomUUID();
+      const attemptToken = randomUUID();
+      const attemptRow = this.database
+        .prepare("SELECT COUNT(*) AS attempts FROM runs WHERE work_item_id = ?")
+        .get(workItemId);
+      const attemptNumber = numberValue(attemptRow!, "attempts") + 1;
+
+      assertTransition(value(candidate, "state") as WorkState, "running");
+      this.database
+        .prepare("UPDATE work_items SET state = 'running', updated_at = ? WHERE id = ? AND state = 'ready'")
+        .run(now, workItemId);
+      this.database
+        .prepare(`
+          INSERT INTO runs (
+            id, work_item_id, status, engine, attempt_number, attempt_token, lease_expires_at,
+            started_at, created_at, updated_at
+          ) VALUES (?, ?, 'claimed', ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          id,
+          workItemId,
+          engine,
+          attemptNumber,
+          attemptToken,
+          leaseExpiresAt,
+          now,
+          now,
+          now,
+        );
+      this.appendEvent(workItemId, id, "run.claimed", { engine, attempt: attemptNumber }, now);
+
+      return {
+        workItem: this.requireWorkItem(workItemId),
+        run: this.requireRun(id),
+      };
+    });
+  }
+
+  heartbeat(runId: string, attemptToken: string, leaseMs = 30_000, now = new Date()): boolean {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const leaseExpiresAt = new Date(now.getTime() + leaseMs).toISOString();
+      const result = this.database
+        .prepare(`
+          UPDATE runs
+          SET status = CASE WHEN status = 'claimed' THEN 'running' ELSE status END,
+              lease_expires_at = ?, updated_at = ?
+          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+            AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
+        `)
+        .run(leaseExpiresAt, timestamp, runId, attemptToken, timestamp);
+      if (result.changes === 0) return false;
+      const run = this.requireRun(runId);
+      this.appendEvent(run.workItemId, runId, "run.heartbeat", { lease_expires_at: leaseExpiresAt }, timestamp);
+      return true;
+    });
+  }
+
+  recordProcessIdentity(
+    runId: string,
+    attemptToken: string,
+    identity: PersistedProcessIdentity,
+    now = new Date(),
+  ): RunRecord {
+    if (
+      !Number.isSafeInteger(identity.pid)
+      || identity.pid < 1
+      || !Number.isSafeInteger(identity.processGroupId)
+      || identity.processGroupId < 1
+      || !Number.isFinite(Date.parse(identity.startedAt))
+      || !/^[0-9a-f-]{36}$/.test(identity.ownershipToken)
+    ) {
+      throw new Error("Invalid process identity");
+    }
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const result = this.database
+        .prepare(`
+          UPDATE runs
+          SET process_id = ?, process_group_id = ?, process_started_at = ?,
+              process_ownership_token = ?, updated_at = ?
+          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running')
+            AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
+            AND process_id IS NULL AND process_group_id IS NULL
+            AND process_started_at IS NULL AND process_ownership_token IS NULL
+        `)
+        .run(
+          identity.pid,
+          identity.processGroupId,
+          identity.startedAt,
+          identity.ownershipToken,
+          timestamp,
+          runId,
+          attemptToken,
+          timestamp,
+        );
+      if (result.changes !== 1) throw new RunAttemptNotActiveError();
+      const run = this.requireRun(runId);
+      this.appendEvent(
+        run.workItemId,
+        run.id,
+        "run.process_started",
+        {
+          process_id: identity.pid,
+          process_group_id: identity.processGroupId,
+          process_started_at: identity.startedAt,
+          process_ownership_token: identity.ownershipToken,
+        },
+        timestamp,
+      );
+      return run;
+    });
+  }
+
+  clearProcessIdentity(
+    runId: string,
+    attemptToken: string,
+    identity: PersistedProcessIdentity,
+  ): RunRecord {
+    return transaction(this.database, () => {
+      const now = new Date().toISOString();
+      const result = this.database
+        .prepare(`
+          UPDATE runs
+          SET process_id = NULL, process_group_id = NULL, process_started_at = NULL,
+              process_ownership_token = NULL, updated_at = ?
+          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+            AND process_id = ? AND process_group_id = ? AND process_started_at = ?
+            AND process_ownership_token = ?
+        `)
+        .run(
+          now,
+          runId,
+          attemptToken,
+          identity.pid,
+          identity.processGroupId,
+          identity.startedAt,
+          identity.ownershipToken,
+        );
+      if (result.changes !== 1) throw new RunAttemptNotActiveError();
+      const run = this.requireRun(runId);
+      this.appendEvent(run.workItemId, run.id, "run.process_finished", {
+        process_id: identity.pid,
+        process_group_id: identity.processGroupId,
+      }, now);
+      return run;
+    });
+  }
+
+  requestCancellation(workItemId: string): boolean {
+    return transaction(this.database, () => {
+      const now = new Date().toISOString();
+      const row = this.database
+        .prepare(`
+          SELECT * FROM runs
+          WHERE work_item_id = ? AND status IN ('claimed', 'running')
+          ORDER BY started_at DESC, id DESC
+          LIMIT 1
+        `)
+        .get(workItemId);
+      if (!row) return false;
+      const run = mapRun(row);
+      const result = this.database
+        .prepare(`
+          UPDATE runs SET status = 'cancelling', updated_at = ?
+          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running')
+        `)
+        .run(now, run.id, run.attemptToken);
+      if (result.changes !== 1) return false;
+      this.appendEvent(workItemId, run.id, "run.cancellation_requested", {}, now);
+      return true;
+    });
+  }
+
+  finishRun(runId: string, attemptToken: string, result: FinishRunInput): WorkItem {
+    return this.finishRunInternal(runId, attemptToken, result, false);
+  }
+
+  finishRunAndRequeue(runId: string, attemptToken: string, result: FinishRunInput): WorkItem {
+    if (result.state !== "failed") throw new Error("Only a failed run can be requeued");
+    return this.finishRunInternal(runId, attemptToken, result, true);
+  }
+
+  private finishRunInternal(
+    runId: string,
+    attemptToken: string,
+    result: FinishRunInput,
+    requeue: boolean,
+  ): WorkItem {
+    return transaction(this.database, () => {
+      const now = new Date().toISOString();
+      const row = this.database
+        .prepare(`
+          SELECT * FROM runs
+          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+            AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
+        `)
+        .get(runId, attemptToken, now);
+      if (!row) throw new RunAttemptNotActiveError();
+
+      const run = mapRun(row);
+      const item = this.requireWorkItem(run.workItemId);
+      const effectiveResult: FinishRunInput = run.status === "cancelling"
+        ? {
+            state: "cancelled",
+            output: result.output,
+            errorSummary: "Cancellation requested",
+            exitCode: result.exitCode,
+          }
+        : result;
+      assertTransition(item.state, effectiveResult.state);
+      const output = effectiveResult.output === undefined
+        ? undefined
+        : String(this.redact(effectiveResult.output));
+      const errorSummary = effectiveResult.errorSummary === undefined
+        ? undefined
+        : String(this.redact(effectiveResult.errorSummary));
+      const runStatus: RunStatus =
+        effectiveResult.state === "completed" || effectiveResult.state === "needs_review"
+          ? "completed"
+          : effectiveResult.state === "cancelled"
+            ? "cancelled"
+            : "failed";
+
+      this.database
+        .prepare(`
+          UPDATE runs
+          SET status = ?, lease_expires_at = NULL, ended_at = ?, exit_code = ?, output_text = ?,
+              error_summary = ?, retry_consumed = ?, updated_at = ?
+          WHERE id = ? AND attempt_token = ?
+        `)
+        .run(
+          runStatus,
+          now,
+          effectiveResult.exitCode ?? null,
+          output ?? null,
+          errorSummary ?? null,
+          requeue && effectiveResult.state === "failed" ? 1 : 0,
+          now,
+          runId,
+          attemptToken,
+        );
+      this.database
+        .prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?")
+        .run(effectiveResult.state, now, run.workItemId);
+      this.appendEvent(
+        run.workItemId,
+        runId,
+        "run.finished",
+        {
+          state: effectiveResult.state,
+          exit_code: effectiveResult.exitCode ?? null,
+          error_summary: errorSummary ?? null,
+        },
+        now,
+      );
+      if (effectiveResult.review) {
+        if (effectiveResult.state !== "needs_review") {
+          throw new Error("A run review requires the needs_review state");
+        }
+        this.insertReview(run.workItemId, { ...effectiveResult.review, runId }, now);
+      }
+      if (effectiveResult.artifact) {
+        this.insertArtifact(run.workItemId, run.id, effectiveResult.artifact, now);
+      }
+      if (requeue && effectiveResult.state === "failed") {
+        assertTransition(effectiveResult.state, "ready");
+        this.database
+          .prepare("UPDATE work_items SET state = 'ready', updated_at = ? WHERE id = ?")
+          .run(now, run.workItemId);
+        this.appendEvent(
+          run.workItemId,
+          runId,
+          "run.requeued",
+          { attempt: run.attemptNumber },
+          now,
+        );
+      }
+      return this.requireWorkItem(run.workItemId);
+    });
+  }
+
+  recoverStaleRuns(now = new Date()): number {
+    const staleRuns = this.listStaleRuns(now);
+    for (const run of staleRuns) {
+      const recoveryClaim = this.claimStaleRun(run, now);
+      if (recoveryClaim === undefined) continue;
+      const claimedRun = recoveryClaim.run;
+      const outcome: ProcessRecoveryOutcome = claimedRun.processId === undefined
+        && claimedRun.processGroupId === undefined
+        && claimedRun.processStartedAt === undefined
+        && claimedRun.processOwnershipToken === undefined
+        ? "not_running"
+        : "unverified";
+      this.recoverStaleRun(run.id, recoveryClaim.recoveryToken, outcome, now);
+    }
+    return staleRuns.length;
+  }
+
+  claimStaleRun(
+    staleRun: RunRecord,
+    now = new Date(),
+    recoveryLeaseMs = 30_000,
+  ): StaleRunRecoveryClaim | undefined {
+    const leaseExpiresAt = staleRun.leaseExpiresAt;
+    if (leaseExpiresAt === undefined) return undefined;
+    const recoveryToken = randomUUID();
+    const timestamp = now.toISOString();
+    const recoveryLeaseExpiresAt = new Date(now.getTime() + recoveryLeaseMs).toISOString();
+    return transaction(this.database, () => {
+      const result = this.database
+        .prepare(`
+          UPDATE runs
+          SET attempt_token = $recovery_token,
+              lease_expires_at = $recovery_lease_expires_at,
+              updated_at = $timestamp
+          WHERE id = $id AND attempt_token = $attempt_token AND status = $status
+            AND lease_expires_at = $lease_expires_at AND lease_expires_at < $timestamp
+            AND process_id IS $process_id AND process_group_id IS $process_group_id
+            AND process_started_at IS $process_started_at
+            AND process_ownership_token IS $process_ownership_token
+        `)
+        .run({
+          $recovery_token: recoveryToken,
+          $recovery_lease_expires_at: recoveryLeaseExpiresAt,
+          $timestamp: timestamp,
+          $id: staleRun.id,
+          $attempt_token: staleRun.attemptToken,
+          $status: staleRun.status,
+          $lease_expires_at: leaseExpiresAt,
+          $process_id: staleRun.processId ?? null,
+          $process_group_id: staleRun.processGroupId ?? null,
+          $process_started_at: staleRun.processStartedAt ?? null,
+          $process_ownership_token: staleRun.processOwnershipToken ?? null,
+        });
+      if (result.changes !== 1) return undefined;
+      return { run: this.requireRun(staleRun.id), recoveryToken };
+    });
+  }
+
+  recoverStaleRun(
+    runId: string,
+    recoveryToken: string,
+    outcome: ProcessRecoveryOutcome,
+    now = new Date(),
+    expectedIdentity?: PersistedProcessIdentity,
+  ): WorkItem {
+    return transaction(this.database, () => {
+      const row = this.database
+        .prepare(`
+          SELECT * FROM runs
+          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+            AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
+        `)
+        .get(runId, recoveryToken, now.toISOString());
+      if (!row) throw new RunAttemptNotActiveError();
+      const run = mapRun(row);
+      const processIdentityAbsent = run.processId === undefined
+        && run.processGroupId === undefined
+        && run.processStartedAt === undefined
+        && run.processOwnershipToken === undefined;
+      const processIdentityComplete = run.processId !== undefined
+        && run.processGroupId !== undefined
+        && run.processStartedAt !== undefined
+        && run.processOwnershipToken !== undefined;
+      const processIdentityMatches = expectedIdentity !== undefined
+        && run.processId === expectedIdentity.pid
+        && run.processGroupId === expectedIdentity.processGroupId
+        && run.processStartedAt === expectedIdentity.startedAt
+        && run.processOwnershipToken === expectedIdentity.ownershipToken;
+      if (
+        (outcome === "not_running" && !processIdentityAbsent && !processIdentityMatches)
+        || (outcome === "terminated" && (!processIdentityComplete || !processIdentityMatches))
+      ) {
+        throw new RunAttemptNotActiveError();
+      }
+      const item = this.requireWorkItem(run.workItemId);
+      const timestamp = now.toISOString();
+      const ownershipBlocked = outcome === "unverified";
+      const userCancelled = run.status === "cancelling";
+      const nextState: WorkState = userCancelled
+        ? "cancelled"
+        : ownershipBlocked || this.retryFailureCount(run.workItemId) >= 1
+          ? "failed"
+          : "ready";
+      const runStatus: RunStatus = userCancelled ? "cancelled" : "failed";
+      const errorSummary = ownershipBlocked
+        ? "Stale process ownership could not be proven; retry blocked"
+        : userCancelled
+          ? "Cancellation recovered after worker exit"
+          : "Worker lease expired";
+      this.database
+        .prepare(`
+          UPDATE runs
+          SET status = ?, lease_expires_at = NULL, ended_at = ?, error_summary = ?,
+              retry_consumed = ?, updated_at = ?
+          WHERE id = ? AND attempt_token = ?
+        `)
+        .run(
+          runStatus,
+          timestamp,
+          errorSummary,
+          nextState === "ready" ? 1 : 0,
+          timestamp,
+          run.id,
+          run.attemptToken,
+        );
+      this.database
+        .prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?")
+        .run(nextState, timestamp, run.workItemId);
+      this.appendEvent(
+        run.workItemId,
+        run.id,
+        ownershipBlocked ? "run.recovery_blocked" : "run.recovered",
+        { attempt: run.attemptNumber, state: nextState, process_recovery: outcome },
+        timestamp,
+      );
+      return this.requireWorkItem(item.id);
+    });
+  }
+
+  interruptRun(runId: string, attemptToken: string): WorkItem {
+    return transaction(this.database, () => {
+      const row = this.database
+        .prepare(`
+          SELECT * FROM runs
+          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+        `)
+        .get(runId, attemptToken);
+      if (!row) throw new RunAttemptNotActiveError();
+      const run = mapRun(row);
+      const now = new Date().toISOString();
+      const cancelled = run.status === "cancelling";
+      const nextState: WorkState = cancelled ? "cancelled" : "ready";
+      this.database
+        .prepare(`
+          UPDATE runs
+          SET status = ?, lease_expires_at = NULL, ended_at = ?, error_summary = ?,
+              retry_consumed = 0, updated_at = ?
+          WHERE id = ? AND attempt_token = ?
+        `)
+        .run(
+          cancelled ? "cancelled" : "failed",
+          now,
+          cancelled ? "Cancellation requested" : "Worker stopped before completion",
+          now,
+          run.id,
+          run.attemptToken,
+        );
+      this.database
+        .prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?")
+        .run(nextState, now, run.workItemId);
+      this.appendEvent(
+        run.workItemId,
+        run.id,
+        cancelled ? "run.cancelled" : "run.interrupted",
+        { state: nextState },
+        now,
+      );
+      return this.requireWorkItem(run.workItemId);
+    });
+  }
+
+  createReview(workItemId: string, input: CreateReviewInput): ReviewRecord {
+    return transaction(this.database, () => this.insertReview(workItemId, input));
+  }
+
+  private insertReview(
+    workItemId: string,
+    input: CreateReviewInput,
+    requestedAt = new Date().toISOString(),
+  ): ReviewRecord {
+    this.requireWorkItem(workItemId);
+    if (input.runId && this.requireRun(input.runId).workItemId !== workItemId) {
+      throw new Error("Run does not belong to work item");
+    }
+    const payload = z.json().parse(this.redact(input.payload));
+    const action = this.controlValue(input.action, "review action");
+    const payloadJson = JSON.stringify(payload);
+    const payloadHash = this.hashPayload(payloadJson);
+    if (input.payloadHash !== payloadHash) {
+      throw new Error("Review payload hash mismatch");
+    }
+    const id = randomUUID();
+    this.database
+      .prepare(`
+        INSERT INTO reviews (
+          id, work_item_id, run_id, action, payload_hash, payload_json, status, requested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+      `)
+      .run(
+        id,
+        workItemId,
+        input.runId ?? null,
+        action,
+        payloadHash,
+        payloadJson,
+        requestedAt,
+      );
+    this.appendEvent(
+      workItemId,
+      input.runId,
+      "review.requested",
+      { review_id: id, action, payload_hash: payloadHash },
+      requestedAt,
+    );
+    return this.requireReview(id);
+  }
+
+  getReview(id: string): ReviewRecord | undefined {
+    const row = this.database.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
+    return row ? mapReview(row) : undefined;
+  }
+
+  listReviews(workItemId?: string): ReviewRecord[] {
+    const rows = workItemId
+      ? this.database
+          .prepare("SELECT * FROM reviews WHERE work_item_id = ? ORDER BY requested_at, id")
+          .all(workItemId)
+      : this.database.prepare("SELECT * FROM reviews ORDER BY requested_at, id").all();
+    return rows.map(mapReview);
+  }
+
+  listArtifacts(workItemId: string): ArtifactRecord[] {
+    return this.database
+      .prepare("SELECT * FROM artifacts WHERE work_item_id = ? ORDER BY created_at, id")
+      .all(workItemId)
+      .map(mapArtifact);
+  }
+
+  getArtifact(id: string): ArtifactRecord | undefined {
+    const row = this.database.prepare("SELECT * FROM artifacts WHERE id = ?").get(id);
+    return row ? mapArtifact(row) : undefined;
+  }
+
+  reviewPayloadHash(payload: unknown): string {
+    const sanitized = z.json().parse(this.redact(payload));
+    return this.hashPayload(JSON.stringify(sanitized));
+  }
+
+  sanitizeForPersistence(value: unknown): unknown {
+    return this.redact(value);
+  }
+
+  recordWorkerFailure(
+    scope: string,
+    error: unknown,
+    context: { workItemId?: string; runId?: string } = {},
+  ): WorkerFailureRecord {
+    const now = new Date().toISOString();
+    const summary = String(this.redact(error instanceof Error ? error.message : String(error)));
+    const result = this.database
+      .prepare(`
+        INSERT INTO worker_failures (scope, work_item_id, run_id, error_summary, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(scope, context.workItemId ?? null, context.runId ?? null, summary, now);
+    return {
+      id: Number(result.lastInsertRowid),
+      scope,
+      workItemId: context.workItemId,
+      runId: context.runId,
+      errorSummary: summary,
+      createdAt: now,
+    };
+  }
+
+  listWorkerFailures(): WorkerFailureRecord[] {
+    return this.database
+      .prepare("SELECT * FROM worker_failures ORDER BY id")
+      .all()
+      .map((row) => ({
+        id: numberValue(row, "id"),
+        scope: value(row, "scope"),
+        workItemId: optionalString(row, "work_item_id"),
+        runId: optionalString(row, "run_id"),
+        errorSummary: value(row, "error_summary"),
+        createdAt: value(row, "created_at"),
+      }));
+  }
+
+  resolveReview(
+    id: string,
+    decision: Exclude<ReviewStatus, "pending">,
+    expectedPayloadHash: string,
+    decidedBy?: string,
+    decisionNote?: string,
+  ): ReviewRecord {
+    return transaction(this.database, () => {
+      const review = this.requireReview(id);
+      if (review.status !== "pending") throw new Error("Review is no longer pending");
+      const item = this.requireWorkItem(review.workItemId);
+      if (item.state !== "needs_review") {
+        throw new Error("Review decision requires needs_review state");
+      }
+      const actualPayloadHash = this.hashPayload(JSON.stringify(review.payload));
+      if (expectedPayloadHash !== review.payloadHash || actualPayloadHash !== review.payloadHash) {
+        throw new Error("Review payload hash mismatch");
+      }
+      if (decision === "approved" && review.action !== "agent.output") {
+        throw new Error(`No trusted dispatcher for review action: ${review.action}`);
+      }
+      const now = new Date().toISOString();
+      const nextState: WorkState = decision === "approved" ? "completed" : "blocked";
+      assertTransition(item.state, nextState);
+      const safeDecidedBy = decidedBy === undefined ? undefined : String(this.redact(decidedBy));
+      const safeDecisionNote = decisionNote === undefined
+        ? undefined
+        : String(this.redact(decisionNote));
+      this.database
+        .prepare(`
+          UPDATE reviews
+          SET status = ?, decided_at = ?, decided_by = ?, decision_note = ?
+          WHERE id = ? AND status = 'pending'
+        `)
+        .run(decision, now, safeDecidedBy ?? null, safeDecisionNote ?? null, id);
+      this.database
+        .prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?")
+        .run(nextState, now, review.workItemId);
+      this.appendEvent(
+        review.workItemId,
+        review.runId,
+        decision === "approved" ? "review.approved" : "review.rejected",
+        { review_id: id, decided_by: safeDecidedBy ?? null, payload_hash: review.payloadHash },
+        now,
+      );
+      this.appendEvent(
+        review.workItemId,
+        review.runId,
+        "work.transitioned",
+        { from: item.state, to: nextState },
+        now,
+      );
+      return this.requireReview(id);
+    });
+  }
+
+  approveReview(
+    id: string,
+    expectedPayloadHash: string,
+    decidedBy?: string,
+    decisionNote?: string,
+  ): ReviewRecord {
+    return this.resolveReview(id, "approved", expectedPayloadHash, decidedBy, decisionNote);
+  }
+
+  rejectReview(
+    id: string,
+    expectedPayloadHash: string,
+    decidedBy?: string,
+    decisionNote?: string,
+  ): ReviewRecord {
+    return this.resolveReview(id, "rejected", expectedPayloadHash, decidedBy, decisionNote);
+  }
+
+  private findBySource(envelope: IntakeEnvelope): { id: string } | undefined {
+    const row = this.database
+      .prepare("SELECT id FROM work_items WHERE source = ? AND source_event_id = ?")
+      .get(envelope.source, envelope.source_event_id);
+    return row ? { id: value(row, "id") } : undefined;
+  }
+
+  private requireWorkItem(id: string): WorkItem {
+    const item = this.getWorkItem(id);
+    if (!item) throw new Error(`Work item not found: ${id}`);
+    return item;
+  }
+
+  private requireRun(id: string): RunRecord {
+    const row = this.database.prepare("SELECT * FROM runs WHERE id = ?").get(id);
+    if (!row) throw new Error(`Run not found: ${id}`);
+    return mapRun(row);
+  }
+
+  private requireReview(id: string): ReviewRecord {
+    const review = this.getReview(id);
+    if (!review) throw new Error(`Review not found: ${id}`);
+    return review;
+  }
+
+  private insertArtifact(
+    workItemId: string,
+    runId: string,
+    input: CreateArtifactInput,
+    createdAt: string,
+  ): ArtifactRecord {
+    const id = randomUUID();
+    const kind = String(this.redact(input.kind));
+    const path = String(this.redact(input.path));
+    const metadata = input.metadata === undefined
+      ? undefined
+      : z.json().parse(this.redact(input.metadata));
+    this.database
+      .prepare(`
+        INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        workItemId,
+        runId,
+        kind,
+        path,
+        metadata === undefined ? null : JSON.stringify(metadata),
+        createdAt,
+      );
+    this.appendEvent(
+      workItemId,
+      runId,
+      "artifact.created",
+      { artifact_id: id, kind, path },
+      createdAt,
+    );
+    return mapArtifact(this.database.prepare("SELECT * FROM artifacts WHERE id = ?").get(id)!);
+  }
+
+  private hasPendingReview(workItemId: string): boolean {
+    return this.database
+      .prepare("SELECT 1 AS present FROM reviews WHERE work_item_id = ? AND status = 'pending' LIMIT 1")
+      .get(workItemId) !== undefined;
+  }
+
+  private redact(value: unknown): unknown {
+    return redactForPersistence(value, this.sensitiveValues);
+  }
+
+  private controlValue(value: string, label: string): string {
+    if (this.redact(value) !== value) throw new Error(`${label} contains sensitive data`);
+    return value;
+  }
+
+  private hashPayload(payloadJson: string): string {
+    return `sha256:${createHash("sha256").update(payloadJson).digest("hex")}`;
+  }
+
+  private appendEvent(
+    workItemId: string,
+    runId: string | undefined,
+    type: string,
+    data: unknown,
+    createdAt: string,
+  ): void {
+    const payload = z.json().parse(this.redact(data));
+    this.database
+      .prepare(`
+        INSERT INTO events (work_item_id, run_id, type, data_json, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(workItemId, runId ?? null, type, JSON.stringify(payload), createdAt);
+  }
+}

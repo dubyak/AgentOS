@@ -1,0 +1,866 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository } from "../src/db/repository.js";
+
+const slackEnvelope = {
+  source: "slack",
+  source_event_id: "1712345.000100",
+  title: "Draft the launch update",
+  workflow: "slack_task" as const,
+  payload: { channel: "C123", text: "Draft the launch update" },
+};
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function createRepositoryFixture() {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-repository-"));
+  const databasePath = join(directory, "agentos.sqlite");
+  const database = openDatabase(databasePath);
+  cleanups.push(() => {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return { database, databasePath, repository: new AgentRepository(database) };
+}
+
+function createSensitiveRepositoryFixture() {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-repository-sensitive-"));
+  const database = openDatabase(join(directory, "agentos.sqlite"));
+  cleanups.push(() => {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return {
+    database,
+    repository: new AgentRepository(database, { sensitiveValues: ["installation-secret"] }),
+  };
+}
+
+function createRepository(): AgentRepository {
+  return createRepositoryFixture().repository;
+}
+
+describe("AgentRepository", () => {
+  it("applies the versioned schema and required connection pragmas", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-migrations-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+
+    const tables = database
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .all()
+      .map((row) => row.name)
+      .sort();
+    expect(tables).toEqual([
+      "artifacts",
+      "events",
+      "reviews",
+      "runs",
+      "schema_migrations",
+      "work_items",
+      "worker_failures",
+    ]);
+    expect(database.prepare("SELECT version FROM schema_migrations").all()).toEqual([
+      { version: 1 },
+      { version: 2 },
+    ]);
+    expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+    expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+    expect(database.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+    expect(database.prepare("PRAGMA table_info(runs)").all()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: "retry_consumed", dflt_value: "1" })]),
+    );
+  });
+
+  it("returns the existing item without duplicating its ingestion event", () => {
+    const repo = createRepository();
+
+    const first = repo.ingest(slackEnvelope);
+    const duplicate = repo.ingest(slackEnvelope);
+
+    expect(duplicate.id).toBe(first.id);
+    expect(repo.events(first.id).map((event) => event.type)).toEqual(["work.ingested"]);
+  });
+
+  it("persists work items and enforces domain transitions", () => {
+    const repo = createRepository();
+    const item = repo.ingest(slackEnvelope);
+
+    expect(repo.getWorkItem(item.id)).toEqual(item);
+    expect(repo.listWorkItems()).toEqual([item]);
+    expect(() => repo.transition(item.id, "completed")).toThrow(
+      "Invalid transition: inbox -> completed",
+    );
+
+    const ready = repo.transition(item.id, "ready");
+    expect(ready.state).toBe("ready");
+    expect(repo.events(item.id).map((event) => event.type)).toEqual([
+      "work.ingested",
+      "work.transitioned",
+    ]);
+  });
+
+  it("requires run-owned transitions to use claim and finish operations", () => {
+    const repo = createRepository();
+    const item = repo.ingest(slackEnvelope);
+    repo.transition(item.id, "ready");
+
+    expect(() => repo.transition(item.id, "running")).toThrow(
+      "Run-owned transition must use claimNext() or finishRun()",
+    );
+    const claim = repo.claimNext({ engine: "codex" })!;
+    expect(() => repo.transition(item.id, "completed")).toThrow(
+      "Run-owned transition must use claimNext() or finishRun()",
+    );
+    expect(repo.getWorkItem(item.id)?.state).toBe("running");
+
+    expect(
+      repo.finishRun(claim.run.id, claim.run.attemptToken, {
+        state: "completed",
+        exitCode: 0,
+      }).state,
+    ).toBe("completed");
+  });
+
+  it("claims, heartbeats, and completes a run with its current attempt token", () => {
+    const repo = createRepository();
+    const item = repo.ingest(slackEnvelope);
+    repo.transition(item.id, "ready");
+
+    const claim = repo.claimNext({ engine: "codex", leaseMs: 30_000 });
+    expect(claim?.workItem.state).toBe("running");
+    expect(claim?.run.engine).toBe("codex");
+    expect(() =>
+      repo.finishRun(claim!.run.id, "stale-token", {
+        state: "completed",
+        output: "stale result",
+        exitCode: 0,
+      }),
+    ).toThrow("Run attempt is no longer active");
+    expect(repo.heartbeat(claim!.run.id, claim!.run.attemptToken, 30_000)).toBe(true);
+
+    const completed = repo.finishRun(claim!.run.id, claim!.run.attemptToken, {
+      state: "completed",
+      output: "Launch update drafted",
+      exitCode: 0,
+    });
+    expect(completed.state).toBe("completed");
+    expect(repo.events(item.id).map((event) => event.type)).toEqual([
+      "work.ingested",
+      "work.transitioned",
+      "run.claimed",
+      "run.heartbeat",
+      "run.finished",
+    ]);
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({
+        id: claim?.run.id,
+        attemptNumber: 1,
+        output: "Launch update drafted",
+        status: "completed",
+      }),
+    ]);
+  });
+
+  it("rolls back run completion when its review request is invalid", () => {
+    const repo = createRepository();
+    const item = repo.ingest(slackEnvelope);
+    repo.transition(item.id, "ready");
+    const claim = repo.claimNext({ engine: "codex" })!;
+
+    expect(() =>
+      repo.finishRun(claim.run.id, claim.run.attemptToken, {
+        state: "needs_review",
+        output: "Launch update drafted",
+        exitCode: 0,
+        review: {
+          action: "agent.output",
+          payloadHash: "sha256:invalid-payload",
+          payload: { output: undefined },
+        },
+      }),
+    ).toThrow();
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("running");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: claim.run.id, status: "claimed", output: undefined }),
+    ]);
+    expect(repo.listReviews(item.id)).toEqual([]);
+    expect(repo.events(item.id).map((event) => event.type)).toEqual([
+      "work.ingested",
+      "work.transitioned",
+      "run.claimed",
+    ]);
+  });
+
+  it("reads persisted artifacts for a work item", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest(slackEnvelope);
+    database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      "artifact-1",
+      item.id,
+      "markdown",
+      "/tmp/launch-update.md",
+      JSON.stringify({ label: "Launch update" }),
+      "2026-08-04T12:00:00.000Z",
+    );
+
+    expect(repository.listArtifacts(item.id)).toEqual([{
+      id: "artifact-1",
+      workItemId: item.id,
+      kind: "markdown",
+      path: "/tmp/launch-update.md",
+      metadata: { label: "Launch update" },
+      createdAt: "2026-08-04T12:00:00.000Z",
+    }]);
+  });
+
+  it("recovers an expired run and fences its stale attempt", () => {
+    const repo = createRepository();
+    const item = repo.ingest(slackEnvelope);
+    repo.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const staleClaim = repo.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt })!;
+
+    expect(repo.recoverStaleRuns(new Date("2026-08-04T12:00:02.000Z"))).toBe(1);
+    const newClaim = repo.claimNext({
+      engine: "claude",
+      leaseMs: 30_000,
+      now: new Date("2026-08-04T12:00:03.000Z"),
+    })!;
+    expect(repo.recoverStaleRuns(new Date("2026-08-04T12:00:34.000Z"))).toBe(1);
+
+    expect(newClaim.run.attemptToken).not.toBe(staleClaim.run.attemptToken);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(() =>
+      repo.finishRun(staleClaim.run.id, staleClaim.run.attemptToken, {
+        state: "completed",
+        output: "late result",
+        exitCode: 0,
+      }),
+    ).toThrow("Run attempt is no longer active");
+  });
+
+  it("does not let an expired owner renew or finish while recovery is starting", () => {
+    const repo = createRepository();
+    const item = repo.ingest({ ...slackEnvelope, source_event_id: "expired-owner-race" });
+    repo.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repo.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt })!;
+    const recoveryStartedAt = new Date("2026-08-04T12:00:02.000Z");
+
+    const staleSnapshot = repo.listStaleRuns(recoveryStartedAt);
+    expect(staleSnapshot.map((run) => run.id)).toEqual([stale.run.id]);
+    expect(repo.heartbeat(stale.run.id, stale.run.attemptToken, 30_000, recoveryStartedAt)).toBe(false);
+    expect(() => repo.finishRun(stale.run.id, stale.run.attemptToken, {
+      state: "completed",
+      output: "late completion",
+    })).toThrow("Run attempt is no longer active");
+
+    const recoveryClaim = repo.claimStaleRun(staleSnapshot[0]!, recoveryStartedAt)!;
+    expect(repo.recoverStaleRun(
+      stale.run.id,
+      recoveryClaim.recoveryToken,
+      "not_running",
+      recoveryStartedAt,
+    ).state).toBe("ready");
+  });
+
+  it("allows only one recovery claimant for a stale snapshot", () => {
+    const { databasePath, repository } = createRepositoryFixture();
+    const secondDatabase = openDatabase(databasePath);
+    cleanups.push(() => secondDatabase.close());
+    const secondRepository = new AgentRepository(secondDatabase);
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "single-recovery-claim" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    repository.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt });
+    const recoveryStartedAt = new Date("2026-08-04T12:00:02.000Z");
+    const stale = repository.listStaleRuns(recoveryStartedAt)[0]!;
+
+    const firstClaim = repository.claimStaleRun(stale, recoveryStartedAt, 1_000);
+    const secondClaim = secondRepository.claimStaleRun(stale, recoveryStartedAt, 1_000);
+
+    expect(firstClaim).toBeDefined();
+    expect(firstClaim?.recoveryToken).not.toBe(stale.attemptToken);
+    expect(firstClaim?.run.leaseExpiresAt).toBe("2026-08-04T12:00:03.000Z");
+    expect(secondClaim).toBeUndefined();
+    expect(repository.recoverStaleRun(
+      stale.id,
+      firstClaim!.recoveryToken,
+      "not_running",
+      recoveryStartedAt,
+    ).state).toBe("ready");
+  });
+
+  it("makes a crashed recovery claim stale again after its bounded lease", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-recovery-restart-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    let database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    let repository = new AgentRepository(database);
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "recovery-claim-restart" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    repository.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt });
+    const firstRecoveryAt = new Date("2026-08-04T12:00:02.000Z");
+    const originalStale = repository.listStaleRuns(firstRecoveryAt)[0]!;
+    const firstRecovery = repository.claimStaleRun(originalStale, firstRecoveryAt, 1_000)!;
+    database.close();
+
+    database = openDatabase(databasePath);
+    repository = new AgentRepository(database);
+    expect(repository.listStaleRuns(new Date("2026-08-04T12:00:02.999Z"))).toEqual([]);
+    const takeoverAt = new Date("2026-08-04T12:00:03.001Z");
+    const crashedRecovery = repository.listStaleRuns(takeoverAt)[0]!;
+    const takeover = repository.claimStaleRun(crashedRecovery, takeoverAt, 1_000)!;
+
+    expect(takeover.recoveryToken).not.toBe(firstRecovery.recoveryToken);
+    expect(takeover.run).toMatchObject({
+      status: "claimed",
+      leaseExpiresAt: "2026-08-04T12:00:04.001Z",
+    });
+  });
+
+  it("rejects a late recovery owner after its token is taken over", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "recovery-owner-takeover" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    repository.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt });
+    const firstRecoveryAt = new Date("2026-08-04T12:00:02.000Z");
+    const firstRecovery = repository.claimStaleRun(
+      repository.listStaleRuns(firstRecoveryAt)[0]!,
+      firstRecoveryAt,
+      1_000,
+    )!;
+    const takeoverAt = new Date("2026-08-04T12:00:03.001Z");
+    const takeover = repository.claimStaleRun(
+      repository.listStaleRuns(takeoverAt)[0]!,
+      takeoverAt,
+      1_000,
+    )!;
+    const finalizedAt = new Date("2026-08-04T12:00:03.002Z");
+
+    expect(() => repository.recoverStaleRun(
+      firstRecovery.run.id,
+      firstRecovery.recoveryToken,
+      "not_running",
+      finalizedAt,
+    )).toThrow("Run attempt is no longer active");
+    expect(repository.recoverStaleRun(
+      takeover.run.id,
+      takeover.recoveryToken,
+      "not_running",
+      finalizedAt,
+    ).state).toBe("ready");
+  });
+
+  it("does not claim a stale snapshot after a queued heartbeat renews on a second connection", async () => {
+    const { database, databasePath, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "queued-heartbeat-recovery" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date(Date.now() - 100);
+    const staleClaim = repository.claimNext({ engine: "codex", leaseMs: 50, now: claimedAt })!;
+    const recoveryStartedAt = new Date();
+    const stale = repository.listStaleRuns(recoveryStartedAt)[0]!;
+    const databaseModule = new URL("../src/db/database.ts", import.meta.url).href;
+    const repositoryModule = new URL("../src/db/repository.ts", import.meta.url).href;
+    const heartbeatSource = `
+      const { openDatabase } = await import(${JSON.stringify(databaseModule)});
+      const { AgentRepository } = await import(${JSON.stringify(repositoryModule)});
+      const database = openDatabase(${JSON.stringify(databasePath)});
+      const repository = new AgentRepository(database);
+      process.stdout.write("ready\\n");
+      process.stdin.once("data", () => {
+        process.stdout.write("queued\\n");
+        const startedAt = Date.now();
+        const renewed = repository.heartbeat(
+          ${JSON.stringify(staleClaim.run.id)},
+          ${JSON.stringify(staleClaim.run.attemptToken)},
+          60_000,
+          new Date(${JSON.stringify(new Date(claimedAt.getTime() + 25).toISOString())}),
+        );
+        process.stdout.write(JSON.stringify({ renewed, waitedMs: Date.now() - startedAt }) + "\\n");
+        database.close();
+      });
+    `;
+    const heartbeat = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "--eval", heartbeatSource],
+      { cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"] },
+    );
+    cleanups.push(() => {
+      if (heartbeat.exitCode === null) heartbeat.kill("SIGKILL");
+    });
+    const heartbeatExit = new Promise<void>((resolve, reject) => {
+      heartbeat.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`heartbeat exited ${code}`)));
+    });
+    const output = createInterface({ input: heartbeat.stdout })[Symbol.asyncIterator]();
+    expect((await output.next()).value).toBe("ready");
+
+    database.exec("BEGIN IMMEDIATE");
+    heartbeat.stdin.end("go\n");
+    expect((await output.next()).value).toBe("queued");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    database.exec("COMMIT");
+
+    const heartbeatResult = JSON.parse(String((await output.next()).value));
+    expect(heartbeatResult).toMatchObject({
+      renewed: true,
+      waitedMs: expect.any(Number),
+    });
+    expect(heartbeatResult.waitedMs).toBeGreaterThanOrEqual(75);
+    await heartbeatExit;
+    const recoveryClaim = repository.claimStaleRun(stale, recoveryStartedAt);
+    let processSignalled = false;
+    if (recoveryClaim !== undefined) processSignalled = true;
+
+    expect(recoveryClaim).toBeUndefined();
+    expect(processSignalled).toBe(false);
+  });
+
+  it("preserves cancellation when a fenced recovery finalizes", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "cancelled-recovery-claim" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    repository.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt });
+    expect(repository.requestCancellation(item.id)).toBe(true);
+    const recoveryStartedAt = new Date("2026-08-04T12:00:02.000Z");
+    const stale = repository.listStaleRuns(recoveryStartedAt)[0]!;
+
+    const recoveryClaim = repository.claimStaleRun(stale, recoveryStartedAt, 1_000)!;
+    const recovered = repository.recoverStaleRun(
+      stale.id,
+      recoveryClaim.recoveryToken,
+      "not_running",
+      recoveryStartedAt,
+    );
+
+    expect(recovered.state).toBe("cancelled");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      status: "cancelled",
+      attemptToken: recoveryClaim.recoveryToken,
+    });
+  });
+
+  it("preserves cancellation when an expired recovery claim is taken over", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "cancelled-recovery-takeover" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    repository.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt });
+    expect(repository.requestCancellation(item.id)).toBe(true);
+    const firstRecoveryAt = new Date("2026-08-04T12:00:02.000Z");
+    repository.claimStaleRun(
+      repository.listStaleRuns(firstRecoveryAt)[0]!,
+      firstRecoveryAt,
+      1_000,
+    );
+    const takeoverAt = new Date("2026-08-04T12:00:03.001Z");
+    const takeover = repository.claimStaleRun(
+      repository.listStaleRuns(takeoverAt)[0]!,
+      takeoverAt,
+      1_000,
+    )!;
+
+    expect(takeover.run.status).toBe("cancelling");
+    expect(repository.recoverStaleRun(
+      takeover.run.id,
+      takeover.recoveryToken,
+      "not_running",
+      new Date("2026-08-04T12:00:03.002Z"),
+    ).state).toBe("cancelled");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      status: "cancelled",
+      attemptToken: takeover.recoveryToken,
+    });
+  });
+
+  it("rejects process identity recorded after expiry and revalidates a no-process recovery snapshot", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "late-process-owner" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt })!;
+    const recoveryStartedAt = new Date("2026-08-04T12:00:02.000Z");
+    const lateIdentity = {
+      pid: 4242,
+      processGroupId: 4242,
+      startedAt: "2026-08-04T12:00:01.500Z",
+      ownershipToken: "55555555-5555-4555-8555-555555555555",
+    };
+
+    const staleSnapshot = repository.listStaleRuns(recoveryStartedAt)[0]!;
+    expect(staleSnapshot).toMatchObject({
+      id: stale.run.id,
+      processId: undefined,
+    });
+    expect(() => repository.recordProcessIdentity(
+      stale.run.id,
+      stale.run.attemptToken,
+      lateIdentity,
+      recoveryStartedAt,
+    )).toThrow("Run attempt is no longer active");
+
+    database.prepare(`
+      UPDATE runs
+      SET process_id = ?, process_group_id = ?, process_started_at = ?, process_ownership_token = ?
+      WHERE id = ?
+    `).run(
+      lateIdentity.pid,
+      lateIdentity.processGroupId,
+      lateIdentity.startedAt,
+      lateIdentity.ownershipToken,
+      stale.run.id,
+    );
+    expect(repository.claimStaleRun(staleSnapshot, recoveryStartedAt)).toBeUndefined();
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+  });
+
+  it("atomically finishes a transient attempt and requeues its work item", () => {
+    const repo = createRepository();
+    const item = repo.ingest(slackEnvelope);
+    repo.transition(item.id, "ready");
+    const claim = repo.claimNext({ engine: "codex" })!;
+
+    const requeued = repo.finishRunAndRequeue(claim.run.id, claim.run.attemptToken, {
+      state: "failed",
+      output: "temporary failure",
+      errorSummary: "Authorization: Bearer direct-secret",
+      exitCode: 1,
+    });
+
+    expect(requeued.state).toBe("ready");
+    expect(repo.events(item.id).map((event) => event.type)).toEqual([
+      "work.ingested",
+      "work.transitioned",
+      "run.claimed",
+      "run.finished",
+      "run.requeued",
+    ]);
+    expect(repo.events(item.id).find((event) => event.type === "run.finished")?.data).toMatchObject({
+      error_summary: "Authorization: [REDACTED]",
+    });
+    expect(repo.claimNext({ engine: "claude" })?.run.attemptNumber).toBe(2);
+  });
+
+  it("persists cancellation intent and lets it win a simultaneous successful finish", () => {
+    const repo = createRepository();
+    const item = repo.ingest({ ...slackEnvelope, source_event_id: "cancel-race" });
+    repo.transition(item.id, "ready");
+    const claim = repo.claimNext({ engine: "codex" })!;
+
+    expect(repo.requestCancellation(item.id)).toBe(true);
+    const finished = repo.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "completion that raced cancellation",
+      review: {
+        action: "agent.output",
+        payloadHash: "sha256:4237a51da84908b974b8ce717705320397595f697ce7e4cd9f5ffbf12b23db19",
+        payload: { output: "completion that raced cancellation" },
+      },
+    });
+
+    expect(finished.state).toBe("cancelled");
+    expect(repo.listRuns(item.id)[0]).toMatchObject({ status: "cancelled" });
+    expect(repo.listReviews(item.id)).toEqual([]);
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.cancellation_requested");
+  });
+
+  it("renews the lease during bounded cancellation without clearing cancellation intent", () => {
+    const repo = createRepository();
+    const item = repo.ingest({ ...slackEnvelope, source_event_id: "cancel-heartbeat" });
+    repo.transition(item.id, "ready");
+    const claimedAt = new Date();
+    const claim = repo.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt })!;
+
+    expect(repo.requestCancellation(item.id)).toBe(true);
+    const heartbeatAt = new Date(claimedAt.getTime() + 500);
+    expect(repo.heartbeat(claim.run.id, claim.run.attemptToken, 2_000, heartbeatAt)).toBe(true);
+    expect(repo.listRuns(item.id)[0]).toMatchObject({
+      status: "cancelling",
+      leaseExpiresAt: new Date(heartbeatAt.getTime() + 2_000).toISOString(),
+    });
+
+    expect(repo.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "cancelled",
+      output: "",
+    }).state).toBe("cancelled");
+    expect(repo.events(item.id).map((event) => event.type)).toEqual(expect.arrayContaining([
+      "run.cancellation_requested",
+      "run.heartbeat",
+      "run.finished",
+    ]));
+  });
+
+  it("persists process-group ownership evidence for the active attempt", () => {
+    const repo = createRepository();
+    const item = repo.ingest({ ...slackEnvelope, source_event_id: "process-identity" });
+    repo.transition(item.id, "ready");
+    const claim = repo.claimNext({ engine: "codex" })!;
+
+    const probeIdentity = {
+      pid: 8123,
+      processGroupId: 8123,
+      startedAt: "2026-08-05T04:00:00.000Z",
+      ownershipToken: "11111111-1111-4111-8111-111111111111",
+    };
+    repo.recordProcessIdentity(claim.run.id, claim.run.attemptToken, probeIdentity);
+    repo.clearProcessIdentity(claim.run.id, claim.run.attemptToken, probeIdentity);
+    repo.recordProcessIdentity(claim.run.id, claim.run.attemptToken, {
+      pid: 8124,
+      processGroupId: 8124,
+      startedAt: "2026-08-05T04:00:01.000Z",
+      ownershipToken: "22222222-2222-4222-8222-222222222222",
+    });
+
+    expect(repo.listRuns(item.id)[0]).toMatchObject({
+      processId: 8124,
+      processGroupId: 8124,
+      processStartedAt: "2026-08-05T04:00:01.000Z",
+      processOwnershipToken: "22222222-2222-4222-8222-222222222222",
+    });
+  });
+
+  it("creates and resolves payload-bound reviews", () => {
+    const repo = createRepository();
+    const item = repo.ingest(slackEnvelope);
+    repo.transition(item.id, "ready");
+    const claim = repo.claimNext({ engine: "codex" })!;
+    repo.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "Launch",
+    });
+    const review = repo.createReview(item.id, {
+      runId: claim.run.id,
+      action: "agent.output",
+      payloadHash: "sha256:56df64fc6c603bfb87f60f3803e33a81916feda7942eb38812c4ced731e750f7",
+      payload: { project: "SHARED", summary: "Launch" },
+    });
+
+    expect(repo.listReviews(item.id)).toEqual([review]);
+    const approved = repo.resolveReview(review.id, "approved", review.payloadHash, "will");
+    expect(approved.status).toBe("approved");
+    expect(approved.decidedBy).toBe("will");
+    expect(() => repo.resolveReview(review.id, "rejected", review.payloadHash, "will")).toThrow(
+      "Review is no longer pending",
+    );
+  });
+
+  it("redacts intake, review, decision, and event data at the database boundary", () => {
+    const { database, repository } = createSensitiveRepositoryFixture();
+    const item = repository.ingest({
+      ...slackEnvelope,
+      source_event_id: "sensitive-boundaries",
+      payload: {
+        token: "intake-token",
+        note: "installation-secret",
+      },
+      metadata: { cookie: "metadata-cookie" },
+    });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "draft",
+      review: {
+        action: "agent.output",
+        payloadHash: "sha256:93cc72719faa7f68092c72edbe1a2469e766b183cc5f882983132d020266dec3",
+        payload: {
+          token: "review-token",
+          nested: { authorization: "installation-secret" },
+        },
+      },
+    });
+    const review = repository.listReviews(item.id)[0]!;
+    repository.approveReview(review.id, review.payloadHash, "installation-secret");
+
+    expect(repository.getWorkItem(item.id)?.payload).toEqual({
+      token: "[REDACTED]",
+      note: "[REDACTED]",
+    });
+    expect(repository.getWorkItem(item.id)?.metadata).toEqual({ cookie: "[REDACTED]" });
+    expect(repository.getReview(review.id)?.payload).toEqual({
+      token: "[REDACTED]",
+      nested: { authorization: "[REDACTED]" },
+    });
+    const persisted = JSON.stringify({
+      work: database.prepare("SELECT payload_json, metadata_json FROM work_items").all(),
+      reviews: database.prepare("SELECT payload_json, decided_by FROM reviews").all(),
+      events: database.prepare("SELECT data_json FROM events").all(),
+    });
+    expect(persisted).not.toContain("intake-token");
+    expect(persisted).not.toContain("metadata-cookie");
+    expect(persisted).not.toContain("review-token");
+    expect(persisted).not.toContain("installation-secret");
+  });
+
+  it("rejects exact secrets in identity and control fields before database writes", () => {
+    const { database, repository } = createSensitiveRepositoryFixture();
+
+    expect(() => repository.ingest({
+      ...slackEnvelope,
+      source_event_id: "installation-secret",
+    })).toThrow("source_event_id contains sensitive data");
+    expect(() => repository.ingest({
+      ...slackEnvelope,
+      source_event_id: "sensitive-engine",
+      requested_engine: "installation-secret",
+    })).toThrow("requested_engine contains sensitive data");
+
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "safe-control-fields" });
+    repository.transition(item.id, "ready");
+    expect(() => repository.claimNext({ engine: "installation-secret" })).toThrow(
+      "engine contains sensitive data",
+    );
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(claim.run.id, claim.run.attemptToken, { state: "needs_review" });
+    expect(() => repository.createReview(item.id, {
+      action: "installation-secret",
+      payload: {},
+      payloadHash: repository.reviewPayloadHash({}),
+    })).toThrow("review action contains sensitive data");
+
+    const persisted = JSON.stringify({
+      work: database.prepare("SELECT * FROM work_items").all(),
+      runs: database.prepare("SELECT * FROM runs").all(),
+      reviews: database.prepare("SELECT * FROM reviews").all(),
+      events: database.prepare("SELECT * FROM events").all(),
+    });
+    expect(persisted).not.toContain("installation-secret");
+  });
+
+  it("atomically verifies a review payload hash and advances the work lifecycle", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "review-lifecycle" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "Launch update drafted",
+      review: {
+        action: "agent.output",
+        payloadHash: "sha256:6d9981321f0a7aa13ac84f2bf8fc5652d7ee7c37f06f6c6aa0cfa446fd166d1f",
+        payload: { output: "Launch update drafted", exit_code: 0 },
+      },
+    });
+    const review = repository.listReviews(item.id)[0]!;
+
+    expect(() => repository.transition(item.id, "completed")).toThrow(
+      "Pending review must be resolved through a review decision",
+    );
+    expect(() => repository.approveReview(review.id, "sha256:wrong", "will")).toThrow(
+      "Review payload hash mismatch",
+    );
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repository.getReview(review.id)?.status).toBe("pending");
+
+    database.prepare("UPDATE reviews SET payload_json = ? WHERE id = ?").run(
+      JSON.stringify({ output: "tampered", exit_code: 0 }),
+      review.id,
+    );
+    expect(() => repository.approveReview(review.id, review.payloadHash, "will")).toThrow(
+      "Review payload hash mismatch",
+    );
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repository.getReview(review.id)?.status).toBe("pending");
+
+    database.prepare("UPDATE reviews SET payload_json = ? WHERE id = ?").run(
+      JSON.stringify({ output: "Launch update drafted", exit_code: 0 }),
+      review.id,
+    );
+    const approved = repository.approveReview(review.id, review.payloadHash, "will");
+    expect(approved.status).toBe("approved");
+    expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+    expect(repository.events(item.id).slice(-2).map((event) => event.type)).toEqual([
+      "review.approved",
+      "work.transitioned",
+    ]);
+  });
+
+  it("refuses to approve an external action without a trusted dispatcher", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "missing-dispatcher" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(claim.run.id, claim.run.attemptToken, { state: "needs_review" });
+    const payload = { project: "SHARED", summary: "Do not dispatch" };
+    const review = repository.createReview(item.id, {
+      runId: claim.run.id,
+      action: "jira.create_issue",
+      payload,
+      payloadHash: repository.reviewPayloadHash(payload),
+    });
+
+    expect(() => repository.approveReview(review.id, review.payloadHash, "will")).toThrow(
+      "No trusted dispatcher for review action: jira.create_issue",
+    );
+    expect(repository.getReview(review.id)?.status).toBe("pending");
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+  });
+
+  it("atomically rejects a review and blocks the work item", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "review-rejection" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      review: {
+        action: "agent.output",
+        payloadHash: "sha256:6d9981321f0a7aa13ac84f2bf8fc5652d7ee7c37f06f6c6aa0cfa446fd166d1f",
+        payload: { output: "Launch update drafted", exit_code: 0 },
+      },
+    });
+    const review = repository.listReviews(item.id)[0]!;
+
+    const rejected = repository.rejectReview(review.id, review.payloadHash, "will", "revise");
+
+    expect(rejected.status).toBe("rejected");
+    expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
+  });
+
+  it("rejects a review whose run belongs to another work item", () => {
+    const repo = createRepository();
+    const first = repo.ingest(slackEnvelope);
+    repo.transition(first.id, "ready");
+    const claim = repo.claimNext({ engine: "codex" })!;
+    const second = repo.ingest({
+      ...slackEnvelope,
+      source_event_id: "1712345.000200",
+      title: "Review the launch update",
+    });
+
+    expect(() =>
+      repo.createReview(second.id, {
+        runId: claim.run.id,
+        action: "jira.create_issue",
+        payloadHash: "sha256:6c0fff92004be7923c6e50d587c779bc58c0bbee856ca0179a5e9a1045f73c90",
+        payload: { project: "SHARED", summary: "Review launch" },
+      }),
+    ).toThrow("Run does not belong to work item");
+    expect(repo.listReviews(second.id)).toEqual([]);
+  });
+});

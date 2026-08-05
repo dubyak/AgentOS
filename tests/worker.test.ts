@@ -1,0 +1,809 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
+import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.js";
+import { Worker } from "../src/runner/worker.js";
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository } from "../src/db/repository.js";
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function createRepository(): AgentRepository {
+  return createStore().repo;
+}
+
+function createStore(sensitiveValues: readonly string[] = []) {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-worker-"));
+  const database = openDatabase(join(directory, "agentos.sqlite"));
+  cleanups.push(() => {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return {
+    repo: new AgentRepository(database, { sensitiveValues }),
+    database,
+    directory,
+  };
+}
+
+function enqueue(repo: AgentRepository, metadata?: Record<string, unknown>) {
+  const item = repo.ingest({
+    source: "test",
+    source_event_id: crypto.randomUUID(),
+    title: "Draft an update",
+    workflow: "general",
+    payload: { prompt: "Draft an update" },
+    requested_engine: "fake",
+    metadata,
+  });
+  return repo.transition(item.id, "ready");
+}
+
+class StubAdapter implements AgentAdapter {
+  readonly name = "fake";
+  calls = 0;
+
+  constructor(private readonly results: AgentResult[]) {}
+
+  async start(): Promise<AgentResult> {
+    return this.results[Math.min(this.calls++, this.results.length - 1)]!;
+  }
+}
+
+describe("Worker", () => {
+  it("claims a ready item and persists a redacted reviewable result", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{
+        status: "completed",
+        output: "token ghp_secret",
+        exitCode: 0,
+        diagnostics: ["malformed ghp_diagnostic"],
+      }])],
+    });
+
+    expect(await worker.tick()).toBe(true);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.finished");
+    expect(repo.events(item.id).some((event) => JSON.stringify(event.data).includes("ghp_secret"))).toBe(false);
+    const finished = repo.events(item.id).find((event) => event.type === "run.finished");
+    expect(finished?.data).toMatchObject({ error_summary: "[REDACTED]" });
+    expect(repo.listReviews(item.id)).toEqual([
+      expect.objectContaining({
+        runId: repo.listRuns(item.id)[0]?.id,
+        action: "agent.output",
+        payloadHash: "sha256:12a3da2496195b7aebcfffa2f2975a55aea7e863bcbe7ebbb33d858da2088d5a",
+        payload: { output: "[REDACTED]", exit_code: 0 },
+        status: "pending",
+      }),
+    ]);
+    expect(repo.events(item.id).map((event) => event.type)).toEqual([
+      "work.ingested",
+      "work.transitioned",
+      "run.claimed",
+      "run.finished",
+      "review.requested",
+      "artifact.created",
+    ]);
+  });
+
+  it("ignores producer-controlled delivery policy and still requires review", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo, { delivery_policy: "automatic" });
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{ status: "completed", output: "done", exitCode: 0 }])],
+    });
+
+    await worker.tick();
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listReviews(item.id)).toEqual([
+      expect.objectContaining({ action: "agent.output", status: "pending" }),
+    ]);
+  });
+
+  it("runs in a private per-run directory with a finite timeout and immutable output artifact", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    let request: Parameters<AgentAdapter["start"]>[0] | undefined;
+    const adapter: AgentAdapter = {
+      name: "fake",
+      async start(actualRequest) {
+        request = actualRequest;
+        return { status: "completed", output: "isolated result", exitCode: 0 };
+      },
+    };
+    const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    await worker.tick();
+
+    const run = repo.listRuns(item.id)[0]!;
+    const expectedRunDirectory = join(directory, "runs", run.id);
+    expect(request).toMatchObject({
+      cwd: expectedRunDirectory,
+      homeDirectory: join(expectedRunDirectory, "home"),
+      timeoutMs: 15 * 60_000,
+    });
+    expect(statSync(expectedRunDirectory).mode & 0o777).toBe(0o700);
+    expect(statSync(join(expectedRunDirectory, "home")).mode & 0o777).toBe(0o700);
+    const artifact = repo.listArtifacts(item.id)[0]!;
+    expect(artifact).toMatchObject({
+      runId: run.id,
+      kind: "agent.final_text",
+      path: join(expectedRunDirectory, "final.txt"),
+      metadata: { label: "Final response", media_type: "text/plain" },
+    });
+    expect(readFileSync(artifact.path, "utf8")).toBe("isolated result");
+    expect(statSync(artifact.path).mode & 0o777).toBe(0o400);
+  });
+
+  it("redacts exact runtime secrets before writing the final artifact", async () => {
+    const { repo, directory } = createStore(["exact-install-secret"]);
+    const item = enqueue(repo);
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{
+        status: "completed",
+        output: "safe prefix exact-install-secret safe suffix",
+        exitCode: 0,
+      }])],
+      runtimeDirectory: directory,
+    });
+
+    await worker.tick();
+
+    const artifact = repo.listArtifacts(item.id)[0]!;
+    expect(readFileSync(artifact.path, "utf8")).toBe("safe prefix [REDACTED] safe suffix");
+  });
+
+  it("retries one transient failure and never starts a third attempt", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    const adapter = new StubAdapter([
+      { status: "failed", output: "", error: "temporary", transient: true, exitCode: 1 },
+      { status: "failed", output: "", error: "temporary again", transient: true, exitCode: 1 },
+    ]);
+    const worker = new Worker(repo, { adapters: [adapter] });
+
+    await worker.tick();
+    expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+    await worker.tick();
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(await worker.tick()).toBe(false);
+    expect(adapter.calls).toBe(2);
+  });
+
+  it("heartbeats an active claim and requeues it without consuming the transient retry budget", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    let release!: (result: AgentResult) => void;
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) =>
+        new Promise((resolve) => {
+          release = resolve;
+          signal.addEventListener("abort", () => resolve({ status: "cancelled", output: "" }), { once: true });
+        }),
+    };
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      heartbeatMs: 10,
+      pollMs: 5,
+      runtimeDirectory: directory,
+    });
+    worker.start();
+    const deadline = Date.now() + 1_000;
+    while (!repo.events(item.id).some((event) => event.type === "run.heartbeat")) {
+      if (Date.now() > deadline) throw new Error("Worker did not heartbeat");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await worker.stop();
+    release({ status: "cancelled", output: "" });
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.interrupted");
+
+    const restarted = new Worker(repo, {
+      adapters: [new StubAdapter([
+        { status: "failed", output: "", error: "transient after restart", transient: true },
+        { status: "completed", output: "recovered after retry", exitCode: 0 },
+      ])],
+      runtimeDirectory: directory,
+    });
+    await restarted.tick();
+    expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+    await restarted.tick();
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRuns(item.id)).toHaveLength(3);
+  });
+
+  it("cancels only the active work item and persists the adapter cancellation", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    let adapterSawAbort = false;
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) =>
+        new Promise((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              adapterSawAbort = true;
+              resolve({ status: "cancelled", output: "" });
+            },
+            { once: true },
+          );
+        }),
+    };
+    const worker = new Worker(repo, { adapters: [adapter] });
+    const tick = worker.tick();
+    while (repo.getWorkItem(item.id)?.state !== "running") {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    expect(await worker.cancel(crypto.randomUUID())).toBe(false);
+    expect(await worker.cancel(item.id)).toBe(true);
+    await tick;
+
+    expect(adapterSawAbort).toBe(true);
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repo.listRuns(item.id)[0]?.status).toBe("cancelled");
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.cancellation_requested");
+  });
+
+  it("does not leave a success artifact when cancellation wins a completed-result race", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) => new Promise((resolve) => {
+        signal.addEventListener(
+          "abort",
+          () => resolve({ status: "completed", output: "late success", exitCode: 0 }),
+          { once: true },
+        );
+      }),
+    };
+    const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+    const tick = worker.tick();
+    while (repo.getWorkItem(item.id)?.state !== "running") {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const run = repo.listRuns(item.id)[0]!;
+
+    expect(await worker.cancel(item.id)).toBe(true);
+    await tick;
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repo.listArtifacts(item.id)).toEqual([]);
+    expect(existsSync(join(directory, "runs", run.id, "final.txt"))).toBe(false);
+  });
+
+  it("persists process ownership reported by an adapter before accepting its result", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const adapter: AgentAdapter = {
+      name: "fake",
+      async start(request) {
+        request.onProcessStarted({
+          pid: 7123,
+          processGroupId: 7123,
+          startedAt: "2026-08-05T05:00:00.000Z",
+          ownershipToken: "22222222-2222-4222-8222-222222222222",
+        });
+        return { status: "completed", output: "owned", exitCode: 0 };
+      },
+    };
+    const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    await worker.tick();
+
+    expect(repo.listRuns(item.id)[0]).toMatchObject({
+      processId: 7123,
+      processGroupId: 7123,
+      processStartedAt: "2026-08-05T05:00:00.000Z",
+      processOwnershipToken: "22222222-2222-4222-8222-222222222222",
+    });
+  });
+
+  it("does not retry a stale run when persisted process ownership cannot be proven", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const stale = repo.claimNext({
+      engine: "fake",
+      leaseMs: 1,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    })!;
+    repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, {
+      pid: 6123,
+      processGroupId: 6123,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      ownershipToken: "33333333-3333-4333-8333-333333333333",
+    }, new Date("2026-01-01T00:00:00.000Z"));
+    let adapterCalls = 0;
+    const worker = new Worker(repo, {
+      adapters: [{
+        name: "fake",
+        async start() {
+          adapterCalls += 1;
+          return { status: "completed", output: "must not run" };
+        },
+      }],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "unverified",
+    });
+
+    expect(await worker.tick()).toBe(false);
+    expect(adapterCalls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovery_blocked");
+  });
+
+  it("fails closed without retry when stale process termination throws", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date("2026-01-01T00:00:00.000Z");
+    const stale = repo.claimNext({ engine: "fake", leaseMs: 1, now: claimedAt })!;
+    repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, {
+      pid: 6126,
+      processGroupId: 6126,
+      startedAt: claimedAt.toISOString(),
+      ownershipToken: "77777777-7777-4777-8777-777777777777",
+    }, claimedAt);
+    let adapterCalls = 0;
+    const worker = new Worker(repo, {
+      adapters: [{
+        name: "fake",
+        async start() {
+          adapterCalls += 1;
+          return { status: "completed", output: "must not run" };
+        },
+      }],
+      runtimeDirectory: directory,
+      recoverProcess: async () => {
+        throw new Error("termination failed");
+      },
+    });
+
+    await expect(worker.tick()).resolves.toBe(false);
+
+    expect(adapterCalls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovery_blocked");
+  });
+
+  it("does not signal a process whose lease renews after stale enumeration", async () => {
+    const { repo, database, directory } = createStore();
+    const heartbeatDatabase = openDatabase(join(directory, "agentos.sqlite"));
+    cleanups.push(() => heartbeatDatabase.close());
+    const heartbeatRepository = new AgentRepository(heartbeatDatabase);
+    const item = enqueue(repo);
+    const claimedAt = new Date(Date.now() - 100);
+    const stale = repo.claimNext({ engine: "fake", leaseMs: 50, now: claimedAt })!;
+    repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, {
+      pid: 6125,
+      processGroupId: 6125,
+      startedAt: claimedAt.toISOString(),
+      ownershipToken: "66666666-6666-4666-8666-666666666666",
+    }, claimedAt);
+    const originalListStaleRuns = repo.listStaleRuns.bind(repo);
+    repo.listStaleRuns = (now) => {
+      const rows = originalListStaleRuns(now);
+      expect(heartbeatRepository.heartbeat(
+        stale.run.id,
+        stale.run.attemptToken,
+        60_000,
+        new Date(claimedAt.getTime() + 25),
+      )).toBe(true);
+      return rows;
+    };
+    cleanups.push(() => {
+      repo.listStaleRuns = originalListStaleRuns;
+    });
+    let processSignalled = false;
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{ status: "completed", output: "must not run" }])],
+      runtimeDirectory: directory,
+      recoverProcess: async () => {
+        processSignalled = true;
+        return "terminated";
+      },
+    });
+
+    expect(await worker.tick()).toBe(false);
+
+    expect(processSignalled).toBe(false);
+    expect(repo.getWorkItem(item.id)?.state).toBe("running");
+    expect(database.prepare("SELECT attempt_token FROM runs WHERE id = ?").get(stale.run.id)).toEqual({
+      attempt_token: stale.run.attemptToken,
+    });
+  });
+
+  it("stops during stale-process recovery without claiming or launching another run", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const stale = repo.claimNext({
+      engine: "fake",
+      leaseMs: 1,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    })!;
+    repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, {
+      pid: 6124,
+      processGroupId: 6124,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      ownershipToken: "44444444-4444-4444-8444-444444444444",
+    }, new Date("2026-01-01T00:00:00.000Z"));
+    let beginRecovery!: () => void;
+    const recoveryStarted = new Promise<void>((resolve) => {
+      beginRecovery = resolve;
+    });
+    let finishRecovery!: () => void;
+    const recoveryGate = new Promise<void>((resolve) => {
+      finishRecovery = resolve;
+    });
+    let finishAdapter: (() => void) | undefined;
+    let adapterCalls = 0;
+    const worker = new Worker(repo, {
+      adapters: [{
+        name: "fake",
+        async start() {
+          adapterCalls += 1;
+          await new Promise<void>((resolve) => {
+            finishAdapter = resolve;
+          });
+          return { status: "completed", output: "must not run" };
+        },
+      }],
+      runtimeDirectory: directory,
+      recoverProcess: async () => {
+        beginRecovery();
+        await recoveryGate;
+        return "terminated";
+      },
+    });
+
+    const tick = worker.tick();
+    await recoveryStarted;
+    const stopping = worker.stop();
+    finishRecovery();
+    const stoppedPromptly = await Promise.race([
+      stopping.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 100)),
+    ]);
+    finishAdapter?.();
+    await stopping;
+    await tick;
+
+    expect(stoppedPromptly).toBe(true);
+    expect(adapterCalls).toBe(0);
+    expect(repo.listRuns(item.id)).toHaveLength(1);
+    expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+  });
+
+  it("terminates a proven-owned stale process group before starting its retry", async () => {
+    if (process.platform === "win32") return;
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const stale = repo.claimNext({
+      engine: "fake",
+      leaseMs: 1,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    })!;
+    const fixture = new URL("./fixtures/fake-agent.mjs", import.meta.url).pathname;
+    const processHandle = startProcess({
+      command: process.execPath,
+      args: [fixture, "wait"],
+      stdin: "",
+      signal: new AbortController().signal,
+      onProcessStarted: (identity) => {
+        repo.recordProcessIdentity(
+          stale.run.id,
+          stale.run.attemptToken,
+          identity,
+          new Date("2026-01-01T00:00:00.000Z"),
+        );
+      },
+    });
+    cleanups.push(() => {
+      try {
+        process.kill(-processHandle.pid, "SIGKILL");
+      } catch {}
+    });
+    const worker = new Worker(repo, {
+      adapters: [{
+        name: "fake",
+        async start() {
+          expect(() => process.kill(-processHandle.pid, 0)).toThrow();
+          return { status: "completed" as const, output: "retry", exitCode: 0 };
+        },
+      }],
+      runtimeDirectory: directory,
+      recoverProcess: (identity) => terminateOwnedProcessGroup(identity, { killGraceMs: 20 }),
+    });
+
+    expect(await worker.tick()).toBe(true);
+    await processHandle.result;
+
+    expect(repo.listRuns(item.id)).toHaveLength(2);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(() => process.kill(-processHandle.pid, 0)).toThrow();
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovered");
+  });
+
+  it("recovers a complete stale identity after its matching process group already exited", async () => {
+    if (process.platform === "win32") return;
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date("2026-01-01T00:00:00.000Z");
+    const stale = repo.claimNext({ engine: "fake", leaseMs: 1, now: claimedAt })!;
+    const fixture = new URL("./fixtures/fake-agent.mjs", import.meta.url).pathname;
+    const processHandle = startProcess({
+      command: process.execPath,
+      args: [fixture, "success"],
+      stdin: "finished before recovery",
+      signal: new AbortController().signal,
+      onProcessStarted: (identity) => {
+        repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, identity, claimedAt);
+      },
+    });
+    expect((await processHandle.result).status).toBe("completed");
+    expect(repo.listRuns(item.id)[0]).toMatchObject({
+      processId: processHandle.pid,
+      processGroupId: processHandle.pid,
+    });
+    expect(() => process.kill(-processHandle.pid, 0)).toThrow();
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{ status: "completed", output: "retried", exitCode: 0 }])],
+      runtimeDirectory: directory,
+      recoverProcess: (identity) => terminateOwnedProcessGroup(identity, { killGraceMs: 20 }),
+    });
+
+    expect(await worker.tick()).toBe(true);
+
+    expect(repo.listRuns(item.id)).toHaveLength(2);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.events(item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "run.recovered", data: expect.objectContaining({ process_recovery: "not_running" }) }),
+    ]));
+  });
+
+  it("finalizes persisted cancellation after restart when the recorded process already exited", async () => {
+    if (process.platform === "win32") return;
+    const directory = mkdtempSync(join(tmpdir(), "agentos-cancel-restart-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    let database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    let repo = new AgentRepository(database);
+    const item = enqueue(repo);
+    const claimedAt = new Date("2026-01-01T00:00:00.000Z");
+    const stale = repo.claimNext({ engine: "fake", leaseMs: 1, now: claimedAt })!;
+    const fixture = new URL("./fixtures/fake-agent.mjs", import.meta.url).pathname;
+    const processHandle = startProcess({
+      command: process.execPath,
+      args: [fixture, "success"],
+      stdin: "finished before cancellation recovery",
+      signal: new AbortController().signal,
+      onProcessStarted: (identity) => {
+        repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, identity, claimedAt);
+      },
+    });
+    expect((await processHandle.result).status).toBe("completed");
+    expect(repo.requestCancellation(item.id)).toBe(true);
+    database.close();
+
+    database = openDatabase(databasePath);
+    repo = new AgentRepository(database);
+    let adapterCalls = 0;
+    const worker = new Worker(repo, {
+      adapters: [{
+        name: "fake",
+        async start() {
+          adapterCalls += 1;
+          return { status: "completed", output: "must not launch" };
+        },
+      }],
+      runtimeDirectory: directory,
+      recoverProcess: (identity) => terminateOwnedProcessGroup(identity, { killGraceMs: 20 }),
+    });
+
+    expect(await worker.tick()).toBe(false);
+
+    expect(adapterCalls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repo.listRuns(item.id)[0]?.status).toBe("cancelled");
+    expect(database.prepare("SELECT retry_consumed FROM runs WHERE id = ?").get(stale.run.id)).toEqual({
+      retry_consumed: 0,
+    });
+    expect(repo.events(item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "run.recovered",
+        data: expect.objectContaining({ state: "cancelled", process_recovery: "not_running" }),
+      }),
+    ]));
+  });
+
+  it("persists and redacts scheduled worker failures", async () => {
+    const { repo, directory } = createStore();
+    const originalClaim = repo.claimNext.bind(repo);
+    repo.claimNext = () => {
+      throw new Error("Authorization: Bearer scheduler-secret");
+    };
+    cleanups.push(() => {
+      repo.claimNext = originalClaim;
+    });
+    const worker = new Worker(repo, { pollMs: 5, runtimeDirectory: directory });
+
+    worker.start();
+    const deadline = Date.now() + 1_000;
+    while (repo.listWorkerFailures().length === 0) {
+      if (Date.now() > deadline) throw new Error("Worker failure was not persisted");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await worker.stop();
+
+    expect(repo.listWorkerFailures()[0]).toMatchObject({
+      scope: "scheduled_tick",
+      errorSummary: "Authorization: [REDACTED]",
+    });
+    expect(JSON.stringify(repo.listWorkerFailures())).not.toContain("scheduler-secret");
+    expect(existsSync(join(directory, "runs"))).toBe(true);
+  });
+
+  it("persists and redacts heartbeat failures before fencing the attempt", async () => {
+    const { repo, directory } = createStore();
+    enqueue(repo);
+    const originalHeartbeat = repo.heartbeat.bind(repo);
+    repo.heartbeat = () => {
+      throw new Error("Authorization: Bearer heartbeat-secret");
+    };
+    cleanups.push(() => {
+      repo.heartbeat = originalHeartbeat;
+    });
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) => new Promise((resolve) => {
+        signal.addEventListener(
+          "abort",
+          () => resolve({ status: "cancelled", output: "" }),
+          { once: true },
+        );
+      }),
+    };
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      heartbeatMs: 5,
+      runtimeDirectory: directory,
+    });
+
+    await worker.tick();
+
+    expect(repo.listWorkerFailures()).toEqual([
+      expect.objectContaining({
+        scope: "heartbeat",
+        errorSummary: "Authorization: [REDACTED]",
+      }),
+    ]);
+  });
+
+  it("recovers an expired lease before claiming the retry", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    repo.claimNext({ engine: "fake", leaseMs: 1, now: new Date("2026-01-01T00:00:00.000Z") });
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{ status: "completed", output: "recovered", exitCode: 0 }])],
+    });
+
+    await worker.tick();
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovered");
+  });
+
+  it("does not persist a late result after the attempt loses its lease", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) =>
+        new Promise((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => resolve({ status: "completed", output: "late result", exitCode: 0 }),
+            { once: true },
+          );
+        }),
+    };
+    const worker = new Worker(repo, { adapters: [adapter], heartbeatMs: 10, leaseMs: 1_000 });
+    const tick = worker.tick();
+    while (repo.getWorkItem(item.id)?.state !== "running") {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    repo.recoverStaleRuns(new Date(Date.now() + 2_000));
+
+    await tick;
+    expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+    const finished = repo.events(item.id).filter((event) => event.type === "run.finished");
+    expect(finished).toEqual([]);
+  });
+
+  it("blocks an item requesting an unknown adapter without retrying", async () => {
+    const repo = createRepository();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Draft an update",
+      workflow: "general",
+      payload: {},
+      requested_engine: "unknown",
+    });
+    repo.transition(item.id, "ready");
+
+    const worker = new Worker(repo);
+    await worker.tick();
+    expect(repo.getWorkItem(item.id)?.state).toBe("blocked");
+  });
+
+  it("redacts failed output, errors, diagnostics, and exact environment secrets before persistence", async () => {
+    const original = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = "opaque-worker-secret";
+    cleanups.push(() => {
+      if (original === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = original;
+    });
+    const { repo, database } = createStore();
+    const item = enqueue(repo);
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{
+        status: "failed",
+        output: "Authorization: Bearer output-secret opaque-worker-secret",
+        error: "Authorization: Bearer error-secret opaque-worker-secret",
+        diagnostics: ["malformed Authorization: Bearer diagnostic-secret opaque-worker-secret"],
+        transient: false,
+        exitCode: 7,
+      }])],
+    });
+
+    await worker.tick();
+    const stored = database.prepare("SELECT output_text, error_summary FROM runs").get();
+    const visible = JSON.stringify(stored);
+    expect(visible).not.toContain("output-secret");
+    expect(visible).not.toContain("error-secret");
+    expect(visible).not.toContain("diagnostic-secret");
+    expect(visible).not.toContain("opaque-worker-secret");
+    expect(visible).toContain("malformed");
+    expect(visible).toContain("[REDACTED]");
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+  });
+
+  it("treats a finish-time lost lease as nonfatal and remains able to process the retry", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    let calls = 0;
+    const adapter: AgentAdapter = {
+      name: "fake",
+      async start() {
+        calls += 1;
+        if (calls === 1) {
+          repo.recoverStaleRuns(new Date(Date.now() + 61_000));
+          return { status: "completed", output: "late", exitCode: 0 };
+        }
+        return { status: "completed", output: "current", exitCode: 0 };
+      },
+    };
+    const worker = new Worker(repo, { adapters: [adapter] });
+
+    await expect(worker.tick()).resolves.toBe(true);
+    expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+    await expect(worker.tick()).resolves.toBe(true);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+  });
+});

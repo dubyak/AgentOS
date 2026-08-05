@@ -1,0 +1,21 @@
+import { describe, expect, it } from "vitest";
+
+import { parseIntakeEnvelope } from "../src/core/schema.js";
+
+const validSlack = {
+  source: "slack",
+  source_event_id: "1712345.000100",
+  title: "Draft the launch update",
+  workflow: "slack_task",
+  payload: { channel: "C123", text: "Draft the launch update" },
+};
+
+describe("parseIntakeEnvelope", () => {
+  it("parses a valid Slack envelope", () => {
+    expect(parseIntakeEnvelope(validSlack).source_event_id).toBe("1712345.000100");
+  });
+
+  it("rejects an empty source event identifier", () => {
+    expect(() => parseIntakeEnvelope({ ...validSlack, source_event_id: "" })).toThrow();
+  });
+});

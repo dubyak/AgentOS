@@ -1,0 +1,14 @@
+{
+  "source": "slack",
+  "source_event_id": "C0123456789:1712345.000100",
+  "title": "Draft the launch update",
+  "workflow": "slack_task",
+  "payload": {
+    "channel_id": "C0123456789",
+    "message_ts": "1712345.000100",
+    "sender_user_id": "U012EXAMPLE",
+    "text": "Will, please draft the launch update by Friday."
+  },
+  "source_url": "https://example.slack.com/archives/C0123456789/p1712345000100",
+  "classification": "internal"
+}

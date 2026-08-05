@@ -1,0 +1,253 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { constants, createReadStream, openSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { z } from "zod";
+
+import { workStateSchema } from "../core/schema.js";
+import type { AgentRepository } from "../db/repository.js";
+
+export interface ApiRouteOptions {
+  repository: AgentRepository;
+  worker?: { cancel(workItemId: string): Promise<boolean> };
+  secret: string;
+  csrfToken: string;
+  csrfTtlMs: number;
+  now: () => number;
+  allowedOrigins: readonly string[];
+  runtimeDirectory: string;
+}
+
+const mutationMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const decisionSchema = z.object({
+  payloadHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  decidedBy: z.string().trim().min(1).optional(),
+  decisionNote: z.string().trim().min(1).optional(),
+});
+
+function exactMatch(actual: string | undefined, expected: string): boolean {
+  if (actual === undefined) return false;
+  const actualBytes = Buffer.from(actual);
+  const expectedBytes = Buffer.from(expected);
+  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
+}
+
+function isLoopback(address: string): boolean {
+  return (
+    address === "::1" ||
+    address.startsWith("127.") ||
+    address.startsWith("::ffff:127.")
+  );
+}
+
+function originAllowed(request: FastifyRequest, allowedOrigins: readonly string[]): boolean {
+  const origin = request.headers.origin;
+  return origin !== undefined && allowedOrigins.includes(origin);
+}
+
+function browserBootstrapAllowed(
+  request: FastifyRequest,
+  allowedOrigins: readonly string[],
+): boolean {
+  if (request.headers["sec-fetch-site"] !== "same-origin") return false;
+  const referer = request.headers.referer;
+  if (referer === undefined) return false;
+  try {
+    return allowedOrigins.includes(new URL(referer).origin);
+  } catch {
+    return false;
+  }
+}
+
+export async function registerApiRoutes(
+  server: FastifyInstance,
+  options: ApiRouteOptions,
+): Promise<void> {
+  const allowedOrigins = [...options.allowedOrigins];
+  const csrfTokens = new Map<string, number>([
+    [options.csrfToken, options.now() + options.csrfTtlMs],
+  ]);
+
+  const issueCsrfToken = (): { csrfToken: string; expiresAt: number } => {
+    const currentTime = options.now();
+    for (const [token, expiresAt] of csrfTokens) {
+      if (expiresAt <= currentTime) csrfTokens.delete(token);
+    }
+    const csrfToken = randomBytes(32).toString("hex");
+    const expiresAt = currentTime + options.csrfTtlMs;
+    csrfTokens.set(csrfToken, expiresAt);
+    return { csrfToken, expiresAt };
+  };
+
+  const csrfAllowed = (actual: string | undefined): boolean => {
+    if (actual === undefined) return false;
+    const currentTime = options.now();
+    for (const [token, expiresAt] of csrfTokens) {
+      if (expiresAt <= currentTime) {
+        csrfTokens.delete(token);
+        continue;
+      }
+      if (exactMatch(actual, token)) return true;
+    }
+    return false;
+  };
+
+  server.addHook("onRequest", async (request, reply) => {
+    if (!isLoopback(request.ip)) {
+      await reply.code(403).send({ error: "Loopback access only" });
+      return;
+    }
+
+    if (request.method === "GET" && request.url.split("?", 1)[0] === "/api/health") return;
+    if (!exactMatch(request.headers.authorization, `Bearer ${options.secret}`)) {
+      await reply.code(401).send({ error: "Unauthorized" });
+      return;
+    }
+    if (!mutationMethods.has(request.method)) return;
+    if (!originAllowed(request, allowedOrigins)) {
+      await reply.code(403).send({ error: "Origin not allowed" });
+      return;
+    }
+    const csrf = request.headers["x-agentos-csrf"];
+    if (typeof csrf !== "string" || !csrfAllowed(csrf)) {
+      await reply.code(403).send({ error: "Invalid or expired CSRF token" });
+    }
+  });
+
+  server.get<{ Querystring: { nonce?: string } }>("/api/health", async (request) => {
+    const { nonce } = z.object({ nonce: z.string().regex(/^[0-9a-f]{64}$/) }).parse(request.query);
+    return {
+      service: "agentos",
+      nonce,
+      proof: createHmac("sha256", options.secret).update(nonce).digest("hex"),
+    };
+  });
+
+  server.get("/api/bootstrap", async (request, reply) => {
+    if (
+      !originAllowed(request, allowedOrigins)
+      && !browserBootstrapAllowed(request, allowedOrigins)
+    ) {
+      return reply.code(403).send({ error: "Origin not allowed" });
+    }
+    return issueCsrfToken();
+  });
+
+  server.post("/api/work-items", async (request, reply) => {
+    const body = z.record(z.string(), z.unknown()).parse(request.body);
+    const existing = options.repository
+      .listWorkItems()
+      .find(
+        (item) =>
+          item.source === body.source && item.source_event_id === body.source_event_id,
+      );
+    const item = options.repository.ingest(body);
+    return reply.code(existing ? 200 : 201).send(item);
+  });
+
+  server.get("/api/work-items", async () => options.repository.listWorkItems());
+
+  server.get<{ Params: { id: string } }>("/api/work-items/:id", async (request, reply) => {
+    const item = options.repository.getWorkItem(request.params.id);
+    if (!item) return reply.code(404).send({ error: "Work item not found" });
+    const runs = options.repository.listRuns(item.id).map(({ attemptToken: _attemptToken, ...run }) => run);
+    return {
+      ...item,
+      runs,
+      reviews: options.repository.listReviews(item.id),
+      artifacts: options.repository.listArtifacts(item.id),
+    };
+  });
+
+  server.get<{ Params: { id: string } }>("/api/artifacts/:id", async (request, reply) => {
+    const artifact = options.repository.getArtifact(request.params.id);
+    if (!artifact?.runId) return reply.code(404).send({ error: "Artifact not found" });
+    try {
+      const runsRoot = resolve(options.runtimeDirectory, "runs");
+      const runDirectory = resolve(runsRoot, artifact.runId);
+      if (dirname(runDirectory) !== runsRoot) throw new Error("Invalid run directory");
+      const actualRunDirectory = realpathSync(runDirectory);
+      const artifactPath = realpathSync(artifact.path);
+      const containedPath = relative(actualRunDirectory, artifactPath);
+      if (
+        containedPath === ""
+        || containedPath === ".."
+        || containedPath.startsWith(`..${sep}`)
+        || isAbsolute(containedPath)
+        || !statSync(artifactPath).isFile()
+      ) {
+        throw new Error("Artifact escaped run directory");
+      }
+      const metadata = artifact.metadata;
+      const mediaType = metadata !== null
+        && typeof metadata === "object"
+        && !Array.isArray(metadata)
+        && typeof metadata.media_type === "string"
+        && /^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/.test(metadata.media_type)
+        ? metadata.media_type
+        : "application/octet-stream";
+      const filename = basename(artifactPath).replace(/["\\\r\n]/g, "_");
+      const descriptor = openSync(artifactPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      return reply
+        .type(mediaType)
+        .header("Content-Disposition", `inline; filename="${filename}"`)
+        .send(createReadStream(artifactPath, { fd: descriptor }));
+    } catch {
+      return reply.code(404).send({ error: "Artifact not found" });
+    }
+  });
+
+  server.get<{ Params: { id: string } }>(
+    "/api/work-items/:id/events",
+    async (request, reply) => {
+      if (!options.repository.getWorkItem(request.params.id)) {
+        return reply.code(404).send({ error: "Work item not found" });
+      }
+      return options.repository.events(request.params.id);
+    },
+  );
+
+  server.post<{ Params: { id: string } }>(
+    "/api/work-items/:id/transition",
+    async (request) => {
+      const body = z.object({ state: workStateSchema }).parse(request.body);
+      return options.repository.transition(request.params.id, body.state);
+    },
+  );
+
+  server.post<{ Params: { id: string } }>(
+    "/api/work-items/:id/cancel",
+    async (request) => {
+      const item = options.repository.getWorkItem(request.params.id);
+      if (!item) throw new Error(`Work item not found: ${request.params.id}`);
+      if (item.state !== "running") {
+        return options.repository.transition(item.id, "cancelled");
+      }
+      if (!(await options.worker?.cancel(item.id))) {
+        throw new Error("Running work item is not owned by this worker");
+      }
+      return options.repository.getWorkItem(item.id);
+    },
+  );
+
+  server.post<{ Params: { id: string } }>("/api/reviews/:id/approve", async (request) => {
+    const body = decisionSchema.parse(request.body ?? {});
+    return options.repository.approveReview(
+      request.params.id,
+      body.payloadHash,
+      body.decidedBy,
+      body.decisionNote,
+    );
+  });
+
+  server.post<{ Params: { id: string } }>("/api/reviews/:id/reject", async (request) => {
+    const body = decisionSchema.parse(request.body ?? {});
+    return options.repository.rejectReview(
+      request.params.id,
+      body.payloadHash,
+      body.decidedBy,
+      body.decisionNote,
+    );
+  });
+}

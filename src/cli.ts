@@ -1,0 +1,316 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer as createNetServer } from "node:net";
+import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+
+import {
+  CANONICAL_ORIGIN,
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  ensureRuntime,
+  runtimePaths,
+  type RuntimeConfig,
+} from "./config.js";
+import { openDatabase } from "./db/database.js";
+import { AgentRepository } from "./db/repository.js";
+import { runUntilSignalled } from "./main.js";
+import { claudeAuthenticationAvailable, claudeMissingCapabilities } from "./runner/claude-adapter.js";
+import { codexAuthenticationAvailable, codexCapabilityStatus } from "./runner/codex-adapter.js";
+import { runCapabilityProbe } from "./runner/process.js";
+
+interface CliIo {
+  stdout: Pick<NodeJS.WriteStream, "write">;
+  stderr: Pick<NodeJS.WriteStream, "write">;
+  readStdin(): Promise<string>;
+}
+
+interface DoctorCheck {
+  ok: boolean;
+  [key: string]: unknown;
+}
+
+function writeJson(io: CliIo, value: unknown): void {
+  io.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+async function readProcessStdin(): Promise<string> {
+  process.stdin.setEncoding("utf8");
+  let value = "";
+  for await (const chunk of process.stdin) value += chunk;
+  return value;
+}
+
+function requireArgument(value: string | undefined, usage: string): string {
+  if (!value) throw new Error(`Usage: ${usage}`);
+  return value;
+}
+
+function withRepository<T>(operation: (repository: AgentRepository, config: RuntimeConfig) => T): T {
+  const config = ensureRuntime();
+  const database = openDatabase(config.databasePath);
+  try {
+    return operation(new AgentRepository(database, { sensitiveValues: [config.secret] }), config);
+  } finally {
+    database.close();
+  }
+}
+
+function databaseCheck(path: string): DoctorCheck {
+  if (!existsSync(path)) return { ok: false, path, error: "Database does not exist" };
+  let database: DatabaseSync | undefined;
+  try {
+    database = new DatabaseSync(path, { readOnly: true });
+    database.prepare("SELECT 1 AS value").get();
+    return { ok: true, path };
+  } catch (error) {
+    return { ok: false, path, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    database?.close();
+  }
+}
+
+function secretCheck(path: string): DoctorCheck {
+  if (!existsSync(path)) return { ok: false, path, error: "Install secret does not exist" };
+  try {
+    const stat = statSync(path);
+    const mode = stat.mode & 0o777;
+    return mode === 0o600 && stat.size > 0
+      ? { ok: true, path, mode: "0600" }
+      : { ok: false, path, mode: mode.toString(8).padStart(4, "0"), error: "Unsafe secret permissions" };
+  } catch (error) {
+    return { ok: false, path, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function adapterAvailable(name: "codex" | "claude"): Promise<boolean> {
+  const result = await runCapabilityProbe({
+    command: name,
+    args: name === "codex" ? ["exec", "--help"] : ["--help"],
+    timeoutMs: 5_000,
+  });
+  if (result.status !== "completed") return false;
+  const capabilities = `${result.output}\n${result.error}`;
+  return name === "codex"
+    ? codexCapabilityStatus(capabilities).missing.length === 0 && codexAuthenticationAvailable()
+    : claudeMissingCapabilities(capabilities).length === 0 && claudeAuthenticationAvailable();
+}
+
+async function probeAgentOS(secret: string | undefined): Promise<boolean> {
+  if (!secret) return false;
+  try {
+    const nonce = randomBytes(32).toString("hex");
+    const response = await fetch(`${CANONICAL_ORIGIN}/api/health?nonce=${nonce}`, {
+      signal: AbortSignal.timeout(1_000),
+    });
+    if (!response.ok) return false;
+    const body = (await response.json()) as {
+      service?: unknown;
+      nonce?: unknown;
+      proof?: unknown;
+    };
+    if (
+      body.service !== "agentos"
+      || body.nonce !== nonce
+      || typeof body.proof !== "string"
+      || !/^[0-9a-f]{64}$/.test(body.proof)
+    ) {
+      return false;
+    }
+    const actual = Buffer.from(body.proof, "hex");
+    const expected = createHmac("sha256", secret).update(nonce).digest();
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+async function portCheck(
+  host: string,
+  port: number,
+  secret: string | undefined,
+): Promise<DoctorCheck> {
+  return new Promise((resolve) => {
+    const server = createNetServer();
+    server.once("error", async (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EADDRINUSE") {
+        resolve({ ok: false, host, port, error: error.message });
+        return;
+      }
+      const agentos = await probeAgentOS(secret);
+      resolve(agentos
+        ? { ok: true, host, port, available: false, agentos: true }
+        : {
+            ok: false,
+            host,
+            port,
+            available: false,
+            agentos: false,
+            error: "Port is occupied by a process that is not AgentOS",
+          });
+    });
+    server.listen({ host, port, exclusive: true }, () => {
+      server.close(() => resolve({ ok: true, host, port, available: true, agentos: false }));
+    });
+  });
+}
+
+function requiredAdapters(): string[] {
+  const configured = process.env.AGENTOS_REQUIRED_ADAPTERS ?? "codex";
+  const names = configured.split(",").map((name) => name.trim()).filter(Boolean);
+  return [...new Set(names.length > 0 ? names : ["codex"])].sort();
+}
+
+async function doctor(io: CliIo): Promise<number> {
+  const paths = runtimePaths();
+  const database = databaseCheck(paths.databasePath);
+  const secret = secretCheck(paths.secretPath);
+  let installSecret: string | undefined;
+  if (secret.ok) {
+    try {
+      installSecret = readFileSync(paths.secretPath, "utf8");
+    } catch {}
+  }
+  const port = await portCheck(DEFAULT_HOST, DEFAULT_PORT, installSecret);
+  const [codexAvailable, claudeAvailable] = await Promise.all([
+    adapterAvailable("codex"),
+    adapterAvailable("claude"),
+  ]);
+  const availableAdapters: Record<string, boolean> = {
+    fake: true,
+    codex: codexAvailable,
+    claude: claudeAvailable,
+  };
+  const required = requiredAdapters();
+  const missing = required.filter((name) => availableAdapters[name] !== true);
+  const adapters = {
+    ok: missing.length === 0,
+    required,
+    missing,
+    ...availableAdapters,
+  };
+  const result = { database, secret, port, adapters };
+  writeJson(io, result);
+  return database.ok && secret.ok && port.ok && adapters.ok ? 0 : 1;
+}
+
+async function cancelViaApi(workItemId: string, secret: string): Promise<unknown> {
+  const bootstrap = await fetch(`${CANONICAL_ORIGIN}/api/bootstrap`, {
+    headers: {
+      authorization: `Bearer ${secret}`,
+      origin: CANONICAL_ORIGIN,
+    },
+  });
+  if (!bootstrap.ok) throw new Error(`AgentOS bootstrap failed with HTTP ${bootstrap.status}`);
+  const bootstrapBody = (await bootstrap.json()) as { csrfToken?: unknown };
+  if (typeof bootstrapBody.csrfToken !== "string") {
+    throw new Error("AgentOS bootstrap returned an invalid CSRF token");
+  }
+
+  const response = await fetch(`${CANONICAL_ORIGIN}/api/work-items/${workItemId}/cancel`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${secret}`,
+      origin: CANONICAL_ORIGIN,
+      "x-agentos-csrf": bootstrapBody.csrfToken,
+    },
+  });
+  const body = (await response.json()) as { error?: unknown };
+  if (!response.ok) {
+    throw new Error(typeof body.error === "string" ? body.error : `AgentOS returned HTTP ${response.status}`);
+  }
+  return body;
+}
+
+export async function runCli(
+  argv: readonly string[],
+  io: CliIo = { stdout: process.stdout, stderr: process.stderr, readStdin: readProcessStdin },
+): Promise<number> {
+  const [command, ...args] = argv;
+  switch (command) {
+    case "start":
+      await runUntilSignalled({ logger: true });
+      return 0;
+    case "ingest": {
+      if (args[0] !== "--json" || args[1] !== "-" || args.length !== 2) {
+        throw new Error("Usage: agentos ingest --json -");
+      }
+      const input = JSON.parse(await io.readStdin()) as unknown;
+      const item = withRepository((repository) => repository.ingest(input));
+      io.stdout.write(`${item.id}\n`);
+      return 0;
+    }
+    case "list":
+      writeJson(io, withRepository((repository) => repository.listWorkItems()));
+      return 0;
+    case "show": {
+      const id = requireArgument(args[0], "agentos show <id>");
+      const item = withRepository((repository) => {
+        const workItem = repository.getWorkItem(id);
+        if (!workItem) return undefined;
+        const runs = repository
+          .listRuns(id)
+          .map(({ attemptToken: _attemptToken, ...run }) => run);
+        return {
+          ...workItem,
+          runs,
+          reviews: repository.listReviews(id),
+          artifacts: repository.listArtifacts(id),
+          events: repository.events(id),
+        };
+      });
+      if (!item) throw new Error(`Work item not found: ${id}`);
+      writeJson(io, item);
+      return 0;
+    }
+    case "ready": {
+      const id = requireArgument(args[0], "agentos ready <id>");
+      writeJson(io, withRepository((repository) => repository.transition(id, "ready")));
+      return 0;
+    }
+    case "approve": {
+      const id = requireArgument(args[0], "agentos approve <review-id> <payload-hash>");
+      const payloadHash = requireArgument(args[1], "agentos approve <review-id> <payload-hash>");
+      writeJson(io, withRepository((repository) => (
+        repository.approveReview(id, payloadHash, "local-user")
+      )));
+      return 0;
+    }
+    case "reject": {
+      const id = requireArgument(args[0], "agentos reject <review-id> <payload-hash>");
+      const payloadHash = requireArgument(args[1], "agentos reject <review-id> <payload-hash>");
+      writeJson(io, withRepository((repository) => (
+        repository.rejectReview(id, payloadHash, "local-user")
+      )));
+      return 0;
+    }
+    case "cancel": {
+      const id = requireArgument(args[0], "agentos cancel <id>");
+      const config = ensureRuntime();
+      writeJson(io, await cancelViaApi(id, config.secret));
+      return 0;
+    }
+    case "doctor":
+      return doctor(io);
+    default:
+      io.stderr.write(
+        "Usage: agentos <start|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
+      );
+      return 1;
+  }
+}
+
+function isEntrypoint(): boolean {
+  return process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url;
+}
+
+if (isEntrypoint()) {
+  runCli(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 1;
+    });
+}

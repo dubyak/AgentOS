@@ -1,0 +1,23 @@
+{
+  "type": "module",
+  "scripts": {
+    "browser:install": "playwright install chromium",
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/main.ts",
+    "pretest": "npm run browser:install",
+    "start": "./scripts/agentos start",
+    "test": "vitest run --no-file-parallelism"
+  },
+  "dependencies": {
+    "@fastify/static": "10.1.2",
+    "fastify": "5.11.2",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "playwright": "1.58.0",
+    "tsx": "4.23.6",
+    "typescript": "7.0.2",
+    "vitest": "4.1.10"
+  }
+}
