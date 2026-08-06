@@ -436,8 +436,6 @@ describe("local API", () => {
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
-    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "passed");
-    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "review", "waiting_for_human");
     repository.finishRun(claim.run.id, claim.run.attemptToken, {
       state: "needs_review",
       output: "Persisted launch draft",

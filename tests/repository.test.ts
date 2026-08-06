@@ -115,6 +115,25 @@ describe("AgentRepository", () => {
     }]);
   });
 
+  it("rolls back a general claim when the stored workflow version has a different hash", () => {
+    const { database, repository } = createRepositoryFixture();
+    database.prepare(`
+      INSERT INTO workflow_versions (
+        workflow_id, version, definition_json, definition_hash, created_at
+      ) VALUES ('general', '1.0.0', '{}', ?, '2026-08-06T12:00:00.000Z')
+    `).run(`sha256:${"0".repeat(64)}`);
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "hash-mismatch" });
+    repository.transition(item.id, "ready");
+
+    expect(() => repository.claimNext({ engine: "fake" })).toThrow(
+      "Workflow definition hash mismatch: general@1.0.0",
+    );
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("ready");
+    expect(repository.listRuns(item.id)).toEqual([]);
+    expect(database.prepare("SELECT * FROM run_stages").all()).toEqual([]);
+  });
+
   it("enforces ordered stage transitions and redacts persisted stage results", () => {
     const { repository } = createSensitiveRepositoryFixture();
     const item = repository.ingest({ ...generalEnvelope, source_event_id: "ordered-stages" });
@@ -168,6 +187,26 @@ describe("AgentRepository", () => {
     ]);
   });
 
+  it("rejects worker stage writes after cancellation begins", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "cancelled-stage-owner" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    expect(repository.requestCancellation(item.id)).toBe(true);
+
+    expect(() => repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      "prepare",
+      "running",
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual([
+      "pending",
+      "pending",
+      "pending",
+    ]);
+  });
+
   it("settles the associated human stage inside approval and rejection transactions", () => {
     for (const decision of ["approved", "rejected"] as const) {
       const repository = createRepository();
@@ -180,14 +219,6 @@ describe("AgentRepository", () => {
       repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
       repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
       repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
-      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "passed");
-      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "review", "waiting_for_human");
-      expect(() => repository.transitionRunStage(
-        claim.run.id,
-        claim.run.attemptToken,
-        "review",
-        decision === "approved" ? "passed" : "failed",
-      )).toThrow("Human gate must be resolved through a review decision");
       const payload = { output: "draft", exit_code: 0 };
       repository.finishRun(claim.run.id, claim.run.attemptToken, {
         state: "needs_review",
@@ -197,6 +228,12 @@ describe("AgentRepository", () => {
           payloadHash: repository.reviewPayloadHash(payload),
         },
       });
+      expect(() => repository.transitionRunStage(
+        claim.run.id,
+        claim.run.attemptToken,
+        "review",
+        decision === "approved" ? "passed" : "failed",
+      )).toThrow(RunAttemptNotActiveError);
       const review = repository.listReviews(item.id)[0]!;
 
       if (decision === "approved") repository.approveReview(review.id, review.payloadHash);
@@ -665,9 +702,9 @@ describe("AgentRepository", () => {
     expect(processSignalled).toBe(false);
   });
 
-  it("preserves cancellation when a fenced recovery finalizes", () => {
+  it("settles a pending general workflow when fenced recovery preserves cancellation", () => {
     const repository = createRepository();
-    const item = repository.ingest({ ...slackEnvelope, source_event_id: "cancelled-recovery-claim" });
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "cancelled-recovery-claim" });
     repository.transition(item.id, "ready");
     const claimedAt = new Date("2026-08-04T12:00:00.000Z");
     repository.claimNext({ engine: "codex", leaseMs: 1_000, now: claimedAt });
@@ -688,6 +725,11 @@ describe("AgentRepository", () => {
       status: "cancelled",
       attemptToken: recoveryClaim.recoveryToken,
     });
+    expect(repository.listRunStages(stale.id).map(({ stageKey, status }) => ({ stageKey, status }))).toEqual([
+      { stageKey: "prepare", status: "cancelled" },
+      { stageKey: "execute", status: "skipped" },
+      { stageKey: "review", status: "skipped" },
+    ]);
   });
 
   it("preserves cancellation when an expired recovery claim is taken over", () => {

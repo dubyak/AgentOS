@@ -267,6 +267,14 @@ describe("Worker", () => {
 
     expect(repo.getWorkItem(item.id)?.state).toBe("ready");
     expect(repo.events(item.id).map((event) => event.type)).toContain("run.interrupted");
+    expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "execute", status: "failed" },
+      { stageKey: "review", status: "skipped" },
+    ]);
 
     const restarted = new Worker(repo, {
       adapters: [new StubAdapter([
@@ -350,6 +358,35 @@ describe("Worker", () => {
     expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
     expect(repo.listArtifacts(item.id)).toEqual([]);
     expect(existsSync(join(directory, "runs", run.id, "final.txt"))).toBe(false);
+  });
+
+  it("atomically lets cancellation at the finalization boundary override completed stages", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const originalFinishRun = repo.finishRun.bind(repo);
+    repo.finishRun = (runId, attemptToken, input) => {
+      repo.requestCancellation(item.id);
+      return originalFinishRun(runId, attemptToken, input);
+    };
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{
+        status: "completed",
+        output: "completion that lost the cancellation race",
+        exitCode: 0,
+      }])],
+      runtimeDirectory: directory,
+    });
+
+    await worker.tick();
+
+    const run = repo.listRuns(item.id)[0]!;
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(run.status).toBe("cancelled");
+    expect(repo.listRunStages(run.id).map(({ stageKey, status }) => ({ stageKey, status }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "execute", status: "cancelled" },
+      { stageKey: "review", status: "skipped" },
+    ]);
   });
 
   it("persists process ownership reported by an adapter before accepting its result", async () => {

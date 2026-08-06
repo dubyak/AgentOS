@@ -301,8 +301,6 @@ describe("CLI", () => {
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
-    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "passed");
-    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "review", "waiting_for_human");
     const reviewPayload = { output: "Persisted CLI output", exit_code: 0 };
     repository.finishRun(claim.run.id, claim.run.attemptToken, {
       state: "needs_review",

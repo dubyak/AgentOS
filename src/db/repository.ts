@@ -430,6 +430,7 @@ export class AgentRepository {
     return transaction(this.database, () => {
       const timestamp = now.toISOString();
       const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (run.status === "cancelling") throw new RunAttemptNotActiveError();
       const row = this.database
         .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = ?")
         .get(runId, stageKey);
@@ -817,6 +818,14 @@ export class AgentRepository {
             ? "cancelled"
             : "failed";
 
+      if (effectiveResult.state === "needs_review") {
+        this.settleRunStages(run, "review", now, { output, errorSummary });
+      } else if (effectiveResult.state === "cancelled") {
+        this.settleRunStages(run, "cancelled", now, { output, errorSummary });
+      } else if (runStatus === "failed") {
+        this.settleRunStages(run, "failed", now, { output, errorSummary });
+      }
+
       this.database
         .prepare(`
           UPDATE runs
@@ -984,6 +993,12 @@ export class AgentRepository {
         : userCancelled
           ? "Cancellation recovered after worker exit"
           : "Worker lease expired";
+      this.settleRunStages(
+        run,
+        userCancelled ? "cancelled" : "failed",
+        timestamp,
+        { errorSummary },
+      );
       this.database
         .prepare(`
           UPDATE runs
@@ -1027,6 +1042,15 @@ export class AgentRepository {
       const now = new Date().toISOString();
       const cancelled = run.status === "cancelling";
       const nextState: WorkState = cancelled ? "cancelled" : "ready";
+      const errorSummary = cancelled
+        ? "Cancellation requested"
+        : "Worker stopped before completion";
+      this.settleRunStages(
+        run,
+        cancelled ? "cancelled" : "failed",
+        now,
+        { errorSummary },
+      );
       this.database
         .prepare(`
           UPDATE runs
@@ -1037,7 +1061,7 @@ export class AgentRepository {
         .run(
           cancelled ? "cancelled" : "failed",
           now,
-          cancelled ? "Cancellation requested" : "Worker stopped before completion",
+          errorSummary,
           now,
           run.id,
           run.attemptToken,
@@ -1292,6 +1316,79 @@ export class AgentRepository {
     if (!stored || value(stored, "definition_hash") !== definitionHash) {
       throw new Error(`Workflow definition hash mismatch: ${definition.id}@${definition.version}`);
     }
+  }
+
+  private settleRunStages(
+    run: RunRecord,
+    outcome: "review" | "failed" | "cancelled",
+    timestamp: string,
+    result: RunStageResult = {},
+  ): void {
+    const stages = this.listRunStages(run.id);
+    if (stages.length === 0) return;
+
+    if (outcome === "review") {
+      const execute = stages.find((stage) => stage.stageKey === "execute");
+      const review = stages.find((stage) => stage.stageKey === "review");
+      if (!execute || execute.status !== "running" || !review || review.status !== "pending") {
+        throw new Error("Review-bound run has invalid stage state");
+      }
+      this.updateSettledStage(run, execute, "passed", timestamp, result);
+      this.updateSettledStage(run, review, "waiting_for_human", timestamp);
+      return;
+    }
+
+    const firstNonterminal = stages.findIndex((stage) => (
+      stage.status === "pending"
+      || stage.status === "running"
+      || stage.status === "waiting_for_human"
+      || stage.status === "retrying"
+    ));
+    if (firstNonterminal < 0) return;
+    this.updateSettledStage(run, stages[firstNonterminal]!, outcome, timestamp, result);
+    for (const stage of stages.slice(firstNonterminal + 1)) {
+      if (stage.status === "pending") {
+        this.updateSettledStage(run, stage, "skipped", timestamp);
+      }
+    }
+  }
+
+  private updateSettledStage(
+    run: RunRecord,
+    stage: RunStageRecord,
+    status: "waiting_for_human" | "passed" | "failed" | "skipped" | "cancelled",
+    timestamp: string,
+    result: RunStageResult = {},
+  ): void {
+    const output = result.output === undefined ? undefined : String(this.redact(result.output));
+    const errorSummary = result.errorSummary === undefined
+      ? undefined
+      : String(this.redact(result.errorSummary));
+    const starts = status === "waiting_for_human";
+    const ends = status !== "waiting_for_human";
+    this.database.prepare(`
+      UPDATE run_stages
+      SET status = ?,
+          started_at = CASE WHEN ? = 1 THEN COALESCE(started_at, ?) ELSE started_at END,
+          ended_at = CASE WHEN ? = 1 THEN ? ELSE ended_at END,
+          output_text = COALESCE(?, output_text),
+          error_summary = COALESCE(?, error_summary)
+      WHERE id = ?
+    `).run(
+      status,
+      starts ? 1 : 0,
+      timestamp,
+      ends ? 1 : 0,
+      timestamp,
+      output ?? null,
+      errorSummary ?? null,
+      stage.id,
+    );
+    this.appendEvent(run.workItemId, run.id, "stage.transitioned", {
+      stage_key: stage.stageKey,
+      from: stage.status,
+      to: status,
+    }, timestamp);
   }
 
   private requireWorkItem(id: string): WorkItem {

@@ -134,6 +134,46 @@ describe("SQLite repository coordination", () => {
     }
   });
 
+  it("preserves populated migration-2 data while concurrent startup applies migration 3", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-upgrade-"));
+    const path = join(directory, "agentos.sqlite");
+
+    try {
+      const migration2Database = openDatabase(path);
+      const migration2Repository = new AgentRepository(migration2Database);
+      const item = migration2Repository.ingest(slackEnvelope);
+      migration2Repository.transition(item.id, "ready");
+      const claim = migration2Repository.claimNext({ engine: "codex" })!;
+      migration2Database.exec(`
+        DROP TABLE run_stages;
+        DROP TABLE workflow_versions;
+        ALTER TABLE runs DROP COLUMN workflow_version;
+        ALTER TABLE runs DROP COLUMN workflow_id;
+        DELETE FROM schema_migrations WHERE version = 3;
+      `);
+      migration2Database.close();
+
+      const results = await runContenders(path, "open");
+      expect(results.map((result) => result.opened)).toEqual([true, true]);
+
+      const verificationDatabase = openDatabase(path);
+      const verificationRepository = new AgentRepository(verificationDatabase);
+      expect(verificationDatabase.prepare("SELECT version FROM schema_migrations").all()).toEqual([
+        { version: 1 },
+        { version: 2 },
+        { version: 3 },
+      ]);
+      expect(verificationRepository.getWorkItem(item.id)).toMatchObject({ state: "running" });
+      expect(verificationRepository.listRuns(item.id)).toEqual([
+        expect.objectContaining({ id: claim.run.id, workflowId: undefined, workflowVersion: undefined }),
+      ]);
+      expect(verificationRepository.listRunStages(claim.run.id)).toEqual([]);
+      verificationDatabase.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("deduplicates ingestion and grants one claim under concurrent writers", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-concurrency-"));
     const path = join(directory, "agentos.sqlite");

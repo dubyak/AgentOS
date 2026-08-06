@@ -504,46 +504,6 @@ export class Worker {
         ?? (articleResult === undefined
           ? finishInput(this.repository, claim, result!, this.maxOutputBytes)
           : articleFinishInput(this.repository, articleResult, this.maxOutputBytes));
-      if (claim.workItem.workflow === "general") {
-        try {
-          const runStatus = this.repository
-            .listRuns(claim.workItem.id)
-            .find((run) => run.id === claim.run.id)?.status;
-          const resultStatus = runStatus === "cancelling" ? "cancelled" : result!.status;
-          if (resultStatus === "completed") {
-            this.repository.transitionRunStage(
-              claim.run.id,
-              claim.run.attemptToken,
-              "execute",
-              "passed",
-              { output: result?.output },
-            );
-            this.repository.transitionRunStage(
-              claim.run.id,
-              claim.run.attemptToken,
-              "review",
-              "waiting_for_human",
-            );
-          } else {
-            this.repository.transitionRunStage(
-              claim.run.id,
-              claim.run.attemptToken,
-              "execute",
-              resultStatus === "cancelled" ? "cancelled" : "failed",
-              { output: result?.output, errorSummary: result?.error },
-            );
-            this.repository.transitionRunStage(
-              claim.run.id,
-              claim.run.attemptToken,
-              "review",
-              "skipped",
-            );
-          }
-        } catch (error) {
-          if (error instanceof RunAttemptNotActiveError) return true;
-          throw error;
-        }
-      }
       let artifactPath: string | undefined;
       if (claim.workItem.workflow !== "article" && result?.status === "completed") {
         artifactPath = join(runDirectory, "final.txt");
