@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { execFile } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer as createNetServer } from "node:net";
 import { homedir } from "node:os";
@@ -27,11 +28,41 @@ import {
 } from "./runner/codex-adapter.js";
 import { runCapabilityProbe } from "./runner/process.js";
 
-interface CliIo {
+export interface CliIo {
   stdout: Pick<NodeJS.WriteStream, "write">;
   stderr: Pick<NodeJS.WriteStream, "write">;
   readStdin(): Promise<string>;
 }
+
+export interface CliDependencies {
+  fetch: typeof fetch;
+  openUrl(url: string): Promise<void>;
+  runtime(): RuntimeConfig;
+}
+
+export function platformOpenCommand(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[] } {
+  if (platform === "darwin") return { command: "open", args: [url] };
+  if (platform === "win32") {
+    return { command: "rundll32", args: ["url.dll,FileProtocolHandler", url] };
+  }
+  return { command: "xdg-open", args: [url] };
+}
+
+async function openUrl(url: string): Promise<void> {
+  const { command, args } = platformOpenCommand(url);
+  await new Promise<void>((resolve, reject) => {
+    execFile(command, args, (error) => error ? reject(error) : resolve());
+  });
+}
+
+const defaultCliDependencies: CliDependencies = {
+  fetch: globalThis.fetch,
+  openUrl,
+  runtime: ensureRuntime,
+};
 
 interface DoctorCheck {
   ok: boolean;
@@ -292,12 +323,37 @@ async function cancelViaApi(workItemId: string, secret: string): Promise<unknown
   return body;
 }
 
+async function openAgentOS(secret: string, dependencies: CliDependencies): Promise<void> {
+  let response: Response;
+  try {
+    response = await dependencies.fetch(`${CANONICAL_ORIGIN}/api/session/pairings`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${secret}` },
+      signal: AbortSignal.timeout(1_000),
+    });
+  } catch (error) {
+    throw new Error("AgentOS pairing request failed", { cause: error });
+  }
+  if (!response.ok) throw new Error(`AgentOS pairing request failed with HTTP ${response.status}`);
+  const body = (await response.json()) as { pairingToken?: unknown };
+  if (typeof body.pairingToken !== "string" || !/^[0-9a-f]{64}$/.test(body.pairingToken)) {
+    throw new Error("AgentOS pairing response was invalid");
+  }
+  await dependencies.openUrl(`${CANONICAL_ORIGIN}/#pair=${body.pairingToken}`);
+}
+
 export async function runCli(
   argv: readonly string[],
   io: CliIo = { stdout: process.stdout, stderr: process.stderr, readStdin: readProcessStdin },
+  dependencies: CliDependencies = defaultCliDependencies,
 ): Promise<number> {
   const [command, ...args] = argv;
   switch (command) {
+    case "open": {
+      if (args.length !== 0) throw new Error("Usage: agentos open");
+      await openAgentOS(dependencies.runtime().secret, dependencies);
+      return 0;
+    }
     case "start":
       await runUntilSignalled({ logger: true });
       return 0;
@@ -377,7 +433,7 @@ export async function runCli(
       return doctor(io);
     default:
       io.stderr.write(
-        "Usage: agentos <start|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
+        "Usage: agentos <start|open|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
       );
       return 1;
   }

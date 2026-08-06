@@ -6,6 +6,7 @@ import { createServer as createNetServer, type Socket } from "node:net";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { platformOpenCommand, runCli as runCliDirect, type CliIo } from "../src/cli.js";
 import { ensureRuntime } from "../src/config.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
@@ -54,7 +55,85 @@ function runCliAsync(dataDirectory: string, args: string[], environment: NodeJS.
   });
 }
 
+function testIo() {
+  let stdout = "";
+  let stderr = "";
+  const io: CliIo = {
+    stdout: { write: ((value: string | Uint8Array) => {
+      stdout += value.toString();
+      return true;
+    }) as NodeJS.WriteStream["write"] },
+    stderr: { write: ((value: string | Uint8Array) => {
+      stderr += value.toString();
+      return true;
+    }) as NodeJS.WriteStream["write"] },
+    async readStdin() { return ""; },
+  };
+  return {
+    io,
+    output: () => ({ stdout, stderr }),
+  };
+}
+
 describe("CLI", () => {
+  it("opens a one-time pairing URL without putting the install secret in the URL", async () => {
+    const pairingToken = "b".repeat(64);
+    const installSecret = "cli-open-install-secret";
+    const opened: string[] = [];
+    let requestUrl = "";
+    let authorization = "";
+    const { io, output } = testIo();
+    const code = await runCliDirect(["open"], io, {
+      runtime: () => ({
+        runtimeDirectory: "/private/agentos",
+        databasePath: "/private/agentos/agentos.sqlite",
+        secretPath: "/private/agentos/install-secret",
+        secret: installSecret,
+      }),
+      fetch: async (input, init) => {
+        requestUrl = String(input);
+        authorization = new Headers(init?.headers).get("authorization") ?? "";
+        return new Response(JSON.stringify({ pairingToken, expiresAt: Date.now() + 60_000 }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      async openUrl(url) { opened.push(url); },
+    });
+    expect(code).toBe(0);
+    expect(requestUrl).toBe("http://127.0.0.1:4310/api/session/pairings");
+    expect(authorization).toBe(`Bearer ${installSecret}`);
+    expect(opened).toEqual([`http://127.0.0.1:4310/#pair=${pairingToken}`]);
+    expect(opened[0]).not.toContain(installSecret);
+    expect(output()).toEqual({ stdout: "", stderr: "" });
+  });
+
+  it("does not invoke the opener when the local pairing request fails", async () => {
+    let opened = false;
+    const { io } = testIo();
+    await expect(runCliDirect(["open"], io, {
+      runtime: () => ({
+        runtimeDirectory: "/private/agentos",
+        databasePath: "/private/agentos/agentos.sqlite",
+        secretPath: "/private/agentos/install-secret",
+        secret: "unavailable-secret",
+      }),
+      fetch: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:4310"); },
+      async openUrl() { opened = true; },
+    })).rejects.toThrow("AgentOS pairing request failed");
+    expect(opened).toBe(false);
+  });
+
+  it("constructs platform opener arguments with only the supplied URL", () => {
+    const url = `http://127.0.0.1:4310/#pair=${"c".repeat(64)}`;
+    expect(platformOpenCommand(url, "darwin")).toEqual({ command: "open", args: [url] });
+    expect(platformOpenCommand(url, "linux")).toEqual({ command: "xdg-open", args: [url] });
+    expect(platformOpenCommand(url, "win32")).toEqual({
+      command: "rundll32",
+      args: ["url.dll,FileProtocolHandler", url],
+    });
+  });
+
   it("captures duplicate articles from stdin into one work item", () => {
     const parent = mkdtempSync(join(tmpdir(), "agentos-cli-article-"));
     cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
