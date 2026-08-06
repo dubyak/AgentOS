@@ -54,6 +54,7 @@ async function waitForState(page: Page, id: string, state: string): Promise<void
   }).toBe(state);
   await page.reload();
   await page.waitForSelector(`.run-card[data-id="${id}"][data-state="${state}"]`, { timeout: 5_000 });
+  await expect(page.locator("#session-secret").inputValue()).resolves.toBe("");
 }
 
 describe("AgentOS end-to-end recovery", () => {
@@ -90,6 +91,8 @@ describe("AgentOS end-to-end recovery", () => {
     await page.reload();
     await page.waitForSelector(`.run-card[data-id="${slackId}"]`, { timeout: 5_000 });
     await page.waitForSelector(`.run-card[data-id="${meetingId}"]`, { timeout: 5_000 });
+    await expect(page.locator("#session-login-form").isHidden()).resolves.toBe(true);
+    await expect(page.locator("#session-secret").inputValue()).resolves.toBe("");
     await expect(page.locator(".run-card").count()).resolves.toBe(2);
 
     for (const id of [slackId, meetingId]) {
@@ -127,7 +130,6 @@ describe("AgentOS end-to-end recovery", () => {
       reviews.push(detail.reviews![0]!);
     }
 
-    await page.close();
     await running.close();
     running = undefined;
     running = await startAgentOS({
@@ -136,10 +138,11 @@ describe("AgentOS end-to-end recovery", () => {
       worker: { adapters: [new FakeAdapter()], pollMs: 10 },
     });
 
-    page = await browser.newPage();
-    await page.goto(origin);
+    await page.reload();
+    await expect(page.locator("#session-login-form").isVisible()).resolves.toBe(true);
+    await expect(page.locator("#board-status").textContent()).resolves.toContain("Unauthorized");
     await page.fill("#session-secret", installSecret);
-    await page.press("#session-secret", "Enter");
+    await page.locator("#session-login-form").evaluate((form: HTMLFormElement) => form.requestSubmit());
     await page.waitForSelector(`.run-card[data-id="${slackId}"]`);
 
     for (const [id, label] of [[slackId, "Approve agent.output"], [meetingId, "Reject"]] as const) {
