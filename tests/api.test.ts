@@ -27,7 +27,7 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-function createApi() {
+function createApi(options: { now?: () => number } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "agentos-api-"));
   const database = openDatabase(join(directory, "agentos.sqlite"));
   const repository = new AgentRepository(database);
@@ -36,6 +36,7 @@ function createApi() {
     runtimeDirectory: directory,
     secret: "install-secret",
     csrfToken: "csrf-token",
+    now: options.now,
     allowedOrigins: ["http://127.0.0.1:4310"],
   });
   cleanups.push(async () => {
@@ -44,6 +45,20 @@ function createApi() {
     rmSync(directory, { recursive: true, force: true });
   });
   return { database, repository, server, directory };
+}
+
+async function login(server: ReturnType<typeof buildServer>): Promise<string> {
+  const response = await server.inject({
+    method: "POST",
+    url: "/api/session/login",
+    headers: {
+      host: "127.0.0.1:4310",
+      origin: "http://127.0.0.1:4310",
+      authorization: "Bearer install-secret",
+    },
+  });
+  expect(response.statusCode).toBe(204);
+  return String(response.headers["set-cookie"]);
 }
 
 const mutationHeaders = {
@@ -59,6 +74,52 @@ const readHeaders = {
 };
 
 describe("local API", () => {
+  it("logs a same-origin browser in with an exact non-persistent host-only cookie", async () => {
+    const { server } = createApi();
+    const cookie = await login(server);
+    expect(cookie).toMatch(/^agentos_session=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Strict$/);
+    expect(cookie).not.toMatch(/Domain|Max-Age|Expires|Secure/i);
+    expect((await server.inject({
+      method: "GET",
+      url: "/api/work-items",
+      headers: { host: "127.0.0.1:4310", cookie },
+    })).statusCode).toBe(200);
+  });
+
+  it("sets no cookie for a wrong install secret or hostile Origin", async () => {
+    const { server } = createApi();
+    const wrongSecret = await server.inject({
+      method: "POST",
+      url: "/api/session/login",
+      headers: {
+        host: "127.0.0.1:4310",
+        origin: "http://127.0.0.1:4310",
+        authorization: "Bearer wrong-secret",
+      },
+    });
+    const hostileOrigin = await server.inject({
+      method: "POST",
+      url: "/api/session/login",
+      headers: {
+        host: "127.0.0.1:4310",
+        origin: "https://evil.example",
+        authorization: "Bearer install-secret",
+      },
+    });
+    expect(wrongSecret.statusCode).toBe(401);
+    expect(wrongSecret.headers["set-cookie"]).toBeUndefined();
+    expect(hostileOrigin.statusCode).toBe(403);
+    expect(hostileOrigin.headers["set-cookie"]).toBeUndefined();
+  });
+
+  it("keeps exact bearer authentication working after session support is enabled", async () => {
+    const { repository, server } = createApi();
+    repository.ingest(envelope);
+    const response = await server.inject({ method: "GET", url: "/api/work-items", headers: readHeaders });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toHaveLength(1);
+  });
+
   it("proves service identity with a nonce without requiring or returning the install secret", async () => {
     const { server } = createApi();
     const nonce = "a".repeat(64);

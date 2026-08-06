@@ -9,6 +9,7 @@ import type { AgentRepository } from "../db/repository.js";
 import { CANONICAL_ORIGIN } from "../config.js";
 import type { Worker } from "../runner/worker.js";
 import { registerApiRoutes } from "./routes.js";
+import { BrowserSessionRegistry } from "./session-auth.js";
 
 export interface ServerOptions {
   repository: AgentRepository;
@@ -23,6 +24,8 @@ export interface ServerOptions {
 }
 
 export function buildServer(options: ServerOptions): FastifyInstance {
+  const now = options.now ?? Date.now;
+  const sessions = new BrowserSessionRegistry(now);
   const csrfTtlMs = options.csrfTtlMs ?? 5 * 60_000;
   if (!Number.isInteger(csrfTtlMs) || csrfTtlMs < 1 || csrfTtlMs > 15 * 60_000) {
     throw new Error("CSRF TTL must be between 1 and 900000 milliseconds");
@@ -66,9 +69,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     secret: options.secret,
     csrfToken: options.csrfToken,
     csrfTtlMs,
-    now: options.now ?? Date.now,
+    now,
     allowedOrigins,
     runtimeDirectory: options.runtimeDirectory,
+    sessions,
   });
   return server;
 }

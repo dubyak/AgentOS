@@ -7,6 +7,11 @@ import { z } from "zod";
 
 import { workStateSchema } from "../core/schema.js";
 import type { AgentRepository } from "../db/repository.js";
+import {
+  BrowserSessionRegistry,
+  issueSessionCookie,
+  readSessionId,
+} from "./session-auth.js";
 
 export interface ApiRouteOptions {
   repository: AgentRepository;
@@ -17,7 +22,12 @@ export interface ApiRouteOptions {
   now: () => number;
   allowedOrigins: readonly string[];
   runtimeDirectory: string;
+  sessions: BrowserSessionRegistry;
 }
+
+type RequestAuthentication =
+  | { kind: "bearer" }
+  | { kind: "session"; sessionId: string };
 
 const mutationMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const decisionSchema = z.object({
@@ -93,17 +103,45 @@ export async function registerApiRoutes(
     return false;
   };
 
+  const authenticationByRequest = new WeakMap<FastifyRequest, RequestAuthentication>();
+
+  const authenticate = (request: FastifyRequest): RequestAuthentication | undefined => {
+    if (exactMatch(request.headers.authorization, `Bearer ${options.secret}`)) {
+      return { kind: "bearer" };
+    }
+    const sessionId = readSessionId(request.headers.cookie);
+    return options.sessions.hasSession(sessionId) && sessionId !== undefined
+      ? { kind: "session", sessionId }
+      : undefined;
+  };
+
   server.addHook("onRequest", async (request, reply) => {
     if (!isLoopback(request.ip)) {
       await reply.code(403).send({ error: "Loopback access only" });
       return;
     }
 
-    if (request.method === "GET" && request.url.split("?", 1)[0] === "/api/health") return;
-    if (!exactMatch(request.headers.authorization, `Bearer ${options.secret}`)) {
+    const path = request.url.split("?", 1)[0];
+    if (request.method === "GET" && path === "/api/health") return;
+
+    if (request.method === "POST" && path === "/api/session/login") {
+      if (!originAllowed(request, allowedOrigins)) {
+        await reply.code(403).send({ error: "Origin not allowed" });
+        return;
+      }
+      if (!exactMatch(request.headers.authorization, `Bearer ${options.secret}`)) {
+        await reply.code(401).send({ error: "Unauthorized" });
+      }
+      return;
+    }
+
+    const authentication = authenticate(request);
+    if (authentication === undefined) {
       await reply.code(401).send({ error: "Unauthorized" });
       return;
     }
+    authenticationByRequest.set(request, authentication);
+
     if (!mutationMethods.has(request.method)) return;
     if (!originAllowed(request, allowedOrigins)) {
       await reply.code(403).send({ error: "Origin not allowed" });
@@ -113,6 +151,11 @@ export async function registerApiRoutes(
     if (typeof csrf !== "string" || !csrfAllowed(csrf)) {
       await reply.code(403).send({ error: "Invalid or expired CSRF token" });
     }
+  });
+
+  server.post("/api/session/login", async (_request, reply) => {
+    const sessionId = options.sessions.issueSession();
+    return reply.header("Set-Cookie", issueSessionCookie(sessionId)).code(204).send();
   });
 
   server.get<{ Querystring: { nonce?: string } }>("/api/health", async (request) => {
