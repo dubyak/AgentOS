@@ -9,6 +9,7 @@ import { workStateSchema } from "../core/schema.js";
 import type { AgentRepository } from "../db/repository.js";
 import {
   BrowserSessionRegistry,
+  expireSessionCookie,
   issueSessionCookie,
   readSessionId,
 } from "./session-auth.js";
@@ -175,6 +176,15 @@ export async function registerApiRoutes(
       return reply.code(403).send({ error: "Origin not allowed" });
     }
     return issueCsrfToken();
+  });
+
+  server.post("/api/session/logout", async (request, reply) => {
+    const authentication = authenticationByRequest.get(request);
+    if (authentication?.kind !== "session") {
+      return reply.code(401).send({ error: "Browser session required" });
+    }
+    options.sessions.revokeSession(authentication.sessionId);
+    return reply.header("Set-Cookie", expireSessionCookie()).code(204).send();
   });
 
   server.post("/api/work-items", async (request, reply) => {

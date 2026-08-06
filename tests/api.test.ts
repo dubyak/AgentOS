@@ -120,6 +120,87 @@ describe("local API", () => {
     expect(response.json()).toHaveLength(1);
   });
 
+  it("enforces Origin and CSRF for cookie-authenticated mutations", async () => {
+    const { server } = createApi();
+    const cookie = await login(server);
+    const hostile = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: {
+        host: "127.0.0.1:4310",
+        cookie,
+        origin: "https://evil.example",
+        "x-agentos-csrf": "csrf-token",
+      },
+      payload: envelope,
+    });
+    const missingCsrf = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: { host: "127.0.0.1:4310", cookie, origin: "http://127.0.0.1:4310" },
+      payload: envelope,
+    });
+    const allowed = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: {
+        host: "127.0.0.1:4310",
+        cookie,
+        origin: "http://127.0.0.1:4310",
+        "x-agentos-csrf": "csrf-token",
+      },
+      payload: envelope,
+    });
+    expect(hostile.statusCode).toBe(403);
+    expect(missingCsrf.statusCode).toBe(403);
+    expect(allowed.statusCode).toBe(201);
+  });
+
+  it("logs out only a CSRF-authorized browser session and rejects its cookie immediately", async () => {
+    const { server } = createApi();
+    const cookie = await login(server);
+    const bootstrap = await server.inject({
+      method: "GET",
+      url: "/api/bootstrap",
+      headers: {
+        host: "127.0.0.1:4310",
+        cookie,
+        origin: "http://127.0.0.1:4310",
+      },
+    });
+    const csrfToken = bootstrap.json().csrfToken as string;
+    const logout = await server.inject({
+      method: "POST",
+      url: "/api/session/logout",
+      headers: {
+        host: "127.0.0.1:4310",
+        cookie,
+        origin: "http://127.0.0.1:4310",
+        "x-agentos-csrf": csrfToken,
+      },
+    });
+    expect(logout.statusCode).toBe(204);
+    expect(logout.headers["set-cookie"]).toBe(
+      "agentos_session=; Path=/; HttpOnly; SameSite=Strict; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    );
+    expect((await server.inject({
+      method: "GET",
+      url: "/api/work-items",
+      headers: { host: "127.0.0.1:4310", cookie },
+    })).statusCode).toBe(401);
+  });
+
+  it("does not accept a browser session in a separate server process registry", async () => {
+    const first = createApi();
+    const cookie = await login(first.server);
+    const restarted = createApi();
+    expect((await restarted.server.inject({
+      method: "GET",
+      url: "/api/work-items",
+      headers: { host: "127.0.0.1:4310", cookie },
+    })).statusCode).toBe(401);
+  });
+
   it("proves service identity with a nonce without requiring or returning the install secret", async () => {
     const { server } = createApi();
     const nonce = "a".repeat(64);
@@ -358,6 +439,37 @@ describe("local API", () => {
       url: "/api/artifacts/artifact-outside",
       headers: readHeaders,
     })).statusCode).toBe(404);
+  });
+
+  it("serves an authenticated artifact through the session cookie", async () => {
+    const { database, repository, server, directory } = createApi();
+    const item = repository.ingest(envelope);
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    const runDirectory = join(directory, "runs", claim.run.id);
+    mkdirSync(runDirectory, { recursive: true });
+    const artifactPath = join(runDirectory, "session.txt");
+    writeFileSync(artifactPath, "cookie artifact");
+    database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      "artifact-session",
+      item.id,
+      claim.run.id,
+      "agent.final_text",
+      artifactPath,
+      JSON.stringify({ media_type: "text/plain" }),
+      new Date().toISOString(),
+    );
+    const cookie = await login(server);
+    const response = await server.inject({
+      method: "GET",
+      url: "/api/artifacts/artifact-session",
+      headers: { host: "127.0.0.1:4310", cookie },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toBe("cookie artifact");
   });
 
   it("rejects mutations without the exact credentials or from a foreign origin", async () => {
