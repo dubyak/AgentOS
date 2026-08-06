@@ -64,6 +64,11 @@ describe("operational Kanban UI", () => {
     expect(response.body).toContain('<form id="new-work-form"');
     expect(response.body).toContain('<label for="work-title">');
     expect(response.body).toContain('<label for="work-source">');
+    expect(response.body).toContain('<form id="session-login-form"');
+    expect(response.body).toContain('id="session-username" name="username" type="text" autocomplete="username" value="agentos-local" readonly');
+    expect(response.body).toContain('id="session-secret" name="password" type="password" autocomplete="current-password"');
+    expect(response.body).toContain('id="session-logout"');
+    expect(response.body).not.toContain('autocomplete="off"');
     expect(response.body).not.toContain("runtime-secret-must-not-ship");
     expect(response.body).not.toContain("csrf-token");
   });

@@ -17,7 +17,7 @@ const state = {
   selectedId: undefined,
   csrfToken: undefined,
   csrfExpiresAt: undefined,
-  accessKey: undefined,
+  authenticated: false,
   queueFilter: "attention",
 };
 
@@ -27,6 +27,9 @@ const detailContent = document.querySelector("#detail-content");
 const detailTitle = document.querySelector("#detail-title");
 const detailState = document.querySelector("#detail-state");
 const drawerScrim = document.querySelector("#drawer-scrim");
+const connection = document.querySelector(".connection");
+const sessionLoginForm = document.querySelector("#session-login-form");
+const sessionLogout = document.querySelector("#session-logout");
 const sessionSecret = document.querySelector("#session-secret");
 const newWorkDialog = document.querySelector("#new-work-dialog");
 const workflowFilter = document.querySelector("#workflow-filter");
@@ -198,47 +201,29 @@ function setFilterOptions(select, values, allLabel) {
 }
 
 async function requestJson(url, options = {}) {
-  const secret = sessionSecret.value;
-  if (!secret) throw new Error("Enter the local access key to load AgentOS data");
   const response = await fetch(url, {
     ...options,
-    headers: {
-      "authorization": `Bearer ${secret}`,
-      ...(options.headers ?? {}),
-    },
+    credentials: "same-origin",
+    headers: { ...(options.headers ?? {}) },
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(typeof body.error === "string" ? body.error : `Request failed (${response.status})`);
     error.status = response.status;
+    if (response.status === 401) showLogin(error.message);
     throw error;
   }
   return body;
 }
 
-async function openArtifact(event) {
-  event.preventDefault();
-  const link = event.currentTarget;
-  const popup = window.open("about:blank", "_blank");
-  if (popup) popup.opener = null;
-  try {
-    const secret = sessionSecret.value;
-    if (!secret) throw new Error("Enter the local access key to open artifacts");
-    const response = await fetch(link.href, {
-      headers: { "authorization": `Bearer ${secret}` },
-    });
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}));
-      throw new Error(typeof body.error === "string" ? body.error : `Request failed (${response.status})`);
-    }
-    const artifactUrl = URL.createObjectURL(await response.blob());
-    if (popup) popup.location.replace(artifactUrl);
-    else window.location.assign(artifactUrl);
-    window.setTimeout(() => URL.revokeObjectURL(artifactUrl), 60_000);
-  } catch (error) {
-    popup?.close();
-    boardStatus.textContent = error instanceof Error ? error.message : "Unable to open artifact";
-  }
+function showLogin(message = "Enter the local access key to load work items") {
+  state.authenticated = false;
+  state.csrfToken = undefined;
+  state.csrfExpiresAt = undefined;
+  sessionLoginForm.hidden = false;
+  sessionLogout.hidden = true;
+  connection.open = true;
+  boardStatus.textContent = message;
 }
 
 async function bootstrapCsrf() {
@@ -251,11 +236,6 @@ async function bootstrapCsrf() {
 }
 
 async function mutation(url, body) {
-  const secret = sessionSecret.value;
-  if (!secret) {
-    sessionSecret.focus();
-    throw new Error("Enter the local mutation key to make changes");
-  }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (!state.csrfToken || !state.csrfExpiresAt || Date.now() >= state.csrfExpiresAt) {
       await bootstrapCsrf();
@@ -264,7 +244,6 @@ async function mutation(url, body) {
       return await requestJson(url, {
         method: "POST",
         headers: {
-          "authorization": `Bearer ${secret}`,
           "content-type": "application/json",
           "x-agentos-csrf": state.csrfToken,
         },
@@ -276,6 +255,7 @@ async function mutation(url, body) {
         state.csrfExpiresAt = undefined;
         continue;
       }
+      if (error?.status === 401) showLogin(error.message);
       throw error;
     }
   }
@@ -306,7 +286,7 @@ async function loadBoard() {
 }
 
 async function refreshVisibleData() {
-  if (document.visibilityState !== "visible" || !sessionSecret.value) return;
+  if (document.visibilityState !== "visible" || !state.authenticated) return;
   await loadBoard();
   const selectedId = state.selectedId;
   if (selectedId && !detailDrawer.hidden && state.selectedId === selectedId) {
@@ -444,7 +424,8 @@ function renderDetail(detail, events) {
       const link = document.createElement("a");
       link.href = artifact.href;
       link.textContent = label;
-      link.addEventListener("click", openArtifact);
+      link.target = "_blank";
+      link.rel = "noopener";
       entry.append(link);
     } else {
       entry.append(textElement("span", "", label));
@@ -576,35 +557,63 @@ document.querySelector(".queue-tabs").addEventListener("click", (event) => {
   renderBoard();
 });
 
-async function activateSession() {
+async function establishSession() {
+  await bootstrapCsrf();
+  state.authenticated = true;
+  sessionLoginForm.hidden = true;
+  sessionLogout.hidden = false;
+  connection.open = false;
+  await loadBoard();
+}
+
+async function submitLogin(event) {
+  event.preventDefault();
   const accessKey = sessionSecret.value;
-  if (!accessKey || state.accessKey === accessKey) return;
-  state.accessKey = accessKey;
-  state.csrfToken = undefined;
-  state.csrfExpiresAt = undefined;
   try {
-    await Promise.all([bootstrapCsrf(), loadBoard()]);
-    document.querySelector(".connection").open = false;
+    await requestJson("/api/session/login", {
+      method: "POST",
+      headers: { authorization: `Bearer ${accessKey}` },
+    });
+    sessionSecret.value = "";
+    await establishSession();
   } catch (error) {
-    if (state.accessKey === accessKey) state.accessKey = undefined;
-    throw error;
+    showLogin(error instanceof Error ? error.message : "AgentOS is unavailable");
   }
 }
 
-sessionSecret.addEventListener("change", () => {
-  void activateSession().catch((error) => {
-    boardStatus.textContent = error instanceof Error ? error.message : "AgentOS is unavailable";
+async function logout() {
+  try {
+    await mutation("/api/session/logout");
+  } finally {
+    showLogin();
+    sessionSecret.focus();
+  }
+}
+
+async function exchangePairingFromFragment() {
+  const pairingToken = new URLSearchParams(window.location.hash.slice(1)).get("pair");
+  if (pairingToken === null) return;
+  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+  await requestJson("/api/session/exchange", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pairingToken }),
   });
-});
-sessionSecret.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter") return;
-  event.preventDefault();
-  void activateSession().catch((error) => {
-    boardStatus.textContent = error instanceof Error ? error.message : "AgentOS is unavailable";
-  });
-});
+}
+
+async function startApplication() {
+  try {
+    await exchangePairingFromFragment();
+    await establishSession();
+  } catch (error) {
+    showLogin(error instanceof Error ? error.message : "AgentOS is unavailable");
+  }
+}
+
+sessionLoginForm.addEventListener("submit", (event) => void submitLogin(event));
+sessionLogout.addEventListener("click", () => void logout());
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") void refreshVisibleData();
 });
 setInterval(() => void refreshVisibleData(), REFRESH_INTERVAL_MS);
-boardStatus.textContent = "Enter the local access key to load work items";
+void startApplication();

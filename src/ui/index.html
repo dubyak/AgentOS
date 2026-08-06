@@ -23,13 +23,17 @@
           <span id="attention-count">0</span>
           <span>need attention</span>
         </p>
-        <details class="connection" open>
+        <details class="connection">
           <summary>Connection</summary>
-          <div class="session-key">
+          <form id="session-login-form" class="session-key" hidden>
+            <label for="session-username">Username</label>
+            <input id="session-username" name="username" type="text" autocomplete="username" value="agentos-local" readonly>
             <label for="session-secret">Local access key</label>
-            <input id="session-secret" name="session-secret" type="password" autocomplete="off" spellcheck="false">
-          </div>
+            <input id="session-secret" name="password" type="password" autocomplete="current-password" spellcheck="false" required>
+            <button class="primary-action" type="submit">Connect</button>
+          </form>
         </details>
+        <button class="secondary-action" id="session-logout" type="button" hidden>Log out</button>
         <button class="primary-action" id="open-new-work" type="button">New work</button>
       </div>
     </header>

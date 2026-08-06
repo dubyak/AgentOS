@@ -158,17 +158,25 @@ describe("operational Kanban browser", () => {
 
   it("renders cards and persisted operational detail, filters actions, and restores focus on Escape", async () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-    const apiRequests: string[] = [];
-    page.on("request", (request) => {
-      if (request.url().includes("/api/")) apiRequests.push(request.url());
-    });
     await page.goto(origin);
-    await page.waitForTimeout(100);
-    expect(apiRequests).toEqual([]);
-    await expect(page.locator("#board-status").textContent()).resolves.toContain("access key");
+    await page.waitForSelector("#session-login-form:visible");
+    await expect(page.locator("#session-username").inputValue()).resolves.toBe("agentos-local");
+    await page.fill("#session-secret", "wrong-secret");
+    await page.locator("#session-login-form").evaluate((form: HTMLFormElement) => form.requestSubmit());
+    await expect(page.locator("#session-login-form").isVisible()).resolves.toBe(true);
+    await expect(page.locator("#board-status").textContent()).resolves.toContain("Unauthorized");
+
     await page.fill("#session-secret", "browser-install-secret");
-    await page.press("#session-secret", "Enter");
+    await page.locator("#session-login-form").evaluate((form: HTMLFormElement) => form.requestSubmit());
     await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
+    await expect(page.locator("#session-secret").inputValue()).resolves.toBe("");
+    await expect(page.locator("#session-login-form").isHidden()).resolves.toBe(true);
+    await expect(page.locator("#session-logout").isVisible()).resolves.toBe(true);
+
+    await page.reload();
+    await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
+    await expect(page.locator("#session-login-form").isHidden()).resolves.toBe(true);
+    await expect(page.locator("#session-secret").inputValue()).resolves.toBe("");
 
     await expect(page.locator(".lane").count()).resolves.toBe(4);
     await expect(page.locator(`.queue-item[data-id="${reviewItemId}"]`).count()).resolves.toBe(1);
@@ -212,14 +220,15 @@ describe("operational Kanban browser", () => {
     await expect(page.locator(".review-status").textContent()).resolves.toBe("pending");
     await expect(page.locator(".artifact-list a").textContent()).resolves.toBe("Persisted browser output · markdown");
     await expect(page.locator(".artifact-list a").getAttribute("href")).resolves.toBe("/api/artifacts/artifact-browser");
-    const artifactResponse = page.waitForResponse((response) => (
+    const artifactResponse = page.context().waitForEvent("response", { predicate: (response) => (
       response.url() === `${origin}/api/artifacts/artifact-browser`
-    ));
+    ) });
     const artifactPopup = page.waitForEvent("popup");
     await page.locator(".artifact-list a").click();
     const openedArtifact = await artifactResponse;
     expect(openedArtifact.status()).toBe(200);
-    expect((await openedArtifact.request().allHeaders()).authorization).toBe("Bearer browser-install-secret");
+    expect((await openedArtifact.request().allHeaders()).authorization).toBeUndefined();
+    expect((await openedArtifact.request().allHeaders()).cookie).toContain("agentos_session=");
     const popup = await artifactPopup;
     await popup.waitForFunction(() => document.body.textContent?.includes("# Browser artifact opened"));
     await popup.close();
@@ -260,10 +269,29 @@ describe("operational Kanban browser", () => {
     await page.close();
   }, 20_000);
 
-  it("sends the live bearer, current CSRF token, and browser Origin for mutations", async () => {
+  it("removes a pairing fragment before exchange and logs out immediately", async () => {
+    const pairing = await server.inject({
+      method: "POST",
+      url: "/api/session/pairings",
+      headers: { host: new URL(origin).host, authorization: "Bearer browser-install-secret" },
+    });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.goto(`${origin}/#pair=${pairing.json().pairingToken}`);
+    await expect.poll(() => page.url()).toBe(`${origin}/`);
+    await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
+    await page.locator("#session-logout").click();
+    await page.waitForSelector("#session-login-form:visible");
+    const status = await page.evaluate(async () => (await fetch("/api/work-items")).status);
+    expect(status).toBe(401);
+    await page.close();
+  }, 20_000);
+
+  it("sends the session cookie, current CSRF token, and browser Origin for mutations", async () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     await page.goto(origin);
-    const bootstrapResponse = page.waitForResponse((response) => response.url() === `${origin}/api/bootstrap`);
+    const bootstrapResponse = page.waitForResponse((response) => (
+      response.url() === `${origin}/api/bootstrap` && response.status() === 200
+    ));
     await page.fill("#session-secret", "browser-install-secret");
     await page.press("#session-secret", "Enter");
     const bootstrap = await (await bootstrapResponse).json();
@@ -279,7 +307,8 @@ describe("operational Kanban browser", () => {
     const request = await mutationRequest;
     const headers = await request.allHeaders();
 
-    expect(headers.authorization).toBe("Bearer browser-install-secret");
+    expect(headers.authorization).toBeUndefined();
+    expect(headers.cookie).toContain("agentos_session=");
     expect(headers.origin).toBe(origin);
     expect(headers["x-agentos-csrf"]).toBe(bootstrap.csrfToken);
     expect(request.postDataJSON()).toEqual({

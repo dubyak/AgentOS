@@ -53,8 +53,6 @@ async function waitForState(page: Page, id: string, state: string): Promise<void
     return ((await response.json()) as { state?: unknown }).state;
   }).toBe(state);
   await page.reload();
-  await page.fill("#session-secret", installSecret);
-  await page.press("#session-secret", "Enter");
   await page.waitForSelector(`.run-card[data-id="${id}"][data-state="${state}"]`, { timeout: 5_000 });
 }
 
@@ -90,8 +88,6 @@ describe("AgentOS end-to-end recovery", () => {
     expect(ingest(dataDirectory, "meeting")).toBe(meetingId);
 
     await page.reload();
-    await page.fill("#session-secret", installSecret);
-    await page.press("#session-secret", "Enter");
     await page.waitForSelector(`.run-card[data-id="${slackId}"]`, { timeout: 5_000 });
     await page.waitForSelector(`.run-card[data-id="${meetingId}"]`, { timeout: 5_000 });
     await expect(page.locator(".run-card").count()).resolves.toBe(2);
