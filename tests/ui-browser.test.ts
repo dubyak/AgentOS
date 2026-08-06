@@ -91,6 +91,51 @@ describe("operational Kanban browser", () => {
       output: "Completed output",
       exitCode: 0,
     });
+    const hostileArtifactDirectory = join(directory, "runs", completedRun.run.id);
+    mkdirSync(hostileArtifactDirectory, { recursive: true });
+    const authenticatedMutation = `
+      (async () => {
+        const bootstrap = await fetch("/api/bootstrap", { credentials: "same-origin" });
+        const { csrfToken } = await bootstrap.json();
+        await fetch("/api/session/logout", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json", "x-agentos-csrf": csrfToken },
+          body: "{}",
+        });
+      })();
+    `;
+    const hostileArtifacts = [
+      {
+        id: "artifact-hostile-html",
+        filename: "hostile.html",
+        mediaType: "text/html",
+        body: `<!doctype html><script>${authenticatedMutation}</script>`,
+      },
+      {
+        id: "artifact-hostile-svg",
+        filename: "hostile.svg",
+        mediaType: "image/svg+xml",
+        body: `<svg xmlns="http://www.w3.org/2000/svg"><script><![CDATA[${authenticatedMutation}]]></script></svg>`,
+      },
+    ];
+    const insertHostileArtifact = database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const artifact of hostileArtifacts) {
+      const artifactPath = join(hostileArtifactDirectory, artifact.filename);
+      writeFileSync(artifactPath, artifact.body);
+      insertHostileArtifact.run(
+        artifact.id,
+        completedItem.id,
+        completedRun.run.id,
+        "hostile",
+        artifactPath,
+        JSON.stringify({ label: artifact.filename, media_type: artifact.mediaType }),
+        new Date().toISOString(),
+      );
+    }
 
     const articleItem = repository.ingest({
       source: "openclaw_article",
@@ -269,6 +314,37 @@ describe("operational Kanban browser", () => {
     await page.close();
   }, 20_000);
 
+  it("downloads active artifacts without executing their authenticated mutation", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.goto(origin);
+    await page.fill("#session-secret", "browser-install-secret");
+    await page.press("#session-secret", "Enter");
+    await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
+
+    for (const { id, filename } of [
+      { id: "artifact-hostile-html", filename: "hostile.html" },
+      { id: "artifact-hostile-svg", filename: "hostile.svg" },
+    ]) {
+      await page.evaluate(({ id: artifactId }) => {
+        const link = document.createElement("a");
+        link.dataset.hostileArtifact = artifactId;
+        link.href = `/api/artifacts/${artifactId}`;
+        link.target = "_blank";
+        link.textContent = artifactId;
+        document.body.append(link);
+      }, { id });
+      const downloadPromise = page.waitForEvent("download", { timeout: 2_000 });
+      await page.locator(`[data-hostile-artifact="${id}"]`).click();
+      const download = await downloadPromise;
+      expect(download.suggestedFilename()).toBe(filename);
+      await download.path();
+    }
+
+    const sessionStatus = await page.evaluate(async () => (await fetch("/api/work-items")).status);
+    expect(sessionStatus).toBe(200);
+    await page.close();
+  }, 20_000);
+
   it("removes a pairing fragment before exchange and logs out immediately", async () => {
     const pairing = await server.inject({
       method: "POST",
@@ -283,6 +359,43 @@ describe("operational Kanban browser", () => {
     await page.waitForSelector("#session-login-form:visible");
     const status = await page.evaluate(async () => (await fetch("/api/work-items")).status);
     expect(status).toBe(401);
+    await page.close();
+  }, 20_000);
+
+  it("keeps the authenticated UI available when logout fails", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.addInitScript(() => {
+      window.addEventListener("unhandledrejection", (event) => {
+        document.documentElement.dataset.unhandledRejection = String(event.reason);
+      });
+    });
+    await page.goto(origin);
+    await page.fill("#session-secret", "browser-install-secret");
+    await page.press("#session-secret", "Enter");
+    await page.waitForSelector(`.run-card[data-id="${reviewItemId}"]`);
+    await page.route("**/api/session/logout", async (route) => {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Simulated logout failure" }),
+      });
+    });
+
+    const failedLogout = page.waitForResponse((response) => (
+      response.url() === `${origin}/api/session/logout` && response.status() === 503
+    ));
+    await page.locator("#session-logout").click();
+    await failedLogout;
+
+    await expect(page.locator("#session-login-form").isHidden()).resolves.toBe(true);
+    await expect(page.locator("#session-logout").isVisible()).resolves.toBe(true);
+    await expect(page.locator("#board-status").textContent()).resolves.toBe(
+      "Log out failed: Simulated logout failure",
+    );
+    await expect(page.locator("html").getAttribute("data-unhandled-rejection")).resolves.toBeNull();
+    await page.unroute("**/api/session/logout");
+    const sessionStatus = await page.evaluate(async () => (await fetch("/api/work-items")).status);
+    expect(sessionStatus).toBe(200);
     await page.close();
   }, 20_000);
 

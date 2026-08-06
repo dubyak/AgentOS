@@ -31,6 +31,12 @@ type RequestAuthentication =
   | { kind: "session"; sessionId: string };
 
 const mutationMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const safeInlineArtifactMediaTypes = new Set([
+  "application/json",
+  "text/markdown",
+  "text/plain",
+]);
+const artifactSandboxPolicy = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'";
 const decisionSchema = z.object({
   payloadHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   decidedBy: z.string().trim().min(1).optional(),
@@ -273,10 +279,15 @@ export async function registerApiRoutes(
         ? metadata.media_type
         : "application/octet-stream";
       const filename = basename(artifactPath).replace(/["\\\r\n]/g, "_");
+      const disposition = safeInlineArtifactMediaTypes.has(mediaType.toLowerCase())
+        ? "inline"
+        : "attachment";
       const descriptor = openSync(artifactPath, constants.O_RDONLY | constants.O_NOFOLLOW);
       return reply
         .type(mediaType)
-        .header("Content-Disposition", `inline; filename="${filename}"`)
+        .header("Content-Disposition", `${disposition}; filename="${filename}"`)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Content-Security-Policy", artifactSandboxPolicy)
         .send(createReadStream(artifactPath, { fd: descriptor }));
     } catch {
       return reply.code(404).send({ error: "Artifact not found" });

@@ -192,11 +192,14 @@ async function adapterStatus(name: "codex" | "claude"): Promise<AdapterProbe> {
   return { ok: true, status: "ready", authMode: "subscription" };
 }
 
-async function probeAgentOS(secret: string | undefined): Promise<boolean> {
+async function probeAgentOS(
+  secret: string | undefined,
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<boolean> {
   if (!secret) return false;
   try {
     const nonce = randomBytes(32).toString("hex");
-    const response = await fetch(`${CANONICAL_ORIGIN}/api/health?nonce=${nonce}`, {
+    const response = await fetcher(`${CANONICAL_ORIGIN}/api/health?nonce=${nonce}`, {
       signal: AbortSignal.timeout(1_000),
     });
     if (!response.ok) return false;
@@ -324,6 +327,9 @@ async function cancelViaApi(workItemId: string, secret: string): Promise<unknown
 }
 
 async function openAgentOS(secret: string, dependencies: CliDependencies): Promise<void> {
+  if (!await probeAgentOS(secret, dependencies.fetch)) {
+    throw new Error("AgentOS pairing request failed: service identity could not be verified");
+  }
   let response: Response;
   try {
     response = await dependencies.fetch(`${CANONICAL_ORIGIN}/api/session/pairings`, {

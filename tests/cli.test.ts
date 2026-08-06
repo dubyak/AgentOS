@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { createServer as createNetServer, type Socket } from "node:net";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -80,8 +81,7 @@ describe("CLI", () => {
     const pairingToken = "b".repeat(64);
     const installSecret = "cli-open-install-secret";
     const opened: string[] = [];
-    let requestUrl = "";
-    let authorization = "";
+    const requests: Array<{ url: string; authorization: string }> = [];
     const { io, output } = testIo();
     const code = await runCliDirect(["open"], io, {
       runtime: () => ({
@@ -91,8 +91,22 @@ describe("CLI", () => {
         secret: installSecret,
       }),
       fetch: async (input, init) => {
-        requestUrl = String(input);
-        authorization = new Headers(init?.headers).get("authorization") ?? "";
+        const url = new URL(String(input));
+        requests.push({
+          url: url.toString(),
+          authorization: new Headers(init?.headers).get("authorization") ?? "",
+        });
+        if (url.pathname === "/api/health") {
+          const nonce = url.searchParams.get("nonce")!;
+          return new Response(JSON.stringify({
+            service: "agentos",
+            nonce,
+            proof: createHmac("sha256", installSecret).update(nonce).digest("hex"),
+          }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
         return new Response(JSON.stringify({ pairingToken, expiresAt: Date.now() + 60_000 }), {
           status: 201,
           headers: { "content-type": "application/json" },
@@ -101,11 +115,64 @@ describe("CLI", () => {
       async openUrl(url) { opened.push(url); },
     });
     expect(code).toBe(0);
-    expect(requestUrl).toBe("http://127.0.0.1:4310/api/session/pairings");
-    expect(authorization).toBe(`Bearer ${installSecret}`);
+    expect(requests).toEqual([
+      {
+        url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:4310\/api\/health\?nonce=[0-9a-f]{64}$/),
+        authorization: "",
+      },
+      {
+        url: "http://127.0.0.1:4310/api/session/pairings",
+        authorization: `Bearer ${installSecret}`,
+      },
+    ]);
     expect(opened).toEqual([`http://127.0.0.1:4310/#pair=${pairingToken}`]);
     expect(opened[0]).not.toContain(installSecret);
     expect(output()).toEqual({ stdout: "", stderr: "" });
+  });
+
+  it("does not send the install secret or open a URL when service identity verification fails", async () => {
+    const installSecret = "hostile-listener-secret";
+    const requests: Array<{ url: string; authorization: string }> = [];
+    const opened: string[] = [];
+    const { io } = testIo();
+    let failure: unknown;
+
+    try {
+      await runCliDirect(["open"], io, {
+        runtime: () => ({
+          runtimeDirectory: "/private/agentos",
+          databasePath: "/private/agentos/agentos.sqlite",
+          secretPath: "/private/agentos/install-secret",
+          secret: installSecret,
+        }),
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          requests.push({
+            url: url.toString(),
+            authorization: new Headers(init?.headers).get("authorization") ?? "",
+          });
+          return new Response(JSON.stringify({
+            service: "agentos",
+            nonce: url.searchParams.get("nonce"),
+            proof: "0".repeat(64),
+            pairingToken: "d".repeat(64),
+            expiresAt: Date.now() + 60_000,
+          }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+        async openUrl(url) { opened.push(url); },
+      });
+    } catch (error) {
+      failure = error;
+    }
+
+    expect(requests.some(({ authorization }) => authorization === `Bearer ${installSecret}`)).toBe(false);
+    expect(requests.some(({ url }) => new URL(url).pathname === "/api/session/pairings")).toBe(false);
+    expect(opened).toEqual([]);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain("AgentOS pairing request failed");
   });
 
   it("does not invoke the opener when the local pairing request fails", async () => {

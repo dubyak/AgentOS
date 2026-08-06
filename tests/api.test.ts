@@ -533,6 +533,11 @@ describe("local API", () => {
     expect(response.statusCode).toBe(200);
     expect(response.body).toBe("contained artifact");
     expect(response.headers["content-type"]).toContain("text/plain");
+    expect(response.headers["content-disposition"]).toBe('inline; filename="final.txt"');
+    expect(response.headers["x-content-type-options"]).toBe("nosniff");
+    expect(response.headers["content-security-policy"]).toBe(
+      "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'",
+    );
     expect((await server.inject({
       method: "GET",
       url: "/api/artifacts/artifact-contained",
@@ -543,6 +548,47 @@ describe("local API", () => {
       url: "/api/artifacts/artifact-outside",
       headers: readHeaders,
     })).statusCode).toBe(404);
+  });
+
+  it.each([
+    ["HTML", "hostile.html", "text/html", "<script>document.body.textContent = 'executed'</script>"],
+    ["SVG", "hostile.svg", "image/svg+xml", "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"document.body.textContent='executed'\"/>"],
+  ])("forces hostile %s artifacts to download under a restrictive sandbox", async (_label, filename, mediaType, body) => {
+    const { database, repository, server, directory } = createApi();
+    const item = repository.ingest(envelope);
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    const runDirectory = join(directory, "runs", claim.run.id);
+    mkdirSync(runDirectory, { recursive: true });
+    const artifactPath = join(runDirectory, filename);
+    writeFileSync(artifactPath, body);
+    database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      `artifact-${filename}`,
+      item.id,
+      claim.run.id,
+      "hostile",
+      artifactPath,
+      JSON.stringify({ media_type: mediaType }),
+      new Date().toISOString(),
+    );
+
+    const response = await server.inject({
+      method: "GET",
+      url: `/api/artifacts/artifact-${filename}`,
+      headers: readHeaders,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toBe(body);
+    expect(response.headers["content-type"]).toContain(mediaType);
+    expect(response.headers["content-disposition"]).toBe(`attachment; filename="${filename}"`);
+    expect(response.headers["x-content-type-options"]).toBe("nosniff");
+    expect(response.headers["content-security-policy"]).toBe(
+      "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'",
+    );
   });
 
   it("serves an authenticated artifact through the session cookie", async () => {

@@ -584,9 +584,16 @@ async function submitLogin(event) {
 async function logout() {
   try {
     await mutation("/api/session/logout");
-  } finally {
     showLogin();
     sessionSecret.focus();
+  } catch (error) {
+    if (error?.status === 401) {
+      showLogin(error.message);
+      sessionSecret.focus();
+      return;
+    }
+    const message = error instanceof Error ? error.message : "AgentOS is unavailable";
+    boardStatus.textContent = `Log out failed: ${message}`;
   }
 }
 
