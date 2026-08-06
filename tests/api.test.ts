@@ -112,6 +112,27 @@ describe("local API", () => {
     expect(hostileOrigin.headers["set-cookie"]).toBeUndefined();
   });
 
+  it.each([
+    ["missing", undefined],
+    ["incorrect", "Bearer wrong-secret"],
+    ["non-exact", "Bearer install-secret "],
+  ])("rejects %s bearer authentication for pairing issuance", async (_case, authorization) => {
+    const { server } = createApi();
+    const headers: Record<string, string> = { host: "127.0.0.1:4310" };
+    if (authorization !== undefined) headers.authorization = authorization;
+
+    const response = await server.inject({
+      method: "POST",
+      url: "/api/session/pairings",
+      headers,
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "Unauthorized" });
+    expect(response.body).not.toContain("pairingToken");
+    expect(response.headers["set-cookie"]).toBeUndefined();
+  });
+
   it("issues and exchanges a single-use pairing token", async () => {
     const { server } = createApi();
     const pairing = await server.inject({
