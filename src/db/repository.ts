@@ -804,6 +804,18 @@ export class AgentRepository {
             exitCode: result.exitCode,
           }
         : result;
+      const staged = this.listRunStages(run.id).length > 0;
+      if (
+        staged
+        && run.workflowId === "general"
+        && run.workflowVersion === "1.0.0"
+        && effectiveResult.state === "completed"
+      ) {
+        throw new Error("Staged general runs must complete through review approval");
+      }
+      if (staged && effectiveResult.state === "needs_review" && !effectiveResult.review) {
+        throw new Error("Staged needs_review finalization requires a run-bound review");
+      }
       assertTransition(item.state, effectiveResult.state);
       const output = effectiveResult.output === undefined
         ? undefined
@@ -1031,15 +1043,16 @@ export class AgentRepository {
 
   interruptRun(runId: string, attemptToken: string): WorkItem {
     return transaction(this.database, () => {
+      const now = new Date().toISOString();
       const row = this.database
         .prepare(`
           SELECT * FROM runs
           WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+            AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
         `)
-        .get(runId, attemptToken);
+        .get(runId, attemptToken, now);
       if (!row) throw new RunAttemptNotActiveError();
       const run = mapRun(row);
-      const now = new Date().toISOString();
       const cancelled = run.status === "cancelling";
       const nextState: WorkState = cancelled ? "cancelled" : "ready";
       const errorSummary = cancelled
@@ -1212,6 +1225,25 @@ export class AgentRepository {
       if (item.state !== "needs_review") {
         throw new Error("Review decision requires needs_review state");
       }
+      const stagedReviewRows = this.database.prepare(`
+        SELECT run_stages.id, run_stages.run_id, run_stages.status
+        FROM run_stages
+        JOIN runs ON runs.id = run_stages.run_id
+        WHERE runs.work_item_id = ? AND run_stages.stage_key = 'review'
+      `).all(review.workItemId);
+      const waitingReviewRows = stagedReviewRows.filter(
+        (row) => value(row, "status") === "waiting_for_human",
+      );
+      if (
+        stagedReviewRows.length > 0
+        && (
+          waitingReviewRows.length !== 1
+          || review.runId === undefined
+          || value(waitingReviewRows[0]!, "run_id") !== review.runId
+        )
+      ) {
+        throw new Error("Staged review decision must target the current waiting run");
+      }
       const actualPayloadHash = this.hashPayload(JSON.stringify(review.payload));
       if (expectedPayloadHash !== review.payloadHash || actualPayloadHash !== review.payloadHash) {
         throw new Error("Review payload hash mismatch");
@@ -1328,26 +1360,59 @@ export class AgentRepository {
     if (stages.length === 0) return;
 
     if (outcome === "review") {
+      if (stages.some((stage) => stage.status === "failed" || stage.status === "cancelled")) {
+        throw new Error("Review outcome contradicts terminal stage history");
+      }
       const execute = stages.find((stage) => stage.stageKey === "execute");
       const review = stages.find((stage) => stage.stageKey === "review");
-      if (!execute || execute.status !== "running" || !review || review.status !== "pending") {
+      const executeIndex = stages.findIndex((stage) => stage.stageKey === "execute");
+      if (
+        !execute
+        || executeIndex < 0
+        || stages.slice(0, executeIndex).some((stage) => stage.status !== "passed")
+        || (execute.status !== "running" && execute.status !== "passed")
+        || !review
+        || review.status !== "pending"
+      ) {
         throw new Error("Review-bound run has invalid stage state");
       }
-      this.updateSettledStage(run, execute, "passed", timestamp, result);
+      if (execute.status === "running") {
+        this.updateSettledStage(run, execute, "passed", timestamp, result);
+      }
       this.updateSettledStage(run, review, "waiting_for_human", timestamp);
       return;
     }
 
-    const firstNonterminal = stages.findIndex((stage) => (
+    const isNonterminal = (stage: RunStageRecord): boolean => (
       stage.status === "pending"
       || stage.status === "running"
       || stage.status === "waiting_for_human"
       || stage.status === "retrying"
-    ));
-    if (firstNonterminal < 0) return;
-    this.updateSettledStage(run, stages[firstNonterminal]!, outcome, timestamp, result);
-    for (const stage of stages.slice(firstNonterminal + 1)) {
-      if (stage.status === "pending") {
+    );
+    const existingTerminal = stages.findIndex(
+      (stage) => stage.status === "failed" || stage.status === "cancelled",
+    );
+    const terminalIndex = existingTerminal >= 0
+      ? existingTerminal
+      : stages.findIndex(isNonterminal);
+    if (terminalIndex < 0) throw new Error("Run outcome contradicts terminal stage history");
+    const terminalStage = stages[terminalIndex]!;
+    if (stages.slice(0, terminalIndex).some((stage) => stage.status !== "passed")) {
+      throw new Error("Run outcome contradicts terminal stage history");
+    }
+    if (existingTerminal >= 0 && terminalStage.status !== outcome) {
+      throw new Error("Run outcome contradicts terminal stage history");
+    }
+    if (stages.slice(terminalIndex + 1).some((stage) => (
+      !isNonterminal(stage) && stage.status !== "skipped"
+    ))) {
+      throw new Error("Run outcome contradicts terminal stage history");
+    }
+    if (existingTerminal < 0) {
+      this.updateSettledStage(run, terminalStage, outcome, timestamp, result);
+    }
+    for (const stage of stages.slice(terminalIndex + 1)) {
+      if (isNonterminal(stage)) {
         this.updateSettledStage(run, stage, "skipped", timestamp);
       }
     }

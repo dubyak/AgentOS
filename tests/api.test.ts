@@ -436,17 +436,18 @@ describe("local API", () => {
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    const reviewPayload = { project: "PERSONAL", summary: "Publish launch draft" };
     repository.finishRun(claim.run.id, claim.run.attemptToken, {
       state: "needs_review",
       output: "Persisted launch draft",
       exitCode: 0,
+      review: {
+        action: "jira.create_issue",
+        payloadHash: "sha256:757532d3f41a7d5117407f6b09026ce2232b2b93e1f6c789ca06c9e69803b894",
+        payload: reviewPayload,
+      },
     });
-    const review = repository.createReview(item.id, {
-      runId: claim.run.id,
-      action: "jira.create_issue",
-      payloadHash: "sha256:757532d3f41a7d5117407f6b09026ce2232b2b93e1f6c789ca06c9e69803b894",
-      payload: { project: "PERSONAL", summary: "Publish launch draft" },
-    });
+    const review = repository.listReviews(item.id)[0]!;
     database.prepare(`
       INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)

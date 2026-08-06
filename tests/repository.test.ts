@@ -245,6 +245,186 @@ describe("AgentRepository", () => {
     }
   });
 
+  it("rejects direct completion of a staged general run without changing its lifecycle", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "direct-completion" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    const stages = repository.listRunStages(claim.run.id);
+
+    expect(() => repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "completed",
+      output: "bypassed review",
+    })).toThrow("Staged general runs must complete through review approval");
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({ status: "claimed", endedAt: undefined });
+    expect(repository.listRunStages(claim.run.id)).toEqual(stages);
+  });
+
+  it("rejects staged needs-review finalization without its run-bound review", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "missing-run-review" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+
+    expect(() => repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "missing review request",
+    })).toThrow("Staged needs_review finalization requires a run-bound review");
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({ status: "claimed", endedAt: undefined });
+    expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual([
+      "passed",
+      "running",
+      "pending",
+    ]);
+  });
+
+  it("accepts an already-passed execute stage when atomically entering review", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "passed-execute-review" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "passed", {
+      output: "already persisted",
+    });
+    const payload = { output: "already persisted", exit_code: 0 };
+
+    expect(repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "already persisted",
+      review: {
+        action: "agent.output",
+        payload,
+        payloadHash: repository.reviewPayloadHash(payload),
+      },
+    }).state).toBe("needs_review");
+
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status, output }) => ({
+      stageKey,
+      status,
+      output,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", output: undefined },
+      { stageKey: "execute", status: "passed", output: "already persisted" },
+      { stageKey: "review", status: "waiting_for_human", output: undefined },
+    ]);
+  });
+
+  it("preserves an already-failed execute stage and skips review during failed finalization", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "failed-execute-finalize" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "failed", {
+      errorSummary: "original failure",
+    });
+
+    expect(repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "failed",
+      errorSummary: "final failure",
+    }).state).toBe("failed");
+
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status, errorSummary }) => ({
+      stageKey,
+      status,
+      errorSummary,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", errorSummary: undefined },
+      { stageKey: "execute", status: "failed", errorSummary: "original failure" },
+      { stageKey: "review", status: "skipped", errorSummary: undefined },
+    ]);
+  });
+
+  it("rejects expired-lease interruption without changing run, work, or stage state", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "expired-interrupt" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-01-01T12:00:00.000Z");
+    const claim = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      "prepare",
+      "running",
+      {},
+      new Date("2026-01-01T12:00:00.100Z"),
+    );
+    const runBefore = repository.listRuns(item.id)[0];
+    const stagesBefore = repository.listRunStages(claim.run.id);
+
+    expect(() => repository.interruptRun(claim.run.id, claim.run.attemptToken)).toThrow(
+      RunAttemptNotActiveError,
+    );
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.listRuns(item.id)[0]).toEqual(runBefore);
+    expect(repository.listRunStages(claim.run.id)).toEqual(stagesBefore);
+  });
+
+  it("rejects runless and older reviews while allowing the exact waiting run review", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "exact-review-link" });
+    repository.transition(item.id, "ready");
+    const first = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(first.run.id, first.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(first.run.id, first.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(first.run.id, first.run.attemptToken, "execute", "running");
+    repository.finishRunAndRequeue(first.run.id, first.run.attemptToken, {
+      state: "failed",
+      errorSummary: "retry once",
+    });
+    const current = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(current.run.id, current.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(current.run.id, current.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(current.run.id, current.run.attemptToken, "execute", "running");
+    const currentPayload = { output: "current", exit_code: 0 };
+    repository.finishRun(current.run.id, current.run.attemptToken, {
+      state: "needs_review",
+      review: {
+        action: "agent.output",
+        payload: currentPayload,
+        payloadHash: repository.reviewPayloadHash(currentPayload),
+      },
+    });
+    const exact = repository.listReviews(item.id)[0]!;
+    const olderPayload = { output: "older", exit_code: 0 };
+    const older = repository.createReview(item.id, {
+      runId: first.run.id,
+      action: "agent.output",
+      payload: olderPayload,
+      payloadHash: repository.reviewPayloadHash(olderPayload),
+    });
+    const runlessPayload = { output: "runless", exit_code: 0 };
+    const runless = repository.createReview(item.id, {
+      action: "agent.output",
+      payload: runlessPayload,
+      payloadHash: repository.reviewPayloadHash(runlessPayload),
+    });
+
+    expect(() => repository.approveReview(older.id, older.payloadHash)).toThrow();
+    expect(() => repository.approveReview(runless.id, runless.payloadHash)).toThrow(
+      "Staged review decision must target the current waiting run",
+    );
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repository.listRunStages(current.run.id)[2]?.status).toBe("waiting_for_human");
+
+    expect(repository.approveReview(exact.id, exact.payloadHash).status).toBe("approved");
+    expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+    expect(repository.listRunStages(current.run.id)[2]?.status).toBe("passed");
+  });
+
   it("returns the existing item without duplicating its ingestion event", () => {
     const repo = createRepository();
 

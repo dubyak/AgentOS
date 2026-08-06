@@ -86,11 +86,39 @@ describe("operational Kanban browser", () => {
     completedItemId = completedItem.id;
     repository.transition(completedItem.id, "ready");
     const completedRun = repository.claimNext({ engine: "claude" })!;
+    repository.transitionRunStage(
+      completedRun.run.id,
+      completedRun.run.attemptToken,
+      "prepare",
+      "running",
+    );
+    repository.transitionRunStage(
+      completedRun.run.id,
+      completedRun.run.attemptToken,
+      "prepare",
+      "passed",
+    );
+    repository.transitionRunStage(
+      completedRun.run.id,
+      completedRun.run.attemptToken,
+      "execute",
+      "running",
+    );
+    const completedPayload = { output: "Completed output", exit_code: 0 };
     repository.finishRun(completedRun.run.id, completedRun.run.attemptToken, {
-      state: "completed",
+      state: "needs_review",
       output: "Completed output",
       exitCode: 0,
+      review: {
+        action: "agent.output",
+        payload: completedPayload,
+        payloadHash: repository.reviewPayloadHash(completedPayload),
+      },
     });
+    const completedReview = repository
+      .listReviews(completedItem.id)
+      .find((review) => review.runId === completedRun.run.id)!;
+    repository.approveReview(completedReview.id, completedReview.payloadHash, "browser-fixture");
     const hostileArtifactDirectory = join(directory, "runs", completedRun.run.id);
     mkdirSync(hostileArtifactDirectory, { recursive: true });
     const authenticatedMutation = `
