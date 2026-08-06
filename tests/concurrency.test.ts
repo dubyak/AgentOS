@@ -125,6 +125,7 @@ describe("SQLite repository coordination", () => {
         expect(verificationDatabase.prepare("SELECT version FROM schema_migrations").all()).toEqual([
           { version: 1 },
           { version: 2 },
+          { version: 3 },
         ]);
         verificationDatabase.close();
       }

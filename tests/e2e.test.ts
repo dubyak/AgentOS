@@ -145,6 +145,33 @@ describe("AgentOS end-to-end recovery", () => {
       await expect(page.locator("#detail-drawer").isHidden()).resolves.toBe(true);
     }
 
+    const generalIngest = runCli(dataDirectory, ["ingest", "--json", "-"], JSON.stringify({
+      source: "manual",
+      source_event_id: "general-restart-acceptance",
+      title: "Draft a durable update",
+      workflow: "general",
+      payload: { prompt: "Draft a durable update" },
+      requested_engine: "fake",
+    }));
+    expect(generalIngest.status, generalIngest.stderr).toBe(0);
+    const generalId = generalIngest.stdout.trim();
+    expect(runCli(dataDirectory, ["ready", generalId]).status).toBe(0);
+    await waitForState(page, generalId, "needs_review");
+    const generalResponse = await fetch(`${origin}/api/work-items/${generalId}`, {
+      headers: { authorization: `Bearer ${installSecret}` },
+    });
+    expect(generalResponse.status).toBe(200);
+    const generalDetail = (await generalResponse.json()) as {
+      reviews: Array<{ id: string; payloadHash: string }>;
+    };
+    const generalReview = generalDetail.reviews[0]!;
+    const generalApproval = runCli(dataDirectory, [
+      "approve",
+      generalReview.id,
+      generalReview.payloadHash,
+    ]);
+    expect(generalApproval.status, generalApproval.stderr).toBe(0);
+
     await running.close();
     running = undefined;
     running = await startAgentOS({
@@ -179,6 +206,7 @@ describe("AgentOS end-to-end recovery", () => {
     expect(verification.listWorkItems()).toEqual([
       expect.objectContaining({ id: slackId, state: "completed" }),
       expect.objectContaining({ id: meetingId, state: "blocked" }),
+      expect.objectContaining({ id: generalId, state: "completed" }),
     ]);
     expect(verification.getReview(reviews[0]!.id)?.status).toBe("approved");
     expect(verification.getReview(reviews[1]!.id)?.status).toBe("rejected");
@@ -206,6 +234,24 @@ describe("AgentOS end-to-end recovery", () => {
         "work.transitioned",
       ]);
     }
+    const generalRun = verification.listRuns(generalId)[0]!;
+    expect(generalRun).toMatchObject({
+      status: "completed",
+      engine: "fake",
+      workflowId: "general",
+      workflowVersion: "1.0.0",
+      output: expect.stringContaining("Fake agent completed"),
+    });
+    expect(verification.getReview(generalReview.id)?.status).toBe("approved");
+    expect(verification.listRunStages(generalRun.id).map(({ stageKey, kind, status }) => ({
+      stageKey,
+      kind,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", kind: "deterministic", status: "passed" },
+      { stageKey: "execute", kind: "agent", status: "passed" },
+      { stageKey: "review", kind: "human_gate", status: "passed" },
+    ]);
     verificationDatabase.close();
   }, 30_000);
 

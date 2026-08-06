@@ -242,7 +242,10 @@ export async function registerApiRoutes(
   server.get<{ Params: { id: string } }>("/api/work-items/:id", async (request, reply) => {
     const item = options.repository.getWorkItem(request.params.id);
     if (!item) return reply.code(404).send({ error: "Work item not found" });
-    const runs = options.repository.listRuns(item.id).map(({ attemptToken: _attemptToken, ...run }) => run);
+    const runs = options.repository.listRuns(item.id).map(({ attemptToken: _attemptToken, ...run }) => ({
+      ...run,
+      stages: options.repository.listRunStages(run.id),
+    }));
     return {
       ...item,
       runs,

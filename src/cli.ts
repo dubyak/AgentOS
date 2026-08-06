@@ -395,7 +395,10 @@ export async function runCli(
         if (!workItem) return undefined;
         const runs = repository
           .listRuns(id)
-          .map(({ attemptToken: _attemptToken, ...run }) => run);
+          .map(({ attemptToken: _attemptToken, ...run }) => ({
+            ...run,
+            stages: repository.listRunStages(run.id),
+          }));
         return {
           ...workItem,
           runs,

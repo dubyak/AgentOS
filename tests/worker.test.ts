@@ -86,13 +86,52 @@ describe("Worker", () => {
         status: "pending",
       }),
     ]);
+    expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "execute", status: "passed" },
+      { stageKey: "review", status: "waiting_for_human" },
+    ]);
     expect(repo.events(item.id).map((event) => event.type)).toEqual([
       "work.ingested",
       "work.transitioned",
       "run.claimed",
+      "stage.transitioned",
+      "stage.transitioned",
+      "stage.transitioned",
+      "stage.transitioned",
+      "stage.transitioned",
       "run.finished",
       "review.requested",
       "artifact.created",
+    ]);
+  });
+
+  it("fails execute and skips review when a general adapter fails", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{
+        status: "failed",
+        output: "partial",
+        error: "terminal failure",
+        transient: false,
+        exitCode: 1,
+      }])],
+    });
+
+    expect(await worker.tick()).toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "execute", status: "failed" },
+      { stageKey: "review", status: "skipped" },
     ]);
   });
 
@@ -274,6 +313,14 @@ describe("Worker", () => {
     expect(adapterSawAbort).toBe(true);
     expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
     expect(repo.listRuns(item.id)[0]?.status).toBe("cancelled");
+    expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "execute", status: "cancelled" },
+      { stageKey: "review", status: "skipped" },
+    ]);
     expect(repo.events(item.id).map((event) => event.type)).toContain("run.cancellation_requested");
   });
 

@@ -12,6 +12,7 @@ import {
   workItemSchema,
 } from "../core/schema.js";
 import { assertTransition } from "../core/transitions.js";
+import { GENERAL_WORKFLOW_V1, type WorkflowStageKind } from "../workflows/definition.js";
 
 type Row = Record<string, SQLOutputValue>;
 type JsonValue = z.infer<ReturnType<typeof z.json>>;
@@ -38,6 +39,8 @@ export interface RunRecord {
   processOwnershipToken?: string;
   attemptNumber: number;
   attemptToken: string;
+  workflowId?: string;
+  workflowVersion?: string;
   leaseExpiresAt?: string;
   startedAt: string;
   endedAt?: string;
@@ -46,6 +49,34 @@ export interface RunRecord {
   errorSummary?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type RunStageStatus =
+  | "pending"
+  | "running"
+  | "waiting_for_human"
+  | "retrying"
+  | "passed"
+  | "failed"
+  | "skipped"
+  | "cancelled";
+
+export interface RunStageRecord {
+  id: string;
+  runId: string;
+  stageKey: string;
+  kind: WorkflowStageKind;
+  position: number;
+  status: RunStageStatus;
+  startedAt?: string;
+  endedAt?: string;
+  output?: string;
+  errorSummary?: string;
+}
+
+export interface RunStageResult {
+  output?: string;
+  errorSummary?: string;
 }
 
 export interface PersistedProcessIdentity {
@@ -219,6 +250,8 @@ function mapRun(row: Row): RunRecord {
     processOwnershipToken: optionalString(row, "process_ownership_token"),
     attemptNumber: numberValue(row, "attempt_number"),
     attemptToken: value(row, "attempt_token"),
+    workflowId: optionalString(row, "workflow_id"),
+    workflowVersion: optionalString(row, "workflow_version"),
     leaseExpiresAt: optionalString(row, "lease_expires_at"),
     startedAt: value(row, "started_at"),
     endedAt: optionalString(row, "ended_at"),
@@ -227,6 +260,21 @@ function mapRun(row: Row): RunRecord {
     errorSummary: optionalString(row, "error_summary"),
     createdAt: value(row, "created_at"),
     updatedAt: value(row, "updated_at"),
+  };
+}
+
+function mapRunStage(row: Row): RunStageRecord {
+  return {
+    id: value(row, "id"),
+    runId: value(row, "run_id"),
+    stageKey: value(row, "stage_key"),
+    kind: value(row, "kind") as WorkflowStageKind,
+    position: numberValue(row, "position"),
+    status: value(row, "status") as RunStageStatus,
+    startedAt: optionalString(row, "started_at"),
+    endedAt: optionalString(row, "ended_at"),
+    output: optionalString(row, "output_text"),
+    errorSummary: optionalString(row, "error_summary"),
   };
 }
 
@@ -364,6 +412,90 @@ export class AgentRepository {
       .map(mapRun);
   }
 
+  listRunStages(runId: string): RunStageRecord[] {
+    return this.database
+      .prepare("SELECT * FROM run_stages WHERE run_id = ? ORDER BY position")
+      .all(runId)
+      .map(mapRunStage);
+  }
+
+  transitionRunStage(
+    runId: string,
+    attemptToken: string,
+    stageKey: string,
+    status: RunStageStatus,
+    result: RunStageResult = {},
+    now = new Date(),
+  ): RunStageRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      const row = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = ?")
+        .get(runId, stageKey);
+      if (!row) throw new Error(`Run stage not found: ${stageKey}`);
+      const stage = mapRunStage(row);
+      if (
+        stage.kind === "human_gate"
+        && stage.status === "waiting_for_human"
+        && (status === "passed" || status === "failed")
+      ) {
+        throw new Error("Human gate must be resolved through a review decision");
+      }
+      const allowed = stage.kind === "human_gate"
+        ? stage.status === "pending" && status === "waiting_for_human"
+        : stage.status === "pending" && status === "running"
+          || stage.status === "running" && (status === "passed" || status === "failed" || status === "cancelled");
+      const skipping = stage.status === "pending" && status === "skipped";
+      if (!allowed && !skipping) {
+        throw new Error(`Invalid stage transition: ${stage.status} -> ${status}`);
+      }
+
+      const earlier = this.database
+        .prepare("SELECT status FROM run_stages WHERE run_id = ? AND position < ? ORDER BY position")
+        .all(runId, stage.position)
+        .map((earlierRow) => value(earlierRow, "status") as RunStageStatus);
+      if (status === "running" || status === "waiting_for_human") {
+        if (earlier.some((earlierStatus) => earlierStatus !== "passed")) {
+          throw new Error(`Earlier stages must pass before ${stageKey} can start`);
+        }
+      }
+      if (skipping && !earlier.some((earlierStatus) => earlierStatus === "failed" || earlierStatus === "cancelled")) {
+        throw new Error(`Stage ${stageKey} can only be skipped after an earlier failure or cancellation`);
+      }
+
+      const output = result.output === undefined ? undefined : String(this.redact(result.output));
+      const errorSummary = result.errorSummary === undefined
+        ? undefined
+        : String(this.redact(result.errorSummary));
+      const starts = status === "running" || status === "waiting_for_human";
+      const ends = status === "passed" || status === "failed" || status === "skipped" || status === "cancelled";
+      this.database.prepare(`
+        UPDATE run_stages
+        SET status = ?,
+            started_at = CASE WHEN ? = 1 THEN ? ELSE started_at END,
+            ended_at = CASE WHEN ? = 1 THEN ? ELSE ended_at END,
+            output_text = ?, error_summary = ?
+        WHERE id = ?
+      `).run(
+        status,
+        starts ? 1 : 0,
+        timestamp,
+        ends ? 1 : 0,
+        timestamp,
+        output ?? null,
+        errorSummary ?? null,
+        stage.id,
+      );
+      this.appendEvent(run.workItemId, runId, "stage.transitioned", {
+        stage_key: stageKey,
+        from: stage.status,
+        to: status,
+      }, timestamp);
+      return mapRunStage(this.database.prepare("SELECT * FROM run_stages WHERE id = ?").get(stage.id)!);
+    });
+  }
+
   retryFailureCount(workItemId: string): number {
     const row = this.database
       .prepare(`
@@ -407,7 +539,7 @@ export class AgentRepository {
   claimNext(options: ClaimOptions = {}): ClaimedRun | undefined {
     return transaction(this.database, () => {
       const candidate = this.database
-        .prepare("SELECT id, state, requested_engine FROM work_items WHERE state = 'ready' ORDER BY created_at, id LIMIT 1")
+        .prepare("SELECT id, state, workflow, requested_engine FROM work_items WHERE state = 'ready' ORDER BY created_at, id LIMIT 1")
         .get();
       if (!candidate) return undefined;
 
@@ -425,6 +557,9 @@ export class AgentRepository {
         .prepare("SELECT COUNT(*) AS attempts FROM runs WHERE work_item_id = ?")
         .get(workItemId);
       const attemptNumber = numberValue(attemptRow!, "attempts") + 1;
+      const workflow = value(candidate, "workflow");
+      const workflowDefinition = workflow === "general" ? GENERAL_WORKFLOW_V1 : undefined;
+      if (workflowDefinition) this.registerWorkflowDefinition(workflowDefinition, now);
 
       assertTransition(value(candidate, "state") as WorkState, "running");
       this.database
@@ -434,8 +569,8 @@ export class AgentRepository {
         .prepare(`
           INSERT INTO runs (
             id, work_item_id, status, engine, attempt_number, attempt_token, lease_expires_at,
-            started_at, created_at, updated_at
-          ) VALUES (?, ?, 'claimed', ?, ?, ?, ?, ?, ?, ?)
+            started_at, workflow_id, workflow_version, created_at, updated_at
+          ) VALUES (?, ?, 'claimed', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           id,
@@ -445,9 +580,20 @@ export class AgentRepository {
           attemptToken,
           leaseExpiresAt,
           now,
+          workflowDefinition?.id ?? null,
+          workflowDefinition?.version ?? null,
           now,
           now,
         );
+      if (workflowDefinition) {
+        const insertStage = this.database.prepare(`
+          INSERT INTO run_stages (id, run_id, stage_key, kind, position, status)
+          VALUES (?, ?, ?, ?, ?, 'pending')
+        `);
+        workflowDefinition.stages.forEach((stage, position) => {
+          insertStage.run(randomUUID(), id, stage.key, stage.kind, position);
+        });
+      }
       this.appendEvent(workItemId, id, "run.claimed", { engine, attempt: attemptNumber }, now);
 
       return {
@@ -1063,6 +1209,25 @@ export class AgentRepository {
           WHERE id = ? AND status = 'pending'
         `)
         .run(decision, now, safeDecidedBy ?? null, safeDecisionNote ?? null, id);
+      if (review.runId !== undefined) {
+        const stage = this.database
+          .prepare("SELECT id, status FROM run_stages WHERE run_id = ? AND stage_key = 'review'")
+          .get(review.runId);
+        if (stage) {
+          const stageStatus = value(stage, "status") as RunStageStatus;
+          if (stageStatus !== "waiting_for_human") {
+            throw new Error(`Invalid stage transition: ${stageStatus} -> ${decision === "approved" ? "passed" : "failed"}`);
+          }
+          this.database
+            .prepare("UPDATE run_stages SET status = ?, ended_at = ? WHERE id = ?")
+            .run(decision === "approved" ? "passed" : "failed", now, value(stage, "id"));
+          this.appendEvent(review.workItemId, review.runId, "stage.transitioned", {
+            stage_key: "review",
+            from: "waiting_for_human",
+            to: decision === "approved" ? "passed" : "failed",
+          }, now);
+        }
+      }
       this.database
         .prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?")
         .run(nextState, now, review.workItemId);
@@ -1107,6 +1272,26 @@ export class AgentRepository {
       .prepare("SELECT id FROM work_items WHERE source = ? AND source_event_id = ?")
       .get(envelope.source, envelope.source_event_id);
     return row ? { id: value(row, "id") } : undefined;
+  }
+
+  private registerWorkflowDefinition(
+    definition: typeof GENERAL_WORKFLOW_V1,
+    createdAt: string,
+  ): void {
+    const definitionJson = JSON.stringify(definition);
+    const definitionHash = this.hashPayload(definitionJson);
+    this.database.prepare(`
+      INSERT INTO workflow_versions (
+        workflow_id, version, definition_json, definition_hash, created_at
+      ) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(workflow_id, version) DO NOTHING
+    `).run(definition.id, definition.version, definitionJson, definitionHash, createdAt);
+    const stored = this.database
+      .prepare("SELECT definition_hash FROM workflow_versions WHERE workflow_id = ? AND version = ?")
+      .get(definition.id, definition.version);
+    if (!stored || value(stored, "definition_hash") !== definitionHash) {
+      throw new Error(`Workflow definition hash mismatch: ${definition.id}@${definition.version}`);
+    }
   }
 
   private requireWorkItem(id: string): WorkItem {

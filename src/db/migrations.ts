@@ -111,6 +111,39 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 3,
+    sql: `
+      ALTER TABLE runs ADD COLUMN workflow_id TEXT;
+      ALTER TABLE runs ADD COLUMN workflow_version TEXT;
+
+      CREATE TABLE workflow_versions (
+        workflow_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        definition_json TEXT NOT NULL,
+        definition_hash TEXT NOT NULL CHECK (definition_hash GLOB 'sha256:*'),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (workflow_id, version)
+      );
+
+      CREATE TABLE run_stages (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        stage_key TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('deterministic','agent','human_gate')),
+        position INTEGER NOT NULL CHECK (position >= 0),
+        status TEXT NOT NULL CHECK (status IN (
+          'pending','running','waiting_for_human','retrying','passed','failed','skipped','cancelled'
+        )),
+        started_at TEXT,
+        ended_at TEXT,
+        output_text TEXT,
+        error_summary TEXT,
+        UNIQUE(run_id, position),
+        UNIQUE(run_id, stage_key)
+      );
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

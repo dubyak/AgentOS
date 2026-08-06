@@ -17,6 +17,12 @@ const slackEnvelope = {
   payload: { channel: "C123", text: "Draft the launch update" },
 };
 
+const generalEnvelope = {
+  ...slackEnvelope,
+  source_event_id: "general-workflow",
+  workflow: "general" as const,
+};
+
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -69,14 +75,17 @@ describe("AgentRepository", () => {
       "artifacts",
       "events",
       "reviews",
+      "run_stages",
       "runs",
       "schema_migrations",
       "work_items",
       "worker_failures",
+      "workflow_versions",
     ]);
     expect(database.prepare("SELECT version FROM schema_migrations").all()).toEqual([
       { version: 1 },
       { version: 2 },
+      { version: 3 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -84,6 +93,119 @@ describe("AgentRepository", () => {
     expect(database.prepare("PRAGMA table_info(runs)").all()).toEqual(
       expect.arrayContaining([expect.objectContaining({ name: "retry_consumed", dflt_value: "1" })]),
     );
+  });
+
+  it("snapshots general@1.0.0 and creates its exact pending stage sequence when claimed", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest(generalEnvelope);
+    repository.transition(item.id, "ready");
+
+    const claim = repository.claimNext({ engine: "fake" })!;
+
+    expect(claim.run).toMatchObject({ workflowId: "general", workflowVersion: "1.0.0" });
+    expect(repository.listRunStages(claim.run.id)).toEqual([
+      expect.objectContaining({ runId: claim.run.id, stageKey: "prepare", kind: "deterministic", position: 0, status: "pending" }),
+      expect.objectContaining({ runId: claim.run.id, stageKey: "execute", kind: "agent", position: 1, status: "pending" }),
+      expect.objectContaining({ runId: claim.run.id, stageKey: "review", kind: "human_gate", position: 2, status: "pending" }),
+    ]);
+    expect(database.prepare("SELECT workflow_id, version, definition_hash FROM workflow_versions").all()).toEqual([{
+      workflow_id: "general",
+      version: "1.0.0",
+      definition_hash: "sha256:5e38d612e3ef1d498d509a31af0b5cd31ae8172329476e60c4160ff4fc97184b",
+    }]);
+  });
+
+  it("enforces ordered stage transitions and redacts persisted stage results", () => {
+    const { repository } = createSensitiveRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "ordered-stages" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+
+    expect(() => repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      "execute",
+      "running",
+    )).toThrow("Earlier stages must pass before execute can start");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed", {
+      output: "installation-secret",
+    });
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "failed", {
+      errorSummary: "installation-secret",
+    });
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "review", "skipped");
+
+    expect(repository.listRunStages(claim.run.id).map((stage) => ({
+      stageKey: stage.stageKey,
+      status: stage.status,
+      output: stage.output,
+      errorSummary: stage.errorSummary,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", output: "[REDACTED]", errorSummary: undefined },
+      { stageKey: "execute", status: "failed", output: undefined, errorSummary: "[REDACTED]" },
+      { stageKey: "review", status: "skipped", output: undefined, errorSummary: undefined },
+    ]);
+  });
+
+  it("fences stage transitions with the active run attempt token", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "stale-stage-token" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+
+    expect(() => repository.transitionRunStage(
+      claim.run.id,
+      "stale-token",
+      "prepare",
+      "running",
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual([
+      "pending",
+      "pending",
+      "pending",
+    ]);
+  });
+
+  it("settles the associated human stage inside approval and rejection transactions", () => {
+    for (const decision of ["approved", "rejected"] as const) {
+      const repository = createRepository();
+      const item = repository.ingest({
+        ...generalEnvelope,
+        source_event_id: `review-stage-${decision}`,
+      });
+      repository.transition(item.id, "ready");
+      const claim = repository.claimNext({ engine: "fake" })!;
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "passed");
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "review", "waiting_for_human");
+      expect(() => repository.transitionRunStage(
+        claim.run.id,
+        claim.run.attemptToken,
+        "review",
+        decision === "approved" ? "passed" : "failed",
+      )).toThrow("Human gate must be resolved through a review decision");
+      const payload = { output: "draft", exit_code: 0 };
+      repository.finishRun(claim.run.id, claim.run.attemptToken, {
+        state: "needs_review",
+        review: {
+          action: "agent.output",
+          payload,
+          payloadHash: repository.reviewPayloadHash(payload),
+        },
+      });
+      const review = repository.listReviews(item.id)[0]!;
+
+      if (decision === "approved") repository.approveReview(review.id, review.payloadHash);
+      else repository.rejectReview(review.id, review.payloadHash);
+
+      expect(repository.listRunStages(claim.run.id)[2]?.status).toBe(
+        decision === "approved" ? "passed" : "failed",
+      );
+    }
   });
 
   it("returns the existing item without duplicating its ingestion event", () => {

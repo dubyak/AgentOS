@@ -291,9 +291,18 @@ describe("CLI", () => {
     const config = ensureRuntime({ runtimeDirectory: dataDirectory });
     const database = openDatabase(config.databasePath);
     const repository = new AgentRepository(database, { sensitiveValues: [config.secret] });
-    const item = repository.ingest({ ...envelope, source_event_id: "cli-show-detail" });
+    const item = repository.ingest({
+      ...envelope,
+      source_event_id: "cli-show-detail",
+      workflow: "general",
+    });
     repository.transition(item.id, "ready");
     const claim = repository.claimNext({ engine: "codex" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "review", "waiting_for_human");
     const reviewPayload = { output: "Persisted CLI output", exit_code: 0 };
     repository.finishRun(claim.run.id, claim.run.attemptToken, {
       state: "needs_review",
@@ -320,7 +329,18 @@ describe("CLI", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(detail).toMatchObject({
       id: item.id,
-      runs: [{ id: claim.run.id, status: "completed", output: "Persisted CLI output" }],
+      runs: [{
+        id: claim.run.id,
+        status: "completed",
+        workflowId: "general",
+        workflowVersion: "1.0.0",
+        output: "Persisted CLI output",
+        stages: [
+          { stageKey: "prepare", kind: "deterministic", position: 0, status: "passed" },
+          { stageKey: "execute", kind: "agent", position: 1, status: "passed" },
+          { stageKey: "review", kind: "human_gate", position: 2, status: "waiting_for_human" },
+        ],
+      }],
       reviews: [{ id: review.id, status: "pending", payloadHash: review.payloadHash }],
       artifacts: [{ id: artifact.id, runId: claim.run.id, path: "/tmp/agentos-cli-output.md" }],
     });

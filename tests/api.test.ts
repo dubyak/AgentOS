@@ -430,9 +430,14 @@ describe("local API", () => {
 
   it("returns persisted runs, reviews, and artifacts in work-item detail", async () => {
     const { database, repository, server } = createApi();
-    const item = repository.ingest(envelope);
+    const item = repository.ingest({ ...envelope, workflow: "general" });
     repository.transition(item.id, "ready");
     const claim = repository.claimNext({ engine: "codex" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "review", "waiting_for_human");
     repository.finishRun(claim.run.id, claim.run.attemptToken, {
       state: "needs_review",
       output: "Persisted launch draft",
@@ -471,7 +476,14 @@ describe("local API", () => {
         status: "completed",
         engine: "codex",
         attemptNumber: 1,
+        workflowId: "general",
+        workflowVersion: "1.0.0",
         output: "Persisted launch draft",
+        stages: [
+          { stageKey: "prepare", kind: "deterministic", position: 0, status: "passed" },
+          { stageKey: "execute", kind: "agent", position: 1, status: "passed" },
+          { stageKey: "review", kind: "human_gate", position: 2, status: "waiting_for_human" },
+        ],
       }],
       reviews: [{
         id: review.id,
