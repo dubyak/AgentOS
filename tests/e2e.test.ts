@@ -130,6 +130,21 @@ describe("AgentOS end-to-end recovery", () => {
       reviews.push(detail.reviews![0]!);
     }
 
+    for (const [id, label, status] of [
+      [slackId, "Approve agent.output", "approved"],
+      [meetingId, "Reject", "rejected"],
+    ] as const) {
+      await page.locator(`.run-card[data-id="${id}"]`).click();
+      await page.getByRole("button", { name: label, exact: true }).click();
+      await page.waitForFunction(
+        (expected) => document.querySelector(".review-status")?.textContent === expected,
+        status,
+        { timeout: 5_000 },
+      );
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#detail-drawer").isHidden()).resolves.toBe(true);
+    }
+
     await running.close();
     running = undefined;
     running = await startAgentOS({
@@ -142,15 +157,14 @@ describe("AgentOS end-to-end recovery", () => {
     await expect(page.locator("#session-login-form").isVisible()).resolves.toBe(true);
     await expect(page.locator("#board-status").textContent()).resolves.toContain("Unauthorized");
     await page.fill("#session-secret", installSecret);
-    await page.locator("#session-login-form").evaluate((form: HTMLFormElement) => form.requestSubmit());
-    await page.waitForSelector(`.run-card[data-id="${slackId}"]`);
+    await page.press("#session-secret", "Enter");
+    await page.waitForSelector(`.history-item[data-id="${slackId}"]`);
 
-    for (const [id, label] of [[slackId, "Approve agent.output"], [meetingId, "Reject"]] as const) {
-      await page.locator(`.run-card[data-id="${id}"]`).click();
-      await page.getByRole("button", { name: label, exact: true }).click();
+    for (const [id, status] of [[slackId, "approved"], [meetingId, "rejected"]] as const) {
+      await page.locator(`.history-item[data-id="${id}"]`).click();
       await page.waitForFunction(
         (expected) => document.querySelector(".review-status")?.textContent === expected,
-        id === slackId ? "approved" : "rejected",
+        status,
         { timeout: 5_000 },
       );
       await page.keyboard.press("Escape");
