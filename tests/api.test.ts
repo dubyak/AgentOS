@@ -112,6 +112,89 @@ describe("local API", () => {
     expect(hostileOrigin.headers["set-cookie"]).toBeUndefined();
   });
 
+  it("issues and exchanges a single-use pairing token", async () => {
+    const { server } = createApi();
+    const pairing = await server.inject({
+      method: "POST",
+      url: "/api/session/pairings",
+      headers: { host: "127.0.0.1:4310", authorization: "Bearer install-secret" },
+    });
+    expect(pairing.statusCode).toBe(201);
+    expect(pairing.json()).toEqual({
+      pairingToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+      expiresAt: expect.any(Number),
+    });
+    const exchangeHeaders = {
+      host: "127.0.0.1:4310",
+      origin: "http://127.0.0.1:4310",
+      "content-type": "application/json",
+    };
+    const exchange = await server.inject({
+      method: "POST",
+      url: "/api/session/exchange",
+      headers: exchangeHeaders,
+      payload: { pairingToken: pairing.json().pairingToken },
+    });
+    expect(exchange.statusCode).toBe(204);
+    expect(exchange.headers["set-cookie"]).toMatch(
+      /^agentos_session=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Strict$/,
+    );
+    const replay = await server.inject({
+      method: "POST",
+      url: "/api/session/exchange",
+      headers: exchangeHeaders,
+      payload: { pairingToken: pairing.json().pairingToken },
+    });
+    expect(replay.statusCode).toBe(401);
+    expect(replay.headers["set-cookie"]).toBeUndefined();
+    const missing = await server.inject({
+      method: "POST",
+      url: "/api/session/exchange",
+      headers: exchangeHeaders,
+      payload: {},
+    });
+    expect(missing.statusCode).toBe(401);
+    expect(missing.headers["set-cookie"]).toBeUndefined();
+  });
+
+  it("rejects expired pairings and all credential issuance from a hostile browser Origin", async () => {
+    let now = 1_000;
+    const { server } = createApi({ now: () => now });
+    const pairing = await server.inject({
+      method: "POST",
+      url: "/api/session/pairings",
+      headers: { host: "127.0.0.1:4310", authorization: "Bearer install-secret" },
+    });
+    now = pairing.json().expiresAt;
+    const expired = await server.inject({
+      method: "POST",
+      url: "/api/session/exchange",
+      headers: { host: "127.0.0.1:4310", origin: "http://127.0.0.1:4310" },
+      payload: { pairingToken: pairing.json().pairingToken },
+    });
+    const hostile = await server.inject({
+      method: "POST",
+      url: "/api/session/exchange",
+      headers: { host: "127.0.0.1:4310", origin: "https://evil.example" },
+      payload: { pairingToken: "a".repeat(64) },
+    });
+    expect(expired.statusCode).toBe(401);
+    expect(expired.headers["set-cookie"]).toBeUndefined();
+    expect(hostile.statusCode).toBe(403);
+    expect(hostile.headers["set-cookie"]).toBeUndefined();
+
+    const browserIssuance = await server.inject({
+      method: "POST",
+      url: "/api/session/pairings",
+      headers: {
+        host: "127.0.0.1:4310",
+        origin: "http://127.0.0.1:4310",
+        authorization: "Bearer install-secret",
+      },
+    });
+    expect(browserIssuance.statusCode).toBe(403);
+  });
+
   it("keeps exact bearer authentication working after session support is enabled", async () => {
     const { repository, server } = createApi();
     repository.ingest(envelope);

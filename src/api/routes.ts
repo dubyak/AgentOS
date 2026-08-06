@@ -136,6 +136,24 @@ export async function registerApiRoutes(
       return;
     }
 
+    if (request.method === "POST" && path === "/api/session/pairings") {
+      if (request.headers.origin !== undefined) {
+        await reply.code(403).send({ error: "Origin not allowed" });
+        return;
+      }
+      if (!exactMatch(request.headers.authorization, `Bearer ${options.secret}`)) {
+        await reply.code(401).send({ error: "Unauthorized" });
+      }
+      return;
+    }
+
+    if (request.method === "POST" && path === "/api/session/exchange") {
+      if (!originAllowed(request, allowedOrigins)) {
+        await reply.code(403).send({ error: "Origin not allowed" });
+      }
+      return;
+    }
+
     const authentication = authenticate(request);
     if (authentication === undefined) {
       await reply.code(401).send({ error: "Unauthorized" });
@@ -156,6 +174,20 @@ export async function registerApiRoutes(
 
   server.post("/api/session/login", async (_request, reply) => {
     const sessionId = options.sessions.issueSession();
+    return reply.header("Set-Cookie", issueSessionCookie(sessionId)).code(204).send();
+  });
+
+  server.post("/api/session/pairings", async (_request, reply) => {
+    return reply.code(201).send(options.sessions.issuePairing());
+  });
+
+  server.post("/api/session/exchange", async (request, reply) => {
+    const parsed = z.object({
+      pairingToken: z.string().regex(/^[0-9a-f]{64}$/),
+    }).safeParse(request.body);
+    if (!parsed.success) return reply.code(401).send({ error: "Invalid or expired pairing token" });
+    const sessionId = options.sessions.exchangePairing(parsed.data.pairingToken);
+    if (sessionId === undefined) return reply.code(401).send({ error: "Invalid or expired pairing token" });
     return reply.header("Set-Cookie", issueSessionCookie(sessionId)).code(204).send();
   });
 
