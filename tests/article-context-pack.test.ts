@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,6 +16,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   ArticleWorkflowBlockedError,
   buildArticleContextPack,
+  loadArticleContextPack,
 } from "../src/article/context-pack.js";
 import type { WorkItem } from "../src/core/schema.js";
 
@@ -132,6 +134,77 @@ describe("article context pack", () => {
       "AGENTS.md": expect.stringMatching(/^[0-9a-f]{64}$/),
       "wiki/concepts/agent-harnesses.md": expect.stringMatching(/^[0-9a-f]{64}$/),
     }));
+  });
+
+  it("loads the immutable run snapshot without reading changed live-vault files", () => {
+    const fixture = createWiki({ relevantPages: true });
+    const item = articleItem(fixture.rawRelativePath);
+    const original = build(fixture);
+    chmodSync(original.manifestPath, 0o400);
+    const manifestBefore = readFileSync(original.manifestPath, "utf8");
+
+    writeFileSync(join(fixture.wikiRoot, "AGENTS.md"), "# Changed live instructions\n");
+    writeFileSync(
+      join(fixture.wikiRoot, "raw", "article--aaaaaaaaaaaa.md"),
+      "# Changed live article\n",
+    );
+
+    const loaded = loadArticleContextPack(item, {
+      runDirectory: fixture.runDirectory,
+      workflowInstructions: "Return the article workflow result and publication manifest.",
+    });
+
+    expect(loaded).toEqual(original);
+    expect(loaded.prompt).toContain("Anthropic uses agent harnesses");
+    expect(loaded.prompt).not.toContain("Changed live");
+    expect(readFileSync(original.manifestPath, "utf8")).toBe(manifestBefore);
+  });
+
+  it.each([
+    {
+      failure: "missing",
+      alter(path: string) {
+        rmSync(path);
+      },
+    },
+    {
+      failure: "symlinked",
+      alter(path: string, fixture: ReturnType<typeof createWiki>) {
+        rmSync(path);
+        const outside = join(fixture.root, "outside-snapshot.md");
+        writeFileSync(outside, "# Outside snapshot\n");
+        symlinkSync(outside, path, "file");
+      },
+    },
+    {
+      failure: "mode-changed",
+      alter(path: string) {
+        chmodSync(path, 0o600);
+      },
+    },
+    {
+      failure: "hash-mismatched",
+      alter(path: string) {
+        const content = readFileSync(path, "utf8");
+        chmodSync(path, 0o600);
+        writeFileSync(path, `X${content.slice(1)}`);
+        chmodSync(path, 0o400);
+      },
+    },
+  ])("rejects a $failure declared snapshot file", ({ alter }) => {
+    const fixture = createWiki();
+    const item = articleItem(fixture.rawRelativePath);
+    const original = build(fixture);
+    chmodSync(original.manifestPath, 0o400);
+    const manifest = JSON.parse(readFileSync(original.manifestPath, "utf8"));
+    const declared = manifest.files.find((file: { path: string }) => file.path === "AGENTS.md");
+    const snapshotPath = join(fixture.runDirectory, ...declared.run_path.split("/"));
+    alter(snapshotPath, fixture);
+
+    expect(() => loadArticleContextPack(item, {
+      runDirectory: fixture.runDirectory,
+      workflowInstructions: "Return the article workflow result and publication manifest.",
+    })).toThrow(ArticleWorkflowBlockedError);
   });
 
   it("rejects traversal and absolute raw source pointers", () => {

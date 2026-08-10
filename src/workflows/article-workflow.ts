@@ -4,6 +4,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
   readFileSync,
   writeFileSync,
@@ -14,6 +15,7 @@ import {
   articlePayloadSchema,
   ArticleWorkflowBlockedError,
   buildArticleContextPack,
+  loadArticleContextPack,
   type ArticleContextPack,
 } from "../article/context-pack.js";
 import {
@@ -89,6 +91,21 @@ function requiredSourcePath(item: WorkItem): string {
   return posix.join("wiki", "sources", posix.basename(parsed.data.raw_relative_path));
 }
 
+function hasPreparedContext(runDirectory: string): boolean {
+  for (const path of [
+    join(runDirectory, "article-context.json"),
+    join(runDirectory, "article-context"),
+  ]) {
+    try {
+      lstatSync(path);
+      return true;
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    }
+  }
+  return false;
+}
+
 export class ArticleWorkflow {
   constructor(private readonly options: { vaultRoot: string; wikiRoot: string; contextMaxBytes: number }) {}
 
@@ -98,13 +115,23 @@ export class ArticleWorkflow {
     recorder: ArticleWorkflowRecorder,
   ): PreparedArticleWorkflow {
     const sourcePath = requiredSourcePath(item);
-    const context = buildArticleContextPack(item, {
-      vaultRoot: this.options.vaultRoot,
-      wikiRoot: this.options.wikiRoot,
-      runDirectory,
-      maxBytes: this.options.contextMaxBytes,
-      workflowInstructions: articleManifestInstructions(item.source_event_id, sourcePath),
-    });
+    const workflowInstructions = articleManifestInstructions(item.source_event_id, sourcePath);
+    const continued = hasPreparedContext(runDirectory);
+    const context = continued
+      ? loadArticleContextPack(item, {
+          runDirectory,
+          workflowInstructions,
+          wikiRoot: this.options.wikiRoot,
+          maxBytes: this.options.contextMaxBytes,
+        })
+      : buildArticleContextPack(item, {
+          vaultRoot: this.options.vaultRoot,
+          wikiRoot: this.options.wikiRoot,
+          runDirectory,
+          maxBytes: this.options.contextMaxBytes,
+          workflowInstructions,
+        });
+    if (continued) return { prompt: context.prompt, context };
     chmodSync(context.manifestPath, 0o400);
     recorder.artifact({
       kind: "article.context",

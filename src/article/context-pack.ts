@@ -10,7 +10,7 @@ import {
   readdirSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, posix, win32 } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 
 import { z } from "zod";
 
@@ -51,6 +51,18 @@ interface CandidateFile extends ContextFile {
   score: number;
 }
 
+const contextManifestSchema = z.object({
+  source_event_id: z.string().min(1),
+  selected_paths: z.array(z.string().min(1)),
+  total_bytes: z.number().int().nonnegative(),
+  files: z.array(z.object({
+    path: z.string().min(1),
+    run_path: z.string().min(1),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    bytes: z.number().int().nonnegative(),
+  }).strict()).min(1),
+}).strict();
+
 const REQUIRED_PATHS = ["AGENTS.md", "index.md", "wiki/overview.md"] as const;
 const RAW_PREFIX = ["Research", "karpathy-llm-wiki", "raw"] as const;
 
@@ -86,6 +98,63 @@ function readRegularFile(path: string, label: string): string {
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     if (!fstatSync(descriptor).isFile()) throw blocked(`${label} must be a regular file`);
     return readFileSync(descriptor, "utf8");
+  } catch (error) {
+    if (error instanceof ArticleWorkflowBlockedError) throw error;
+    if (error instanceof Error && "code" in error && error.code === "ELOOP") {
+      throw blocked(`${label} must not be a symlink`);
+    }
+    throw blocked(`${label} is missing or unavailable`);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+function immutableRunPath(runDirectory: string, runPath: string, label: string): string {
+  if (
+    isAbsolute(runPath)
+    || win32.isAbsolute(runPath)
+    || runPath.includes("\\")
+    || runPath.includes("\0")
+  ) {
+    throw blocked(`${label} must be contained below the run directory`);
+  }
+  const segments = runPath.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw blocked(`${label} must be contained below the run directory`);
+  }
+  const runRoot = resolve(runDirectory);
+  let current = runRoot;
+  try {
+    const rootStatus = lstatSync(current);
+    if (rootStatus.isSymbolicLink() || !rootStatus.isDirectory()) {
+      throw blocked("Run directory must be a physical directory");
+    }
+    for (const segment of segments.slice(0, -1)) {
+      current = join(current, segment);
+      const status = lstatSync(current);
+      if (status.isSymbolicLink() || !status.isDirectory()) {
+        throw blocked(`${label} path must contain only physical directories`);
+      }
+    }
+  } catch (error) {
+    if (error instanceof ArticleWorkflowBlockedError) throw error;
+    throw blocked(`${label} is missing or unavailable`);
+  }
+  const path = resolve(runRoot, ...segments);
+  if (dirname(path) !== current) {
+    throw blocked(`${label} must be contained below the run directory`);
+  }
+  return path;
+}
+
+function readImmutableRunFile(path: string, label: string): Buffer {
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (!status.isFile()) throw blocked(`${label} must be a regular file`);
+    if ((status.mode & 0o777) !== 0o400) throw blocked(`${label} must have mode 0400`);
+    return readFileSync(descriptor);
   } catch (error) {
     if (error instanceof ArticleWorkflowBlockedError) throw error;
     if (error instanceof Error && "code" in error && error.code === "ELOOP") {
@@ -320,5 +389,107 @@ export function buildArticleContextPack(
     selectedPaths,
     hashes,
     totalBytes,
+  };
+}
+
+export function loadArticleContextPack(
+  item: WorkItem,
+  options: {
+    runDirectory: string;
+    workflowInstructions: string;
+    wikiRoot?: string;
+    maxBytes?: number;
+  },
+): ArticleContextPack {
+  if (
+    options.maxBytes !== undefined
+    && (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0)
+  ) {
+    throw blocked("Article context maximum must be a positive safe integer");
+  }
+  const payloadResult = articlePayloadSchema.safeParse(item.payload);
+  if (!payloadResult.success) throw blocked("Article work item has an invalid payload");
+  rawPathSegments(payloadResult.data.raw_relative_path);
+
+  const manifestPath = immutableRunPath(
+    options.runDirectory,
+    "article-context.json",
+    "Article context manifest",
+  );
+  const manifestContent = readImmutableRunFile(manifestPath, "Article context manifest");
+  let manifestValue: unknown;
+  try {
+    manifestValue = JSON.parse(manifestContent.toString("utf8"));
+  } catch {
+    throw blocked("Article context manifest is invalid");
+  }
+  const manifestResult = contextManifestSchema.safeParse(manifestValue);
+  if (!manifestResult.success) throw blocked("Article context manifest is invalid");
+  const manifest = manifestResult.data;
+  if (manifest.source_event_id !== item.source_event_id) {
+    throw blocked("Article context source event does not match the work item");
+  }
+  if (
+    new Set(manifest.selected_paths).size !== manifest.selected_paths.length
+    || new Set(manifest.files.map((file) => file.path)).size !== manifest.files.length
+    || new Set(manifest.files.map((file) => file.run_path)).size !== manifest.files.length
+  ) {
+    throw blocked("Article context manifest contains duplicate paths");
+  }
+
+  const files = manifest.files.map((file): ContextFile => {
+    const snapshotPath = immutableRunPath(options.runDirectory, file.run_path, `Article context ${file.path}`);
+    const content = readImmutableRunFile(snapshotPath, `Article context ${file.path}`);
+    if (content.byteLength !== file.bytes) {
+      throw blocked(`Article context ${file.path} byte count does not match the manifest`);
+    }
+    if (createHash("sha256").update(content).digest("hex") !== file.sha256) {
+      throw blocked(`Article context ${file.path} hash does not match the manifest`);
+    }
+    return {
+      path: file.path,
+      content: content.toString("utf8"),
+      bytes: file.bytes,
+      sha256: file.sha256,
+      runPath: file.run_path,
+    };
+  });
+  const rawFile = files.find((file) => file.runPath === "article-context/raw.md");
+  if (rawFile === undefined || rawFile.path !== payloadResult.data.raw_relative_path) {
+    throw blocked("Article context raw snapshot does not match the work item");
+  }
+  const selectedByPath = new Map(files.map((file) => [file.path, file]));
+  const selectedFiles: ContextFile[] = [];
+  for (const path of manifest.selected_paths) {
+    const file = selectedByPath.get(path);
+    if (file === undefined || file === rawFile) {
+      throw blocked("Article context selected paths do not match the manifest files");
+    }
+    selectedFiles.push(file);
+  }
+  if (files.length !== manifest.selected_paths.length + 1) {
+    throw blocked("Article context manifest contains undeclared files");
+  }
+
+  const prompt = buildPrompt(
+    item,
+    rawFile,
+    selectedFiles,
+    options.workflowInstructions,
+    options.wikiRoot ?? "",
+  );
+  const promptBytes = Buffer.byteLength(prompt, "utf8");
+  if (
+    promptBytes > manifest.total_bytes
+    || (options.maxBytes !== undefined && promptBytes > options.maxBytes)
+  ) {
+    throw blocked("Article context prompt exceeds the stored byte maximum");
+  }
+  return {
+    prompt,
+    manifestPath,
+    selectedPaths: manifest.selected_paths,
+    hashes: Object.fromEntries(selectedFiles.map((file) => [file.path, file.sha256])),
+    totalBytes: manifest.total_bytes,
   };
 }
