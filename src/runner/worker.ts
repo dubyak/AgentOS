@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -22,6 +22,7 @@ import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { terminateOwnedProcessGroup } from "./process.js";
+import { executeGeneralStages } from "./stage-executor.js";
 import {
   ArticleWorkflow,
   type CompletedArticleWorkflow,
@@ -159,6 +160,23 @@ function createRunDirectory(runtimeDirectory: string, runId: string): {
   mkdirSync(runDirectory, { mode: 0o700 });
   const homeDirectory = join(runDirectory, "home");
   mkdirSync(homeDirectory, { mode: 0o700 });
+  return { runDirectory, homeDirectory };
+}
+
+function reuseRunDirectory(runtimeDirectory: string, runId: string): {
+  runDirectory: string;
+  homeDirectory: string;
+} {
+  const runsRoot = resolve(runtimeDirectory, "runs");
+  const runDirectory = resolve(runsRoot, runId);
+  if (dirname(runDirectory) !== runsRoot) throw new Error("Invalid run identifier");
+  const homeDirectory = join(runDirectory, "home");
+  if (!lstatSync(runDirectory).isDirectory()) {
+    throw new Error(`Recovered run path is not a physical directory: ${runDirectory}`);
+  }
+  if (!lstatSync(homeDirectory).isDirectory()) {
+    throw new Error(`Recovered home path is not a physical directory: ${homeDirectory}`);
+  }
   return { runDirectory, homeDirectory };
 }
 
@@ -308,6 +326,7 @@ export class Worker {
   }
 
   private async processNext(): Promise<boolean> {
+    let resumedClaim: ClaimedRun | undefined;
     for (const staleRun of this.repository.listStaleRuns()) {
       const recoveryClaim = this.repository.claimStaleRun(staleRun, new Date(), this.leaseMs);
       if (recoveryClaim === undefined) continue;
@@ -342,19 +361,49 @@ export class Worker {
         }
       }
       try {
-        this.repository.recoverStaleRun(
-          claimedRun.id,
-          recoveryClaim.recoveryToken,
-          outcome,
-          new Date(),
-          recoveryIdentity,
-        );
+        if (
+          claimedRun.workflowId === "general"
+          && claimedRun.workflowVersion !== undefined
+          && claimedRun.status !== "cancelling"
+          && outcome !== "unverified"
+        ) {
+          try {
+            const recovered = this.repository.resumeRecoveredStagedRun(
+              claimedRun.id,
+              recoveryClaim.recoveryToken,
+              outcome,
+              new Date(),
+              recoveryIdentity,
+            );
+            if (recovered.kind === "resumed") {
+              resumedClaim = recovered.claim;
+              break;
+            }
+          } catch (error) {
+            if (error instanceof RunAttemptNotActiveError) throw error;
+            this.repository.recoverStaleRun(
+              claimedRun.id,
+              recoveryClaim.recoveryToken,
+              "unverified",
+              new Date(),
+              recoveryIdentity,
+            );
+          }
+        } else {
+          this.repository.recoverStaleRun(
+            claimedRun.id,
+            recoveryClaim.recoveryToken,
+            outcome,
+            new Date(),
+            recoveryIdentity,
+          );
+        }
       } catch (error) {
         if (!(error instanceof RunAttemptNotActiveError)) throw error;
       }
     }
-    if (this.stopping) return false;
-    const claim = this.repository.claimNext({ leaseMs: this.leaseMs });
+    if (this.stopping && resumedClaim === undefined) return false;
+    const claim = resumedClaim ?? this.repository.claimNext({ leaseMs: this.leaseMs });
     if (!claim) return false;
     if (this.stopping) {
       try {
@@ -364,11 +413,13 @@ export class Worker {
       }
       return true;
     }
+    return this.processClaim(claim, { resumed: resumedClaim !== undefined });
+  }
 
-    const { runDirectory, homeDirectory } = createRunDirectory(
-      this.runtimeDirectory,
-      claim.run.id,
-    );
+  private async processClaim(claim: ClaimedRun, options: { resumed: boolean }): Promise<boolean> {
+    const { runDirectory, homeDirectory } = options.resumed
+      ? reuseRunDirectory(this.runtimeDirectory, claim.run.id)
+      : createRunDirectory(this.runtimeDirectory, claim.run.id);
 
     const controller = new AbortController();
     const heartbeatController = new AbortController();
@@ -420,51 +471,40 @@ export class Worker {
 
       if (!fenced && preparationInput === undefined) {
         try {
-          if (claim.workItem.workflow === "general") {
-            this.repository.transitionRunStage(
-              claim.run.id,
-              claim.run.attemptToken,
-              "prepare",
-              "running",
-            );
-          }
-          const request: AgentRequest = {
-            prompt: prepared?.prompt ?? promptFor(claim.workItem),
-            cwd: runDirectory,
-            homeDirectory,
-            onProcessStarted: (identity) => {
-              this.repository.recordProcessIdentity(
-                claim.run.id,
-                claim.run.attemptToken,
-                identity,
-              );
-            },
-            onProcessFinished: (identity) => {
-              this.repository.clearProcessIdentity(
-                claim.run.id,
-                claim.run.attemptToken,
-                identity,
-              );
-            },
-            timeoutMs: this.timeoutMs,
-            maxOutputBytes: this.maxOutputBytes,
+          const startAdapter = async (prompt: string): Promise<AgentResult> => {
+            const request: AgentRequest = {
+              prompt,
+              cwd: runDirectory,
+              homeDirectory,
+              onProcessStarted: (identity) => {
+                this.repository.recordProcessIdentity(
+                  claim.run.id,
+                  claim.run.attemptToken,
+                  identity,
+                );
+              },
+              onProcessFinished: (identity) => {
+                this.repository.clearProcessIdentity(
+                  claim.run.id,
+                  claim.run.attemptToken,
+                  identity,
+                );
+              },
+              timeoutMs: this.timeoutMs,
+              maxOutputBytes: this.maxOutputBytes,
+            };
+            const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
+            return adapter.start(request, controller.signal);
           };
-          if (claim.workItem.workflow === "general") {
-            this.repository.transitionRunStage(
-              claim.run.id,
-              claim.run.attemptToken,
-              "prepare",
-              "passed",
-            );
-            this.repository.transitionRunStage(
-              claim.run.id,
-              claim.run.attemptToken,
-              "execute",
-              "running",
-            );
-          }
-          const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
-          result = await adapter.start(request, controller.signal);
+          const versionedGeneral = claim.workItem.workflow === "general"
+            && claim.run.workflowId === "general"
+            && claim.run.workflowVersion !== undefined;
+          result = versionedGeneral
+            ? await executeGeneralStages(this.repository, claim, {
+                prepare: () => { promptFor(claim.workItem); },
+                execute: () => startAdapter(promptFor(claim.workItem)),
+              })
+            : await startAdapter(prepared?.prompt ?? promptFor(claim.workItem));
         } catch (error) {
           result = {
             status: error instanceof UnsupportedAdapterError ? "unsupported" : "failed",

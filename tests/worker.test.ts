@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,6 +32,12 @@ function createStore(sensitiveValues: readonly string[] = []) {
     database,
     directory,
   };
+}
+
+function createExistingRunDirectories(runtimeDirectory: string, runId: string): void {
+  const runDirectory = join(runtimeDirectory, "runs", runId);
+  mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
+  mkdirSync(join(runDirectory, "home"), { mode: 0o700 });
 }
 
 function enqueue(repo: AgentRepository, metadata?: Record<string, unknown>) {
@@ -416,6 +422,95 @@ describe("Worker", () => {
     });
   });
 
+  it("resumes a general run from its first unfinished stage after worker restart", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-general-restart-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    let database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    let repository = new AgentRepository(database);
+    const item = enqueue(repository);
+    const claimedAt = new Date(Date.now() - 2_000);
+    const claim = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      "prepare",
+      "running",
+      {},
+      claimedAt,
+    );
+    repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      "prepare",
+      "passed",
+      {},
+      claimedAt,
+    );
+    const oldToken = claim.run.attemptToken;
+    const runId = claim.run.id;
+    createExistingRunDirectories(directory, runId);
+    database.close();
+
+    database = openDatabase(databasePath);
+    repository = new AgentRepository(database);
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "resumed draft",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repository, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    expect(await worker.tick()).toBe(true);
+    expect(repository.listRuns(item.id)).toHaveLength(1);
+    expect(repository.listRuns(item.id)[0]).toMatchObject({ id: runId, attemptNumber: 1 });
+    expect(repository.listRuns(item.id)[0]?.attemptToken).not.toBe(oldToken);
+    expect(adapter.calls).toBe(1);
+    expect(repository.listRunStages(runId).map(({ stageKey, status, attemptCount }) => ({
+      stageKey,
+      status,
+      attemptCount,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "execute", status: "passed", attemptCount: 1 },
+      { stageKey: "review", status: "waiting_for_human", attemptCount: 0 },
+    ]);
+
+    const review = repository.listReviews(item.id)[0]!;
+    repository.approveReview(review.id, review.payloadHash, "reviewer");
+    database.close();
+
+    database = openDatabase(databasePath);
+    repository = new AgentRepository(database);
+    expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+    expect(repository.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: runId, attemptNumber: 1, status: "completed" }),
+    ]);
+    expect(repository.listRunStages(runId).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "execute", status: "passed" },
+      { stageKey: "review", status: "passed" },
+    ]);
+    expect(repository.events(item.id).filter((event) => (
+      event.type === "stage.transitioned"
+      && typeof event.data === "object"
+      && event.data !== null
+      && !Array.isArray(event.data)
+      && event.data.stage_key === "prepare"
+      && event.data.to === "passed"
+    ))).toHaveLength(1);
+  });
+
   it("does not retry a stale run when persisted process ownership cannot be proven", async () => {
     const { repo, directory } = createStore();
     const item = enqueue(repo);
@@ -590,7 +685,7 @@ describe("Worker", () => {
     expect(repo.getWorkItem(item.id)?.state).toBe("ready");
   });
 
-  it("terminates a proven-owned stale process group before starting its retry", async () => {
+  it("terminates a proven-owned stale process group before resuming its run", async () => {
     if (process.platform === "win32") return;
     const { repo, directory } = createStore();
     const item = enqueue(repo);
@@ -599,6 +694,7 @@ describe("Worker", () => {
       leaseMs: 1,
       now: new Date("2026-01-01T00:00:00.000Z"),
     })!;
+    createExistingRunDirectories(directory, stale.run.id);
     const fixture = new URL("./fixtures/fake-agent.mjs", import.meta.url).pathname;
     const processHandle = startProcess({
       command: process.execPath,
@@ -634,10 +730,12 @@ describe("Worker", () => {
     expect(await worker.tick()).toBe(true);
     await processHandle.result;
 
-    expect(repo.listRuns(item.id)).toHaveLength(2);
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: stale.run.id, attemptNumber: 1 }),
+    ]);
     expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
     expect(() => process.kill(-processHandle.pid, 0)).toThrow();
-    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovered");
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.resumed");
   });
 
   it("recovers a complete stale identity after its matching process group already exited", async () => {
@@ -646,6 +744,7 @@ describe("Worker", () => {
     const item = enqueue(repo);
     const claimedAt = new Date("2026-01-01T00:00:00.000Z");
     const stale = repo.claimNext({ engine: "fake", leaseMs: 1, now: claimedAt })!;
+    createExistingRunDirectories(directory, stale.run.id);
     const fixture = new URL("./fixtures/fake-agent.mjs", import.meta.url).pathname;
     const processHandle = startProcess({
       command: process.execPath,
@@ -670,10 +769,12 @@ describe("Worker", () => {
 
     expect(await worker.tick()).toBe(true);
 
-    expect(repo.listRuns(item.id)).toHaveLength(2);
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: stale.run.id, attemptNumber: 1 }),
+    ]);
     expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
     expect(repo.events(item.id)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: "run.recovered", data: expect.objectContaining({ process_recovery: "not_running" }) }),
+      expect.objectContaining({ type: "run.resumed", data: expect.objectContaining({ process_recovery: "not_running" }) }),
     ]));
   });
 
@@ -798,17 +899,26 @@ describe("Worker", () => {
     ]);
   });
 
-  it("recovers an expired lease before claiming the retry", async () => {
-    const repo = createRepository();
+  it("recovers an expired lease before resuming the same run", async () => {
+    const { repo, directory } = createStore();
     const item = enqueue(repo);
-    repo.claimNext({ engine: "fake", leaseMs: 1, now: new Date("2026-01-01T00:00:00.000Z") });
+    const stale = repo.claimNext({
+      engine: "fake",
+      leaseMs: 1,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    })!;
+    createExistingRunDirectories(directory, stale.run.id);
     const worker = new Worker(repo, {
       adapters: [new StubAdapter([{ status: "completed", output: "recovered", exitCode: 0 }])],
+      runtimeDirectory: directory,
     });
 
     await worker.tick();
     expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
-    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovered");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: stale.run.id, attemptNumber: 1 }),
+    ]);
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.resumed");
   });
 
   it("does not persist a late result after the attempt loses its lease", async () => {
