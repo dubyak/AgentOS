@@ -171,4 +171,17 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`);
       "Invocation context exceeds 160000 bytes",
     );
   });
+
+  it("redacts sensitive values before deterministic context is assembled", () => {
+    const prompt = buildInvocationContext(contextInput({
+      workItem: researchItem("installation-secret"),
+      humanGates: [answeredGate(1, {
+        response: { response: "installation-secret" },
+      })],
+      sensitiveValues: ["installation-secret"],
+    }));
+
+    expect(prompt).not.toContain("installation-secret");
+    expect(prompt).toContain("[REDACTED]");
+  });
 });

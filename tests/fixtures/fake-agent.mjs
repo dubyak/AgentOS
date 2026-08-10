@@ -107,6 +107,7 @@ if (mode === "success") {
   "probe-codex-malformed-final-marker",
   "probe-codex-spoof-metadata",
   "probe-codex-secret-output",
+  "probe-codex-planning",
 ].includes(mode)) {
   if (process.argv.includes("--help")) {
     process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
@@ -151,7 +152,9 @@ if (mode === "success") {
           reason: "The target project changes the research scope.",
           suggested_assumptions: ["Assume AgentOS"],
         })
-      : "not an agent result envelope";
+      : mode === "probe-codex-planning"
+        ? completedEnvelope('{"decision":"plan","plan":"# Migration\\n\\n1. Test"}')
+        : "not an agent result envelope";
     process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
   }
 } else if ([
@@ -243,6 +246,7 @@ if (mode === "success") {
   "probe-claude-malformed-final-marker",
   "probe-claude-spoof-metadata",
   "probe-claude-secret-output",
+  "probe-claude-planning",
 ].includes(mode)) {
   if (process.argv.includes("--help")) {
     process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
@@ -281,7 +285,9 @@ if (mode === "success") {
           reason: "The target project changes the research scope.",
           suggested_assumptions: ["Assume AgentOS"],
         })
-      : "not an agent result envelope";
+      : mode === "probe-claude-planning"
+        ? completedEnvelope('{"decision":"direct"}')
+        : "not an agent result envelope";
     process.stdout.write(JSON.stringify({ type: "result", result }) + "\n");
   }
 } else if ([

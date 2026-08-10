@@ -489,6 +489,19 @@ describe("CLI adapters", () => {
     });
   });
 
+  it("preserves escaped planning JSON from a Codex completed envelope", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-planning"],
+      apiKey: "test-openai-key",
+    });
+
+    await expect(adapter.start(adapterRequest(), new AbortController().signal)).resolves.toMatchObject({
+      status: "completed",
+      output: '{"decision":"plan","plan":"# Migration\\n\\n1. Test"}',
+    });
+  });
+
   it("fails closed when Codex final agent text is malformed", async () => {
     const adapter = new CodexAdapter({
       command: process.execPath,
@@ -886,6 +899,19 @@ describe("CLI adapters", () => {
       questions: [{ id: "project", prompt: "Which harness do you mean?" }],
       reason: "The target project changes the research scope.",
       suggestedAssumptions: ["Assume AgentOS"],
+    });
+  });
+
+  it("preserves escaped planning JSON from a Claude completed envelope", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-planning"],
+      apiKey: "test-anthropic-key",
+    });
+
+    await expect(adapter.start(adapterRequest(), new AbortController().signal)).resolves.toMatchObject({
+      status: "completed",
+      output: '{"decision":"direct"}',
     });
   });
 

@@ -1,4 +1,5 @@
 import type { WorkItem } from "../core/schema.js";
+import { redactForPersistence } from "../core/redaction.js";
 import type { HumanGateRecord } from "../db/repository.js";
 
 const MAX_INVOCATION_CONTEXT_BYTES = 160_000;
@@ -14,6 +15,7 @@ export interface InvocationContextInput {
   readonly humanGates: readonly HumanGateRecord[];
   readonly currentObjective: string;
   readonly includeResultEnvelope?: boolean;
+  readonly sensitiveValues?: readonly string[];
 }
 
 function originalInstructions(workItem: WorkItem): string {
@@ -29,19 +31,20 @@ function originalInstructions(workItem: WorkItem): string {
 }
 
 export function buildInvocationContext(input: InvocationContextInput): string {
+  const redactedInput = redactForPersistence(input, input.sensitiveValues ?? []) as InvocationContextInput;
   const lines = [
     "# AgentOS invocation context",
     "## Work item",
-    `Title: ${input.workItem.title}`,
-    `Workflow: ${input.workItem.workflow}`,
-    `Classification: ${input.workItem.classification ?? "unspecified"}`,
-    `Selected project: ${input.workItem.project ?? "none"}`,
+    `Title: ${redactedInput.workItem.title}`,
+    `Workflow: ${redactedInput.workItem.workflow}`,
+    `Classification: ${redactedInput.workItem.classification ?? "unspecified"}`,
+    `Selected project: ${redactedInput.workItem.project ?? "none"}`,
     "## Original instructions",
-    originalInstructions(input.workItem),
+    originalInstructions(redactedInput.workItem),
     "## Human interaction history",
   ];
 
-  const answeredGates = input.humanGates
+  const answeredGates = redactedInput.humanGates
     .filter((gate) => gate.status === "responded" && gate.response !== undefined)
     .toSorted((left, right) => (
       left.round - right.round || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
@@ -55,8 +58,8 @@ export function buildInvocationContext(input: InvocationContextInput): string {
     lines.push(`Response: ${gate.response!.response}`);
   }
 
-  lines.push("## Current objective", input.currentObjective);
-  if (input.includeResultEnvelope !== false) {
+  lines.push("## Current objective", redactedInput.currentObjective);
+  if (redactedInput.includeResultEnvelope !== false) {
     lines.push("## Required result envelope", RESULT_ENVELOPE_INSTRUCTION);
   }
   const context = lines.join("\n");

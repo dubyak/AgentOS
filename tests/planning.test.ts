@@ -1,0 +1,144 @@
+import { describe, expect, it } from "vitest";
+
+import type { WorkItem } from "../src/core/schema.js";
+import {
+  buildExecutionPrompt,
+  buildPlanningPrompt,
+  parsePlanningOutput,
+} from "../src/runner/planning.js";
+
+function workItem(instructions = "Prepare a safe migration"): WorkItem {
+  return {
+    id: "work-item-1",
+    source: "test",
+    source_event_id: "planning-contract",
+    title: "Migrate the planner",
+    workflow: "coding",
+    payload: { instructions },
+    requested_engine: "fake",
+    classification: "internal",
+    project: "AgentOS",
+    state: "running",
+    created_at: "2026-08-10T12:00:00.000Z",
+    updated_at: "2026-08-10T12:05:00.000Z",
+  };
+}
+
+describe("planning contracts", () => {
+  it("builds a deterministic planning prompt with role, mode, prior rounds, and revision notes", () => {
+    const prompt = buildPlanningPrompt({
+      workItem: workItem(),
+      mode: "agent_selected",
+      role: "planner",
+      priorPlans: [
+        { round: 10, plan: "Tenth plan", revisionNotes: "Add monitoring." },
+        { round: 2, plan: "Second plan", revisionNotes: "Add rollback." },
+      ],
+    });
+
+    expect(prompt).toBe(`# AgentOS planning invocation
+## Work item
+Title: Migrate the planner
+Workflow: coding
+Classification: internal
+Selected project: AgentOS
+## Original instructions
+Prepare a safe migration
+## Planning role
+planner
+## Mode
+agent_selected
+## Prior plan history
+### Revision round 2
+Plan:
+Second plan
+Revision notes:
+Add rollback.
+### Revision round 10
+Plan:
+Tenth plan
+Revision notes:
+Add monitoring.
+## Current objective
+Decide whether this work should execute directly or needs an explicit plan.
+## Required result envelope
+Return exactly one JSON object and no surrounding prose.
+For completion: {"status":"completed","output":"{\\"decision\\":\\"direct\\"} or {\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}","artifacts":[]}
+For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}
+For failure: {"status":"failed","error":"<error>","retryable":false}`);
+  });
+
+  it("requires an explicit plan for Plan and Plan-only modes", () => {
+    for (const mode of ["plan", "plan_only"] as const) {
+      expect(() => parsePlanningOutput('{"decision":"direct"}', mode)).toThrow(
+        "Planning decision direct is not allowed for mode " + mode,
+      );
+    }
+  });
+
+  it("accepts either strict decision shape for Agent-selected mode", () => {
+    expect(parsePlanningOutput('{"decision":"direct"}')).toEqual({
+      decision: "direct",
+    });
+    expect(parsePlanningOutput('{"decision":"plan","plan":"# Plan\\n\\nDo the work."}', "agent_selected")).toEqual({
+      decision: "plan",
+      plan: "# Plan\n\nDo the work.",
+    });
+  });
+
+  it("rejects prose, unknown keys, and invalid strict planning JSON", () => {
+    for (const output of [
+      'Here is the plan: {"decision":"direct"}',
+      '{"decision":"direct","plan":"unexpected"}',
+      '{"decision":"plan","plan":"# Plan","extra":true}',
+      '{"decision":"plan"}',
+    ]) {
+      expect(() => parsePlanningOutput(output, "agent_selected")).toThrow(
+        "Planning output protocol error",
+      );
+    }
+  });
+
+  it("redacts repository-sensitive values before building planning or execution context", () => {
+    const planningPrompt = buildPlanningPrompt({
+      workItem: workItem("Use installation-secret"),
+      mode: "plan",
+      role: "planner",
+      sensitiveValues: ["installation-secret"],
+    });
+    const executionPrompt = buildExecutionPrompt({
+      workItem: workItem("Use installation-secret"),
+      role: "executor",
+      approvedPlan: "# Plan\n\nUse installation-secret",
+      sensitiveValues: ["installation-secret"],
+    });
+
+    expect(planningPrompt).not.toContain("installation-secret");
+    expect(executionPrompt).not.toContain("installation-secret");
+    expect(executionPrompt).toContain("[REDACTED]");
+  });
+
+  it("includes the redacted approved plan byte-for-byte in the execution prompt", () => {
+    const approvedPlan = "# Plan\n\n1. Write 🧪 tests.\n2. Deploy.";
+    const prompt = buildExecutionPrompt({
+      workItem: workItem(),
+      role: "executor",
+      approvedPlan,
+    });
+
+    expect(prompt).toContain(`## Approved plan\n${approvedPlan}`);
+  });
+
+  it("enforces the 160000-byte UTF-8 context limit", () => {
+    expect(() => buildPlanningPrompt({
+      workItem: workItem("🧪".repeat(40_000)),
+      mode: "plan",
+      role: "planner",
+    })).toThrow("Planning context exceeds 160000 bytes");
+    expect(() => buildExecutionPrompt({
+      workItem: workItem(),
+      role: "executor",
+      approvedPlan: "🧪".repeat(40_000),
+    })).toThrow("Execution context exceeds 160000 bytes");
+  });
+});
