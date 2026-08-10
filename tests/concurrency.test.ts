@@ -58,6 +58,7 @@ const contenderSource = String.raw`
 async function runContenders(
   path: string,
   operation: "open" | "ingest" | "claim" | "continue",
+  envelope: typeof slackEnvelope | Record<string, unknown> = slackEnvelope,
 ): Promise<ContenderResult[]> {
   const databaseUrl = new URL("../src/db/database.ts", import.meta.url).href;
   const repositoryUrl = new URL("../src/db/repository.ts", import.meta.url).href;
@@ -69,7 +70,7 @@ async function runContenders(
         AGENTOS_REPOSITORY_MODULE: repositoryUrl,
         AGENTOS_TEST_DATABASE: path,
         AGENTOS_TEST_ENGINE: engine,
-        AGENTOS_TEST_ENVELOPE: JSON.stringify(slackEnvelope),
+        AGENTOS_TEST_ENVELOPE: JSON.stringify(envelope),
         AGENTOS_TEST_OPERATION: operation,
       },
       stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -130,6 +131,7 @@ describe("SQLite repository coordination", () => {
           { version: 3 },
           { version: 4 },
           { version: 5 },
+          { version: 6 },
         ]);
         verificationDatabase.close();
       }
@@ -168,6 +170,7 @@ describe("SQLite repository coordination", () => {
         { version: 3 },
         { version: 4 },
         { version: 5 },
+        { version: 6 },
       ]);
       expect(verificationRepository.getWorkItem(item.id)).toMatchObject({ state: "running" });
       expect(verificationRepository.listRuns(item.id)).toEqual([
@@ -180,7 +183,7 @@ describe("SQLite repository coordination", () => {
     }
   });
 
-  it("deduplicates ingestion and grants one claim under concurrent writers", async () => {
+  it("atomically freezes one policy and grants one claim under concurrent writers", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-concurrency-"));
     const path = join(directory, "agentos.sqlite");
 
@@ -188,7 +191,13 @@ describe("SQLite repository coordination", () => {
       const initialDatabase = openDatabase(path);
       initialDatabase.close();
 
-      const ingests = await runContenders(path, "ingest");
+      const envelope = {
+        ...slackEnvelope,
+        workflow: "general",
+        mode: "plan",
+        yolo: false,
+      };
+      const ingests = await runContenders(path, "ingest", envelope);
       expect(new Set(ingests.map((result) => result.id))).toHaveProperty("size", 1);
 
       const preparationDatabase = openDatabase(path);
@@ -198,7 +207,7 @@ describe("SQLite repository coordination", () => {
       preparationRepo.transition(item!.id, "ready");
       preparationDatabase.close();
 
-      const claims = await runContenders(path, "claim");
+      const claims = await runContenders(path, "claim", envelope);
       expect(claims.map((result) => result.claimed).sort()).toEqual([false, true]);
 
       const verificationDatabase = openDatabase(path);
@@ -206,6 +215,19 @@ describe("SQLite repository coordination", () => {
       expect(
         verificationRepo.events(item!.id).filter((event) => event.type === "run.claimed"),
       ).toHaveLength(1);
+      expect(verificationRepo.listRuns(item!.id)).toEqual([
+        expect.objectContaining({
+          workflowId: "general",
+          workflowVersion: "2.0.0",
+          selectedMode: "plan",
+          resolvedMode: "plan",
+          policySnapshotHash: "8a77f2e859147ea5300a4671a908587895c4a0a3ebbe64e9ef588023aa5c7bfe",
+        }),
+      ]);
+      expect(verificationRepo.listRunStages(verificationRepo.listRuns(item!.id)[0]!.id)).toHaveLength(5);
+      expect(verificationDatabase.prepare("SELECT workflow_id, version FROM workflow_versions").all()).toEqual([
+        { workflow_id: "general", version: "2.0.0" },
+      ]);
       verificationDatabase.close();
     } finally {
       rmSync(directory, { recursive: true, force: true });

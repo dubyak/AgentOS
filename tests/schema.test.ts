@@ -18,6 +18,24 @@ describe("parseIntakeEnvelope", () => {
   it("rejects an empty source event identifier", () => {
     expect(() => parseIntakeEnvelope({ ...validSlack, source_event_id: "" })).toThrow();
   });
+
+  it.each([
+    "workflow_default",
+    "direct",
+    "plan",
+    "deliberate",
+    "agent_selected",
+    "plan_only",
+  ] as const)("accepts the %s workflow mode", (mode) => {
+    expect(parseIntakeEnvelope({ ...validSlack, mode, yolo: false })).toMatchObject({ mode, yolo: false });
+  });
+
+  it("rejects unknown modes and plan-only YOLO intake", () => {
+    expect(() => parseIntakeEnvelope({ ...validSlack, mode: "unknown" })).toThrow();
+    expect(() => parseIntakeEnvelope({ ...validSlack, mode: "plan_only", yolo: true })).toThrow(
+      "plan_only mode cannot be used with YOLO",
+    );
+  });
 });
 
 describe("workItemSchema", () => {

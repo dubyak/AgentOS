@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { workflowModeSchema } from "../workflows/definition.js";
+
 export const WORK_STATES = [
   "inbox",
   "ready",
@@ -38,9 +40,19 @@ export const intakeEnvelopeSchema = z.object({
   classification: classificationSchema.optional(),
   project: z.string().trim().min(1).optional(),
   metadata: z.record(z.string(), z.json()).optional(),
+  mode: workflowModeSchema.optional(),
+  yolo: z.boolean().optional(),
+}).superRefine((envelope, context) => {
+  if (envelope.mode === "plan_only" && envelope.yolo === true) {
+    context.addIssue({
+      code: "custom",
+      message: "plan_only mode cannot be used with YOLO",
+      path: ["yolo"],
+    });
+  }
 });
 
-export const workItemSchema = intakeEnvelopeSchema.extend({
+export const workItemSchema = intakeEnvelopeSchema.safeExtend({
   id: z.string().min(1),
   state: workStateSchema,
   created_at: z.iso.datetime(),

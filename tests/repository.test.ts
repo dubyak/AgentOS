@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ import {
   RunAttemptNotActiveError,
   type StagedRecoveryResult,
 } from "../src/db/repository.js";
+import { GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
 const slackEnvelope = {
   source: "slack",
@@ -26,7 +28,17 @@ const generalEnvelope = {
   ...slackEnvelope,
   source_event_id: "general-workflow",
   workflow: "general" as const,
+  mode: "direct" as const,
+  yolo: false,
 };
+
+const codingEnvelope = {
+  ...slackEnvelope,
+  source_event_id: "coding-workflow",
+  workflow: "coding" as const,
+};
+
+const GENERAL_DEFAULT_POLICY_SNAPSHOT = "{\"definition\":{\"id\":\"general\",\"version\":\"2.0.0\"},\"policy\":{\"defaultMode\":\"agent_selected\",\"fallback\":{\"insufficientPlanners\":\"single_planner\"},\"gates\":{\"output\":\"required\",\"plan\":\"required\",\"protectedActions\":\"required\"},\"limits\":{\"clarificationRounds\":3,\"outputRevisions\":2,\"planRevisions\":2},\"planning\":{\"count\":1,\"selectors\":[{\"capability\":\"planning\"}]},\"roles\":{\"executor\":{\"selectors\":[{\"capability\":\"execution\"}]}}},\"reducedDeliberation\":false,\"resolvedMode\":\"agent_selected\",\"selectedMode\":\"workflow_default\",\"yolo\":false}";
 
 const articleEnvelope = {
   ...slackEnvelope,
@@ -165,12 +177,27 @@ describe("AgentRepository", () => {
       { version: 3 },
       { version: 4 },
       { version: 5 },
+      { version: 6 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     expect(database.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
     expect(database.prepare("PRAGMA table_info(runs)").all()).toEqual(
-      expect.arrayContaining([expect.objectContaining({ name: "retry_consumed", dflt_value: "1" })]),
+      expect.arrayContaining([
+        expect.objectContaining({ name: "retry_consumed", dflt_value: "1" }),
+        expect.objectContaining({ name: "selected_mode", notnull: 0 }),
+        expect.objectContaining({ name: "resolved_mode", notnull: 0 }),
+        expect.objectContaining({ name: "policy_snapshot_json", notnull: 0 }),
+        expect.objectContaining({ name: "policy_snapshot_hash", notnull: 0 }),
+        expect.objectContaining({ name: "yolo", notnull: 1, dflt_value: "0" }),
+        expect.objectContaining({ name: "reduced_deliberation", notnull: 1, dflt_value: "0" }),
+      ]),
+    );
+    expect(database.prepare("PRAGMA table_info(work_items)").all()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "mode_override", notnull: 0 }),
+        expect.objectContaining({ name: "yolo", notnull: 1, dflt_value: "0" }),
+      ]),
     );
     expect(database.prepare("PRAGMA table_info(run_stages)").all()).toEqual(
       expect.arrayContaining([expect.objectContaining({ name: "attempt_count", dflt_value: "0" })]),
@@ -230,11 +257,25 @@ describe("AgentRepository", () => {
         updated_at TEXT NOT NULL,
         UNIQUE(source, source_event_id)
       );
-      INSERT INTO work_items_v4 SELECT * FROM work_items;
+      INSERT INTO work_items_v4 (
+        id, source, source_event_id, title, workflow, payload_json, source_url,
+        requested_engine, classification, project, metadata_json, state, created_at, updated_at
+      )
+      SELECT
+        id, source, source_event_id, title, workflow, payload_json, source_url,
+        requested_engine, classification, project, metadata_json, state, created_at, updated_at
+      FROM work_items;
       DROP TABLE work_items;
       ALTER TABLE work_items_v4 RENAME TO work_items;
       DROP TABLE IF EXISTS human_gates;
+      ALTER TABLE runs DROP COLUMN selected_mode;
+      ALTER TABLE runs DROP COLUMN resolved_mode;
+      ALTER TABLE runs DROP COLUMN policy_snapshot_hash;
+      ALTER TABLE runs DROP COLUMN policy_snapshot_json;
+      ALTER TABLE runs DROP COLUMN yolo;
+      ALTER TABLE runs DROP COLUMN reduced_deliberation;
       DELETE FROM schema_migrations WHERE version = 5;
+      DELETE FROM schema_migrations WHERE version = 6;
       COMMIT;
     `);
     legacyDatabase.exec("PRAGMA foreign_keys=ON");
@@ -295,6 +336,7 @@ describe("AgentRepository", () => {
       { version: 3 },
       { version: 4 },
       { version: 5 },
+      { version: 6 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -312,6 +354,117 @@ describe("AgentRepository", () => {
     expect(repository.events("legacy-work")).toEqual([
       expect.objectContaining({ type: "legacy.event" }),
     ]);
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+  });
+
+  it("preserves populated version-5 rows and foreign keys while adding frozen policy fields", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-migration-6-upgrade-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    const legacyDatabase = openDatabase(databasePath);
+    const workColumns = legacyDatabase.prepare("PRAGMA table_info(work_items)").all().map((row) => row.name);
+    const runColumns = legacyDatabase.prepare("PRAGMA table_info(runs)").all().map((row) => row.name);
+    if (workColumns.includes("mode_override")) {
+      legacyDatabase.exec(`
+        ALTER TABLE work_items DROP COLUMN mode_override;
+        ALTER TABLE work_items DROP COLUMN yolo;
+      `);
+    }
+    if (runColumns.includes("selected_mode")) {
+      legacyDatabase.exec(`
+        ALTER TABLE runs DROP COLUMN selected_mode;
+        ALTER TABLE runs DROP COLUMN resolved_mode;
+        ALTER TABLE runs DROP COLUMN policy_snapshot_hash;
+        ALTER TABLE runs DROP COLUMN policy_snapshot_json;
+        ALTER TABLE runs DROP COLUMN yolo;
+        ALTER TABLE runs DROP COLUMN reduced_deliberation;
+      `);
+    }
+    legacyDatabase.exec(`
+      DELETE FROM schema_migrations WHERE version = 6;
+      INSERT INTO work_items (
+        id, source, source_event_id, title, workflow, payload_json, state, created_at, updated_at
+      ) VALUES (
+        'legacy-v5-work', 'slack', 'legacy-v5-event', 'Legacy v5 item', 'general', '{}',
+        'needs_input', '2026-08-09T00:00:00.000Z', '2026-08-09T00:00:00.000Z'
+      );
+      INSERT INTO workflow_versions (
+        workflow_id, version, definition_json, definition_hash, created_at
+      ) VALUES (
+        'general', 'legacy-v5', '{}', 'sha256:legacy-v5', '2026-08-09T00:00:00.000Z'
+      );
+      INSERT INTO runs (
+        id, work_item_id, status, engine, attempt_number, attempt_token, started_at,
+        workflow_id, workflow_version, created_at, updated_at
+      ) VALUES (
+        'legacy-v5-run', 'legacy-v5-work', 'running', 'codex', 1, 'legacy-v5-token',
+        '2026-08-09T00:00:00.000Z', 'general', 'legacy-v5',
+        '2026-08-09T00:00:00.000Z', '2026-08-09T00:00:00.000Z'
+      );
+      INSERT INTO run_stages (
+        id, run_id, stage_key, kind, position, status, attempt_count, started_at
+      ) VALUES (
+        'legacy-v5-stage', 'legacy-v5-run', 'execute', 'agent', 0, 'waiting_for_human', 1,
+        '2026-08-09T00:00:00.000Z'
+      );
+      INSERT INTO reviews (
+        id, work_item_id, run_id, action, payload_hash, payload_json, status, requested_at
+      ) VALUES (
+        'legacy-v5-review', 'legacy-v5-work', 'legacy-v5-run', 'agent.output',
+        'sha256:legacy-v5', '{}', 'pending', '2026-08-09T00:01:00.000Z'
+      );
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, created_at)
+      VALUES (
+        'legacy-v5-artifact', 'legacy-v5-work', 'legacy-v5-run', 'final', '/tmp/legacy-v5.txt',
+        '2026-08-09T00:01:00.000Z'
+      );
+      INSERT INTO human_gates (
+        id, work_item_id, run_id, stage_key, kind, status, round, limit_snapshot,
+        request_hash, request_json, requested_at
+      ) VALUES (
+        'legacy-v5-gate', 'legacy-v5-work', 'legacy-v5-run', 'execute', 'input', 'pending', 1, 3,
+        'sha256:legacy-v5',
+        '{"questions":[],"reason":"Legacy","suggestedAssumptions":[]}',
+        '2026-08-09T00:01:00.000Z'
+      );
+    `);
+    legacyDatabase.close();
+
+    const database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const repository = new AgentRepository(database);
+
+    expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([
+      { version: 1 },
+      { version: 2 },
+      { version: 3 },
+      { version: 4 },
+      { version: 5 },
+      { version: 6 },
+    ]);
+    expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
+      id: "legacy-v5-work",
+      mode: undefined,
+      yolo: false,
+    });
+    expect(repository.listRuns("legacy-v5-work")).toEqual([
+      expect.objectContaining({
+        id: "legacy-v5-run",
+        selectedMode: undefined,
+        resolvedMode: undefined,
+        yolo: false,
+        reducedDeliberation: false,
+        policySnapshot: undefined,
+        policySnapshotHash: undefined,
+      }),
+    ]);
+    expect(repository.listRunStages("legacy-v5-run")).toHaveLength(1);
+    expect(repository.listReviews("legacy-v5-work")).toHaveLength(1);
+    expect(repository.listArtifacts("legacy-v5-work")).toHaveLength(1);
+    expect(repository.listHumanGates("legacy-v5-work")).toHaveLength(1);
     expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
   });
@@ -342,6 +495,7 @@ describe("AgentRepository", () => {
         updated_at TEXT NOT NULL,
         UNIQUE(source, source_event_id)
       );
+      CREATE TABLE runs (id TEXT PRIMARY KEY);
       CREATE TABLE run_stages (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -436,6 +590,8 @@ describe("AgentRepository", () => {
       endedAt: stage.endedAt,
     }))).toEqual([
       { stageKey: "prepare", status: "passed", attemptCount: 1, endedAt: expect.any(String) },
+      { stageKey: "plan", status: "skipped", attemptCount: 0, endedAt: expect.any(String) },
+      { stageKey: "plan_review", status: "skipped", attemptCount: 0, endedAt: expect.any(String) },
       { stageKey: "execute", status: "waiting_for_human", attemptCount: 1, endedAt: undefined },
       { stageKey: "review", status: "pending", attemptCount: 0, endedAt: undefined },
     ]);
@@ -680,6 +836,8 @@ describe("AgentRepository", () => {
     });
     expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual([
       "passed",
+      "skipped",
+      "skipped",
       "cancelled",
       "cancelled",
     ]);
@@ -769,24 +927,131 @@ describe("AgentRepository", () => {
       ]);
   });
 
-  it("snapshots general@1.1.0 and creates its exact pending stage sequence when claimed", () => {
-    const { database, repository } = createRepositoryFixture();
-    const item = repository.ingest(generalEnvelope);
+  it.each([
+    ["workflow_default", "agent_selected", false, ["pending", "pending", "pending", "pending", "pending"]],
+    ["direct", "direct", false, ["pending", "skipped", "skipped", "pending", "pending"]],
+    ["plan", "plan", false, ["pending", "pending", "pending", "pending", "pending"]],
+    ["deliberate", "plan", true, ["pending", "pending", "pending", "pending", "pending"]],
+    ["agent_selected", "agent_selected", false, ["pending", "pending", "pending", "pending", "pending"]],
+    ["plan_only", "plan_only", false, ["pending", "pending", "pending", "skipped", "skipped"]],
+  ] as const)("freezes %s mode and materializes its stage applicability", (
+    mode,
+    resolvedMode,
+    reducedDeliberation,
+    statuses,
+  ) => {
+    const { repository } = createRepositoryFixture();
+    const item = repository.ingest({
+      ...generalEnvelope,
+      source_event_id: `general-${mode}`,
+      mode,
+    });
     repository.transition(item.id, "ready");
 
     const claim = repository.claimNext({ engine: "fake" })!;
 
-    expect(claim.run).toMatchObject({ workflowId: "general", workflowVersion: "1.1.0" });
-    expect(repository.listRunStages(claim.run.id)).toEqual([
-      expect.objectContaining({ runId: claim.run.id, stageKey: "prepare", kind: "deterministic", position: 0, status: "pending", attemptCount: 0 }),
-      expect.objectContaining({ runId: claim.run.id, stageKey: "execute", kind: "agent", position: 1, status: "pending", attemptCount: 0 }),
-      expect.objectContaining({ runId: claim.run.id, stageKey: "review", kind: "human_gate", position: 2, status: "pending", attemptCount: 0 }),
-    ]);
+    expect(claim.workItem).toMatchObject({ mode, yolo: false });
+    expect(claim.run).toMatchObject({
+      workflowId: "general",
+      workflowVersion: "2.0.0",
+      selectedMode: mode,
+      resolvedMode,
+      yolo: false,
+      reducedDeliberation,
+      policySnapshot: expect.any(String),
+      policySnapshotHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual(statuses);
+  });
+
+  it("defaults legacy intake to an exact frozen general policy snapshot", () => {
+    const { database, repository } = createRepositoryFixture();
+    const { mode: _mode, yolo: _yolo, ...legacyEnvelope } = generalEnvelope;
+    const item = repository.ingest(legacyEnvelope);
+    repository.transition(item.id, "ready");
+
+    const claim = repository.claimNext({ engine: "fake" })!;
+
+    expect(claim.workItem).toMatchObject({ mode: undefined, yolo: false });
+    expect(claim.run).toMatchObject({
+      workflowId: "general",
+      workflowVersion: "2.0.0",
+      selectedMode: "workflow_default",
+      resolvedMode: "agent_selected",
+      yolo: false,
+      reducedDeliberation: false,
+      policySnapshot: GENERAL_DEFAULT_POLICY_SNAPSHOT,
+      policySnapshotHash: "2abf012d3258d2760662a7df17fa70dd779e99bd9c4f2b7cc9dc1a904acfbe50",
+    });
     expect(database.prepare("SELECT workflow_id, version, definition_hash FROM workflow_versions").all()).toEqual([{
       workflow_id: "general",
-      version: "1.1.0",
-      definition_hash: "sha256:1c6364c644cd419b093611ba177731e3b00b381241406f76830e13058d4f6041",
+      version: "2.0.0",
+      definition_hash: "sha256:5ea3b308f90345dadf4a5ffc2521595ca827bfa7d3246540d8bbbbceab3d6b44",
     }]);
+  });
+
+  it("freezes coding defaults and skips planning plus output review under YOLO", () => {
+    const { repository } = createRepositoryFixture();
+    const coding = repository.ingest(codingEnvelope);
+    repository.transition(coding.id, "ready");
+    const codingClaim = repository.claimNext({ engine: "fake" })!;
+
+    expect(codingClaim.run).toMatchObject({
+      workflowId: "coding",
+      workflowVersion: "1.0.0",
+      selectedMode: "workflow_default",
+      resolvedMode: "plan",
+      yolo: false,
+    });
+
+    const yolo = repository.ingest({
+      ...generalEnvelope,
+      source_event_id: "general-yolo",
+      mode: "plan",
+      yolo: true,
+    });
+    repository.transition(yolo.id, "ready");
+    const yoloClaim = repository.claimNext({ engine: "fake" })!;
+    expect(yoloClaim.run).toMatchObject({
+      selectedMode: "plan",
+      resolvedMode: "direct",
+      yolo: true,
+      reducedDeliberation: false,
+    });
+    expect(repository.listRunStages(yoloClaim.run.id).map((stage) => stage.status)).toEqual([
+      "pending",
+      "skipped",
+      "skipped",
+      "pending",
+      "skipped",
+    ]);
+  });
+
+  it("reads a frozen run policy without recomputing it from the workflow registry", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "registry-immunity" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    const frozen = claim.run.policySnapshot;
+
+    database.prepare(`
+      UPDATE workflow_versions
+      SET definition_json = '{}', definition_hash = 'sha256:registry-changed'
+      WHERE workflow_id = 'general' AND version = '2.0.0'
+    `).run();
+
+    expect(repository.listRuns(item.id)[0]?.policySnapshot).toBe(frozen);
+  });
+
+  it("rejects a persisted policy snapshot whose bytes no longer match its hash", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "policy-hash-mismatch" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    database.prepare("UPDATE runs SET policy_snapshot_json = policy_snapshot_json || ' ' WHERE id = ?")
+      .run(claim.run.id);
+
+    expect(() => repository.listRuns(item.id)).toThrow(`Run policy snapshot hash mismatch: ${claim.run.id}`);
   });
 
   it("rolls back a general claim when the stored workflow version has a different hash", () => {
@@ -794,13 +1059,13 @@ describe("AgentRepository", () => {
     database.prepare(`
       INSERT INTO workflow_versions (
         workflow_id, version, definition_json, definition_hash, created_at
-      ) VALUES ('general', '1.1.0', '{}', ?, '2026-08-06T12:00:00.000Z')
+      ) VALUES ('general', '2.0.0', '{}', ?, '2026-08-06T12:00:00.000Z')
     `).run(`sha256:${"0".repeat(64)}`);
     const item = repository.ingest({ ...generalEnvelope, source_event_id: "hash-mismatch" });
     repository.transition(item.id, "ready");
 
     expect(() => repository.claimNext({ engine: "fake" })).toThrow(
-      "Workflow definition hash mismatch: general@1.1.0",
+      "Workflow definition hash mismatch: general@2.0.0",
     );
 
     expect(repository.getWorkItem(item.id)?.state).toBe("ready");
@@ -837,6 +1102,8 @@ describe("AgentRepository", () => {
       errorSummary: stage.errorSummary,
     }))).toEqual([
       { stageKey: "prepare", status: "passed", output: "[REDACTED]", errorSummary: undefined },
+      { stageKey: "plan", status: "skipped", output: undefined, errorSummary: undefined },
+      { stageKey: "plan_review", status: "skipped", output: undefined, errorSummary: undefined },
       { stageKey: "execute", status: "failed", output: undefined, errorSummary: "[REDACTED]" },
       { stageKey: "review", status: "skipped", output: undefined, errorSummary: undefined },
     ]);
@@ -859,6 +1126,8 @@ describe("AgentRepository", () => {
       attemptCount: stage.attemptCount,
     }))).toEqual([
       { status: "pending", attemptCount: 0 },
+      { status: "skipped", attemptCount: 0 },
+      { status: "skipped", attemptCount: 0 },
       { status: "pending", attemptCount: 0 },
       { status: "pending", attemptCount: 0 },
     ]);
@@ -873,12 +1142,10 @@ describe("AgentRepository", () => {
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "failed");
     database.prepare("UPDATE run_stages SET status = 'retrying' WHERE run_id = ? AND stage_key = 'prepare'").run(claim.run.id);
-    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
-    expect(repository.listRunStages(claim.run.id)[0]?.attemptCount).toBe(2);
-    database.prepare("UPDATE run_stages SET status = 'retrying' WHERE run_id = ? AND stage_key = 'prepare'").run(claim.run.id);
 
     expect(() => repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running"))
       .toThrow("Stage attempt limit reached: prepare");
+    expect(repository.listRunStages(claim.run.id)[0]?.attemptCount).toBe(1);
   });
 
   it("rejects worker stage writes after cancellation begins", () => {
@@ -896,6 +1163,8 @@ describe("AgentRepository", () => {
     )).toThrow(RunAttemptNotActiveError);
     expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual([
       "pending",
+      "skipped",
+      "skipped",
       "pending",
       "pending",
     ]);
@@ -933,7 +1202,7 @@ describe("AgentRepository", () => {
       if (decision === "approved") repository.approveReview(review.id, review.payloadHash);
       else repository.rejectReview(review.id, review.payloadHash);
 
-      expect(repository.listRunStages(claim.run.id)[2]?.status).toBe(
+      expect(repository.listRunStages(claim.run.id).find((stage) => stage.stageKey === "review")?.status).toBe(
         decision === "approved" ? "passed" : "failed",
       );
     }
@@ -974,6 +1243,8 @@ describe("AgentRepository", () => {
     expect(repository.listRuns(item.id)[0]).toMatchObject({ status: "claimed", endedAt: undefined });
     expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual([
       "passed",
+      "skipped",
+      "skipped",
       "running",
       "pending",
     ]);
@@ -1008,6 +1279,8 @@ describe("AgentRepository", () => {
       output,
     }))).toEqual([
       { stageKey: "prepare", status: "passed", output: undefined },
+      { stageKey: "plan", status: "skipped", output: undefined },
+      { stageKey: "plan_review", status: "skipped", output: undefined },
       { stageKey: "execute", status: "passed", output: "already persisted" },
       { stageKey: "review", status: "waiting_for_human", output: undefined },
     ]);
@@ -1036,6 +1309,8 @@ describe("AgentRepository", () => {
       errorSummary,
     }))).toEqual([
       { stageKey: "prepare", status: "passed", errorSummary: undefined },
+      { stageKey: "plan", status: "skipped", errorSummary: undefined },
+      { stageKey: "plan_review", status: "skipped", errorSummary: undefined },
       { stageKey: "execute", status: "failed", errorSummary: "original failure" },
       { stageKey: "review", status: "skipped", errorSummary: undefined },
     ]);
@@ -1112,11 +1387,13 @@ describe("AgentRepository", () => {
       "Staged review decision must target the current waiting run",
     );
     expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
-    expect(repository.listRunStages(current.run.id)[2]?.status).toBe("waiting_for_human");
+    expect(repository.listRunStages(current.run.id).find((stage) => stage.stageKey === "review")?.status)
+      .toBe("waiting_for_human");
 
     expect(repository.approveReview(exact.id, exact.payloadHash).status).toBe("approved");
     expect(repository.getWorkItem(item.id)?.state).toBe("completed");
-    expect(repository.listRunStages(current.run.id)[2]?.status).toBe("passed");
+    expect(repository.listRunStages(current.run.id).find((stage) => stage.stageKey === "review")?.status)
+      .toBe("passed");
   });
 
   it("returns the existing item without duplicating its ingestion event", () => {
@@ -1541,6 +1818,8 @@ describe("AgentRepository", () => {
     expect(result.claim.workItem.state).toBe("running");
     expect(repository.listRunStages(stale.run.id).map(({ stageKey, status }) => ({ stageKey, status }))).toEqual([
       { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "pending" },
       { stageKey: "review", status: "pending" },
     ]);
@@ -1712,11 +1991,36 @@ describe("AgentRepository", () => {
   });
 
   it("retries an interrupted staged run when its stage budget remains", () => {
-    const repository = createRepository();
+    const { database, repository } = createRepositoryFixture();
     const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-running-stage" });
     repository.transition(item.id, "ready");
     const claimedAt = new Date("2026-08-04T12:00:00.000Z");
     const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    const definitionJson = JSON.stringify(GENERAL_WORKFLOW_V1_1);
+    database.prepare(`
+      INSERT INTO workflow_versions (
+        workflow_id, version, definition_json, definition_hash, created_at
+      ) VALUES ('general', '1.1.0', ?, ?, ?)
+    `).run(
+      definitionJson,
+      `sha256:${createHash("sha256").update(definitionJson).digest("hex")}`,
+      claimedAt.toISOString(),
+    );
+    database.prepare(`
+      UPDATE runs
+      SET workflow_version = '1.1.0', selected_mode = NULL, resolved_mode = NULL,
+          policy_snapshot_json = NULL, policy_snapshot_hash = NULL,
+          yolo = 0, reduced_deliberation = 0
+      WHERE id = ?
+    `).run(stale.run.id);
+    database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(stale.run.id);
+    const insertStage = database.prepare(`
+      INSERT INTO run_stages (id, run_id, stage_key, kind, position, status)
+      VALUES (?, ?, ?, ?, ?, 'pending')
+    `);
+    GENERAL_WORKFLOW_V1_1.stages.forEach((stage, position) => {
+      insertStage.run(`legacy-stage-${position}`, stale.run.id, stage.key, stage.kind, position);
+    });
     repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "running", {}, claimedAt);
     repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "passed", {}, claimedAt);
     repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "execute", "running", {}, claimedAt);
@@ -1761,10 +2065,6 @@ describe("AgentRepository", () => {
     repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "running", {}, claimedAt);
     repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "passed", {}, claimedAt);
     repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "execute", "running", {}, claimedAt);
-    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "execute", "failed", {}, claimedAt);
-    database.prepare("UPDATE run_stages SET status = 'retrying' WHERE run_id = ? AND stage_key = 'execute'")
-      .run(stale.run.id);
-    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "execute", "running", {}, claimedAt);
     const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
     const recovery = repository.claimStaleRun(stale.run, recoveredAt)!;
 
@@ -1785,6 +2085,8 @@ describe("AgentRepository", () => {
     });
     expect(repository.listRunStages(stale.run.id).map(({ stageKey, status }) => ({ stageKey, status }))).toEqual([
       { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "failed" },
       { stageKey: "review", status: "skipped" },
     ]);
@@ -1923,7 +2225,7 @@ describe("AgentRepository", () => {
       recovery.recoveryToken,
       "not_running",
       recoveredAt,
-    )).toThrow("Persisted stages do not match workflow definition: general@1.1.0");
+    )).toThrow("Persisted stages do not match workflow definition: general@2.0.0");
     expect(repository.listRuns(item.id)[0]?.status).toBe("claimed");
   });
 
@@ -2016,6 +2318,8 @@ describe("AgentRepository", () => {
     });
     expect(repository.listRunStages(stale.id).map(({ stageKey, status }) => ({ stageKey, status }))).toEqual([
       { stageKey: "prepare", status: "cancelled" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "skipped" },
       { stageKey: "review", status: "skipped" },
     ]);

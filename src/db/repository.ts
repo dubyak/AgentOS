@@ -16,9 +16,11 @@ import type { AgentQuestion } from "../runner/adapter.js";
 import {
   parseWorkflowDefinition,
   type WorkflowDefinition,
+  type WorkflowMode,
   type WorkflowStageKind,
 } from "../workflows/definition.js";
-import { defaultWorkflowDefinition, workflowDefinition } from "../workflows/registry.js";
+import { workflowDefinition } from "../workflows/registry.js";
+import { resolveWorkflowPolicy, type ResolvedWorkflowPolicy } from "../workflows/policy.js";
 
 type Row = Record<string, SQLOutputValue>;
 type JsonValue = z.infer<ReturnType<typeof z.json>>;
@@ -70,6 +72,12 @@ export interface RunRecord {
   attemptToken: string;
   workflowId?: string;
   workflowVersion?: string;
+  selectedMode?: WorkflowMode;
+  resolvedMode?: Exclude<WorkflowMode, "workflow_default" | "deliberate">;
+  yolo: boolean;
+  reducedDeliberation: boolean;
+  policySnapshot?: string;
+  policySnapshotHash?: string;
   leaseExpiresAt?: string;
   startedAt: string;
   endedAt?: string;
@@ -274,6 +282,12 @@ function optionalNumber(row: Row, key: string): number | undefined {
   return Number(item);
 }
 
+function booleanValue(row: Row, key: string): boolean {
+  const item = numberValue(row, key);
+  if (item !== 0 && item !== 1) throw new Error(`Invalid database value for ${key}`);
+  return item === 1;
+}
+
 function parseJson(text: string): JsonValue {
   return z.json().parse(JSON.parse(text));
 }
@@ -293,6 +307,8 @@ function mapWorkItem(row: Row): WorkItem {
     metadata: optionalString(row, "metadata_json")
       ? parseJson(value(row, "metadata_json"))
       : undefined,
+    mode: optionalString(row, "mode_override"),
+    yolo: booleanValue(row, "yolo"),
     state: value(row, "state"),
     created_at: value(row, "created_at"),
     updated_at: value(row, "updated_at"),
@@ -300,8 +316,18 @@ function mapWorkItem(row: Row): WorkItem {
 }
 
 function mapRun(row: Row): RunRecord {
+  const policySnapshot = optionalString(row, "policy_snapshot_json");
+  const policySnapshotHash = optionalString(row, "policy_snapshot_hash");
+  const id = value(row, "id");
+  if (
+    (policySnapshot === undefined) !== (policySnapshotHash === undefined)
+    || (policySnapshot !== undefined
+      && createHash("sha256").update(policySnapshot).digest("hex") !== policySnapshotHash)
+  ) {
+    throw new Error(`Run policy snapshot hash mismatch: ${id}`);
+  }
   return {
-    id: value(row, "id"),
+    id,
     workItemId: value(row, "work_item_id"),
     status: value(row, "status") as RunStatus,
     engine: value(row, "engine"),
@@ -313,6 +339,12 @@ function mapRun(row: Row): RunRecord {
     attemptToken: value(row, "attempt_token"),
     workflowId: optionalString(row, "workflow_id"),
     workflowVersion: optionalString(row, "workflow_version"),
+    selectedMode: optionalString(row, "selected_mode") as WorkflowMode | undefined,
+    resolvedMode: optionalString(row, "resolved_mode") as RunRecord["resolvedMode"],
+    yolo: booleanValue(row, "yolo"),
+    reducedDeliberation: booleanValue(row, "reduced_deliberation"),
+    policySnapshot,
+    policySnapshotHash,
     leaseExpiresAt: optionalString(row, "lease_expires_at"),
     startedAt: value(row, "started_at"),
     endedAt: optionalString(row, "ended_at"),
@@ -391,6 +423,47 @@ function mapHumanGate(row: Row): HumanGateRecord {
   };
 }
 
+function claimWorkflowDefinition(workflowId: string): WorkflowDefinition | undefined {
+  const version = workflowId === "general"
+    ? "2.0.0"
+    : workflowId === "coding"
+      ? "1.0.0"
+      : undefined;
+  if (version === undefined) return undefined;
+  const definition = workflowDefinition(workflowId, version);
+  if (!definition) throw new Error(`Unknown workflow definition: ${workflowId}@${version}`);
+  return definition;
+}
+
+function isFrozenApplicabilitySkip(
+  run: RunRecord,
+  stage: Pick<RunStageRecord, "stageKey" | "status">,
+): boolean {
+  if (stage.status !== "skipped" || run.resolvedMode === undefined) return false;
+  if (stage.stageKey === "plan" || stage.stageKey === "plan_review") {
+    return run.resolvedMode === "direct";
+  }
+  if (stage.stageKey === "execute") return run.resolvedMode === "plan_only";
+  if (stage.stageKey === "review") return run.resolvedMode === "plan_only" || run.yolo;
+  return false;
+}
+
+function initialStageStatus(
+  stageKey: string,
+  policy: ResolvedWorkflowPolicy,
+): "pending" | "skipped" {
+  if (stageKey === "plan" || stageKey === "plan_review") {
+    return policy.resolvedMode === "direct" ? "skipped" : "pending";
+  }
+  if (stageKey === "execute") {
+    return policy.resolvedMode === "plan_only" ? "skipped" : "pending";
+  }
+  if (stageKey === "review") {
+    return policy.resolvedMode === "plan_only" || policy.yolo ? "skipped" : "pending";
+  }
+  return "pending";
+}
+
 export class AgentRepository {
   private readonly sensitiveValues: readonly string[];
 
@@ -431,8 +504,9 @@ export class AgentRepository {
         .prepare(`
           INSERT INTO work_items (
             id, source, source_event_id, title, workflow, payload_json, source_url,
-            requested_engine, classification, project, metadata_json, state, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?)
+            requested_engine, classification, project, metadata_json, mode_override, yolo,
+            state, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?)
           ON CONFLICT(source, source_event_id) DO NOTHING
         `)
         .run(
@@ -447,6 +521,8 @@ export class AgentRepository {
           envelope.classification ?? null,
           project ?? null,
           metadata === undefined ? null : JSON.stringify(metadata),
+          envelope.mode ?? null,
+          envelope.yolo === true ? 1 : 0,
           now,
           now,
         );
@@ -578,15 +654,23 @@ export class AgentRepository {
       }
 
       const earlier = this.database
-        .prepare("SELECT status FROM run_stages WHERE run_id = ? AND position < ? ORDER BY position")
+        .prepare("SELECT stage_key, status FROM run_stages WHERE run_id = ? AND position < ? ORDER BY position")
         .all(runId, stage.position)
-        .map((earlierRow) => value(earlierRow, "status") as RunStageStatus);
+        .map((earlierRow) => ({
+          stageKey: value(earlierRow, "stage_key"),
+          status: value(earlierRow, "status") as RunStageStatus,
+        }));
       if (status === "running" || status === "waiting_for_human") {
-        if (earlier.some((earlierStatus) => earlierStatus !== "passed")) {
+        if (earlier.some((earlierStage) => (
+          earlierStage.status !== "passed"
+          && !isFrozenApplicabilitySkip(run, earlierStage)
+        ))) {
           throw new Error(`Earlier stages must pass before ${stageKey} can start`);
         }
       }
-      if (skipping && !earlier.some((earlierStatus) => earlierStatus === "failed" || earlierStatus === "cancelled")) {
+      if (skipping && !earlier.some((earlierStage) => (
+        earlierStage.status === "failed" || earlierStage.status === "cancelled"
+      ))) {
         throw new Error(`Stage ${stageKey} can only be skipped after an earlier failure or cancellation`);
       }
 
@@ -922,7 +1006,7 @@ export class AgentRepository {
     return transaction(this.database, () => {
       const candidate = this.database
         .prepare(`
-          SELECT id, state, workflow, requested_engine
+          SELECT id, state, workflow, requested_engine, mode_override, yolo
           FROM work_items
           WHERE state = 'ready'
             AND NOT EXISTS (
@@ -951,8 +1035,14 @@ export class AgentRepository {
         .get(workItemId);
       const attemptNumber = numberValue(attemptRow!, "attempts") + 1;
       const workflow = value(candidate, "workflow");
-      const workflowDefinition = workflow === "general" ? defaultWorkflowDefinition(workflow) : undefined;
-      if (workflowDefinition) this.registerWorkflowDefinition(workflowDefinition, now);
+      const definition = claimWorkflowDefinition(workflow);
+      const policy = definition === undefined
+        ? undefined
+        : resolveWorkflowPolicy(definition, {
+            mode: (optionalString(candidate, "mode_override") ?? "workflow_default") as WorkflowMode,
+            yolo: booleanValue(candidate, "yolo"),
+          });
+      if (definition) this.registerWorkflowDefinition(definition, now);
 
       assertTransition(value(candidate, "state") as WorkState, "running");
       this.database
@@ -962,8 +1052,9 @@ export class AgentRepository {
         .prepare(`
           INSERT INTO runs (
             id, work_item_id, status, engine, attempt_number, attempt_token, lease_expires_at,
-            started_at, workflow_id, workflow_version, created_at, updated_at
-          ) VALUES (?, ?, 'claimed', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            started_at, workflow_id, workflow_version, selected_mode, resolved_mode, yolo,
+            reduced_deliberation, policy_snapshot_json, policy_snapshot_hash, created_at, updated_at
+          ) VALUES (?, ?, 'claimed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           id,
@@ -973,18 +1064,33 @@ export class AgentRepository {
           attemptToken,
           leaseExpiresAt,
           now,
-          workflowDefinition?.id ?? null,
-          workflowDefinition?.version ?? null,
+          definition?.id ?? null,
+          definition?.version ?? null,
+          policy?.selectedMode ?? null,
+          policy?.resolvedMode ?? null,
+          policy?.yolo === true ? 1 : 0,
+          policy?.reducedDeliberation === true ? 1 : 0,
+          policy?.snapshot ?? null,
+          policy?.snapshotHash ?? null,
           now,
           now,
         );
-      if (workflowDefinition) {
+      if (definition && policy) {
         const insertStage = this.database.prepare(`
-          INSERT INTO run_stages (id, run_id, stage_key, kind, position, status)
-          VALUES (?, ?, ?, ?, ?, 'pending')
+          INSERT INTO run_stages (id, run_id, stage_key, kind, position, status, ended_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
         `);
-        workflowDefinition.stages.forEach((stage, position) => {
-          insertStage.run(randomUUID(), id, stage.key, stage.kind, position);
+        definition.stages.forEach((stage, position) => {
+          const status = initialStageStatus(stage.key, policy);
+          insertStage.run(
+            randomUUID(),
+            id,
+            stage.key,
+            stage.kind,
+            position,
+            status,
+            status === "skipped" ? now : null,
+          );
         });
       }
       this.appendEvent(workItemId, id, "run.claimed", { engine, attempt: attemptNumber }, now);
@@ -1540,17 +1646,21 @@ export class AgentRepository {
       const firstUnfinished = stages[firstUnfinishedIndex];
       const prefixIsComplete = firstUnfinishedIndex >= 0
         && stages.slice(0, firstUnfinishedIndex).every((stage) => (
-          stage.status === "passed"
+          stage.status === "passed" || isFrozenApplicabilitySkip(run, stage)
         ));
       const suffixIsRecoverable = firstUnfinished !== undefined
         && stages.slice(firstUnfinishedIndex + 1).every((stage) => (
-          stage.status === "pending" || stage.status === "retrying"
+          stage.status === "pending"
+          || stage.status === "retrying"
+          || isFrozenApplicabilitySkip(run, stage)
         ));
       if (!firstUnfinished || !prefixIsComplete || !suffixIsRecoverable) {
         throw new Error(`Recovered staged run has inconsistent stage state: ${run.id}`);
       }
       if (firstUnfinished.status === "waiting_for_human") {
-        const [prepare, execute, review] = stages;
+        const prepare = stages.find((stage) => stage.stageKey === "prepare");
+        const execute = stages.find((stage) => stage.stageKey === "execute");
+        const review = stages.find((stage) => stage.stageKey === "review");
         if (
           definition.id !== "general"
           || prepare?.stageKey !== "prepare"
@@ -2091,7 +2201,9 @@ export class AgentRepository {
       if (
         !execute
         || executeIndex < 0
-        || stages.slice(0, executeIndex).some((stage) => stage.status !== "passed")
+        || stages.slice(0, executeIndex).some((stage) => (
+          stage.status !== "passed" && !isFrozenApplicabilitySkip(run, stage)
+        ))
         || (execute.status !== "running" && execute.status !== "passed")
         || !review
         || review.status !== "pending"
@@ -2120,7 +2232,9 @@ export class AgentRepository {
     if (terminalIndex < 0) throw new Error("Run outcome contradicts terminal stage history");
     const terminalStage = stages[terminalIndex]!;
     if (stages.slice(0, terminalIndex).some((stage) => (
-      stage.status !== "passed" && (!allowSkippedPrefix || stage.status !== "skipped")
+      stage.status !== "passed"
+      && !(allowSkippedPrefix && stage.status === "skipped")
+      && !isFrozenApplicabilitySkip(run, stage)
     ))) {
       throw new Error("Run outcome contradicts terminal stage history");
     }

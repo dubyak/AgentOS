@@ -210,6 +210,40 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 6,
+    sql: `
+      ALTER TABLE work_items ADD COLUMN mode_override TEXT
+        CHECK (mode_override IS NULL OR mode_override IN (
+          'workflow_default', 'direct', 'plan', 'deliberate', 'agent_selected', 'plan_only'
+        ));
+      ALTER TABLE work_items ADD COLUMN yolo INTEGER NOT NULL DEFAULT 0
+        CHECK (yolo IN (0, 1));
+
+      ALTER TABLE runs ADD COLUMN selected_mode TEXT
+        CHECK (selected_mode IS NULL OR selected_mode IN (
+          'workflow_default', 'direct', 'plan', 'deliberate', 'agent_selected', 'plan_only'
+        ));
+      ALTER TABLE runs ADD COLUMN resolved_mode TEXT
+        CHECK (resolved_mode IS NULL OR resolved_mode IN (
+          'direct', 'plan', 'agent_selected', 'plan_only'
+        ));
+      ALTER TABLE runs ADD COLUMN policy_snapshot_json TEXT;
+      ALTER TABLE runs ADD COLUMN policy_snapshot_hash TEXT
+        CHECK (
+          (policy_snapshot_hash IS NULL AND policy_snapshot_json IS NULL)
+          OR (
+            policy_snapshot_json IS NOT NULL
+            AND length(policy_snapshot_hash) = 64
+            AND policy_snapshot_hash NOT GLOB '*[^0-9a-f]*'
+          )
+        );
+      ALTER TABLE runs ADD COLUMN yolo INTEGER NOT NULL DEFAULT 0
+        CHECK (yolo IN (0, 1));
+      ALTER TABLE runs ADD COLUMN reduced_deliberation INTEGER NOT NULL DEFAULT 0
+        CHECK (reduced_deliberation IN (0, 1));
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {
