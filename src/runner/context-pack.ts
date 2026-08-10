@@ -2,7 +2,12 @@ import type { WorkItem } from "../core/schema.js";
 import type { HumanGateRecord } from "../db/repository.js";
 
 const MAX_INVOCATION_CONTEXT_BYTES = 160_000;
-const RESULT_ENVELOPE_INSTRUCTION = "Return exactly one JSON object and no surrounding prose.";
+const RESULT_ENVELOPE_INSTRUCTION = [
+  "Return exactly one JSON object and no surrounding prose.",
+  'For completion: {"status":"completed","output":"<final output>","artifacts":[]}',
+  'For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}',
+  'For failure: {"status":"failed","error":"<error>","retryable":false}',
+].join("\n");
 
 export interface InvocationContextInput {
   readonly workItem: WorkItem;

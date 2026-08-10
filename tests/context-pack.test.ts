@@ -78,7 +78,10 @@ Response: AgentOS
 ## Current objective
 Continue the interrupted execution stage.
 ## Required result envelope
-Return exactly one JSON object and no surrounding prose.`);
+Return exactly one JSON object and no surrounding prose.
+For completion: {"status":"completed","output":"<final output>","artifacts":[]}
+For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}
+For failure: {"status":"failed","error":"<error>","retryable":false}`);
   });
 
   it("produces identical UTF-8 bytes for identical persisted input", () => {
@@ -122,7 +125,10 @@ Return exactly one JSON object and no surrounding prose.`);
     const prompt = buildInvocationContext(contextInput({ humanGates: [] }));
 
     expect(prompt).toContain(`## Required result envelope
-Return exactly one JSON object and no surrounding prose.`);
+Return exactly one JSON object and no surrounding prose.
+For completion: {"status":"completed","output":"<final output>","artifacts":[]}
+For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}
+For failure: {"status":"failed","error":"<error>","retryable":false}`);
   });
 
   it("does not restore values already redacted at the repository boundary", () => {

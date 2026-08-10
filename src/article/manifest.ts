@@ -130,7 +130,11 @@ export function articleManifestInstructions(
   requiredSourcePath: string,
 ): string {
   return [
-    "Return human-readable review prose followed by exactly one JSON publication manifest block.",
+    "Return exactly one JSON object and no surrounding prose.",
+    'For completion, use {"status":"completed","output":"<article result>","artifacts":[]}.',
+    'For blocking input, use {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}.',
+    'For failure, use {"status":"failed","error":"<error>","retryable":false}.',
+    "Inside the completed output string, include human-readable review prose followed by exactly one JSON publication manifest block.",
     `Open the block with ${ARTICLE_MANIFEST_START} and close it with ${ARTICLE_MANIFEST_END}.`,
     "Do not wrap the JSON in a Markdown code fence and do not emit another manifest block.",
     `Set source_event_id exactly to ${JSON.stringify(expectedSourceEventId)}.`,

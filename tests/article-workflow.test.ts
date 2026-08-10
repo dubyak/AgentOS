@@ -20,6 +20,7 @@ import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
+import { parseAgentResultEnvelope } from "../src/runner/result-contract.js";
 import { Worker } from "../src/runner/worker.js";
 import { ArticleWorkflow } from "../src/workflows/article-workflow.js";
 
@@ -134,6 +135,20 @@ class StubAdapter extends FakeAdapter {
   }
 }
 
+class SerializedEnvelopeAdapter implements AgentAdapter {
+  readonly name = "fake";
+  calls = 0;
+  requests: Parameters<AgentAdapter["start"]>[0][] = [];
+
+  constructor(private readonly envelopes: readonly string[]) {}
+
+  async start(request: Parameters<AgentAdapter["start"]>[0]): Promise<AgentResult> {
+    this.requests.push(request);
+    const envelope = this.envelopes[this.calls++]!;
+    return parseAgentResultEnvelope(envelope);
+  }
+}
+
 function workerFor(
   fixture: ReturnType<typeof createFixture>,
   adapter: AgentAdapter,
@@ -149,14 +164,14 @@ function workerFor(
 describe("article workflow orchestration", () => {
   it("resumes from the original context snapshot and records preparation once", async () => {
     const fixture = createFixture();
-    const adapter = new StubAdapter([
-      {
+    const adapter = new SerializedEnvelopeAdapter([
+      JSON.stringify({
         status: "needs_input",
         questions: [{ id: "scope", prompt: "Which scope?" }],
         reason: "The target scope is required.",
-        suggestedAssumptions: ["Use the captured article"],
-      },
-      { status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 },
+        suggested_assumptions: ["Use the captured article"],
+      }),
+      JSON.stringify({ status: "completed", artifacts: [], output: manifestOutput() }),
     ]);
     const worker = workerFor(fixture, adapter);
 
@@ -189,8 +204,8 @@ describe("article workflow orchestration", () => {
     expect(adapter.requests[1]?.prompt).toContain("### Clarification 1");
     expect(adapter.requests[1]?.prompt).toContain("Response: captured article");
     expect(adapter.requests[1]?.prompt).toContain("Continue the interrupted execution stage.");
-    expect(adapter.requests[1]?.prompt).not.toContain(
-      "Return exactly one JSON object and no surrounding prose.",
+    expect(adapter.requests[1]?.prompt).toContain(
+      '{"status":"completed","output":"<article result>","artifacts":[]}',
     );
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
     expect(readFileSync(join(runDirectory, "article-context", "raw.md"), "utf8")).toBe(

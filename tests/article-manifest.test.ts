@@ -170,6 +170,10 @@ describe("article publication manifest", () => {
   it("generates source-bound instructions for safe, cited knowledge updates", () => {
     const instructions = articleManifestInstructions(SOURCE_EVENT_ID, SOURCE_PATH);
 
+    expect(instructions).toContain("Return exactly one JSON object and no surrounding prose.");
+    expect(instructions).toContain('{"status":"completed","output":"<article result>","artifacts":[]}');
+    expect(instructions).toContain('{"status":"needs_input"');
+    expect(instructions).toContain('{"status":"failed"');
     expect(instructions).toContain(ARTICLE_MANIFEST_START);
     expect(instructions).toContain(ARTICLE_MANIFEST_END);
     expect(instructions).toContain(SOURCE_EVENT_ID);
