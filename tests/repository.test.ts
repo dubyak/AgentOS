@@ -1351,12 +1351,46 @@ describe("AgentRepository", () => {
       first.claim.run.attemptToken,
       { artifactId: firstPlan.artifact.id, artifactHash: firstPlan.artifactHash },
     );
+    const duplicatePayload = {
+      artifact_id: firstPlan.artifact.id,
+      artifact_sha256: firstPlan.artifactHash,
+    };
+    expect(() => repository.createReview(first.item.id, {
+      runId: first.claim.run.id,
+      action: "agent.plan",
+      payload: duplicatePayload,
+      payloadHash: repository.reviewPayloadHash(duplicatePayload),
+    })).toThrow("Plan reviews must be created through pauseRunForPlanReview");
     expect(() => repository.pauseRunForPlanReview(
       first.claim.run.id,
       first.claim.run.attemptToken,
       { artifactId: firstPlan.artifact.id, artifactHash: firstPlan.artifactHash },
     )).toThrow(RunAttemptNotActiveError);
     expect(repository.listReviews(first.item.id)).toEqual([paused.review]);
+
+    repository.requestPlanRevision(
+      paused.review.id,
+      paused.review.payloadHash,
+      "Revise the approach.",
+    );
+    const continued = repository.claimPlanContinuation()!;
+    repository.transitionRunStage(
+      continued.run.id,
+      continued.run.attemptToken,
+      "plan",
+      "running",
+    );
+    const continuedStages = repository.listRunStages(first.claim.run.id);
+    expect(() => repository.pauseRunForPlanReview(
+      continued.run.id,
+      continued.run.attemptToken,
+      { artifactId: firstPlan.artifact.id, artifactHash: firstPlan.artifactHash },
+    )).toThrow("Plan artifact already has a review");
+    expect(repository.getWorkItem(first.item.id)?.state).toBe("running");
+    expect(repository.listRunStages(first.claim.run.id)).toEqual(continuedStages);
+    expect(repository.listReviews(first.item.id)).toEqual([
+      expect.objectContaining({ id: paused.review.id, status: "rejected" }),
+    ]);
   });
 
   it("approves only an exact pending plan review and continues the same run with a rotated token", () => {
@@ -1663,6 +1697,42 @@ describe("AgentRepository", () => {
     )).toThrow("Review is not a plan review");
     expect(repository.getReview(outputReview.id)).toEqual(outputReview);
     expect(repository.getWorkItem(outputItem.id)?.state).toBe("needs_review");
+  });
+
+  it("requires the plan review to be the sole pending review before deciding it", () => {
+    const repository = createRepository();
+    const planning = claimPlanningRun(repository, "plan-review-sole-pending");
+    const plan = recordPlanArtifact(
+      repository,
+      planning.claim.run.id,
+      planning.claim.run.attemptToken,
+      1,
+    );
+    const paused = repository.pauseRunForPlanReview(
+      planning.claim.run.id,
+      planning.claim.run.attemptToken,
+      { artifactId: plan.artifact.id, artifactHash: plan.artifactHash },
+    );
+    const outputPayload = { output: "Unrelated draft", exit_code: 0 };
+    repository.createReview(planning.item.id, {
+      runId: planning.claim.run.id,
+      action: "agent.output",
+      payload: outputPayload,
+      payloadHash: repository.reviewPayloadHash(outputPayload),
+    });
+    const reviewsBefore = repository.listReviews(planning.item.id);
+    const stagesBefore = repository.listRunStages(planning.claim.run.id);
+
+    expect(() => repository.approvePlanReview(paused.review.id, paused.review.payloadHash))
+      .toThrow("Plan review must be the sole pending review");
+    expect(() => repository.requestPlanRevision(
+      paused.review.id,
+      paused.review.payloadHash,
+      "Revise the plan.",
+    )).toThrow("Plan review must be the sole pending review");
+    expect(repository.getWorkItem(planning.item.id)?.state).toBe("needs_review");
+    expect(repository.listReviews(planning.item.id)).toEqual(reviewsBefore);
+    expect(repository.listRunStages(planning.claim.run.id)).toEqual(stagesBefore);
   });
 
   it("settles the associated human stage inside approval and rejection transactions", () => {

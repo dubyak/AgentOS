@@ -1027,7 +1027,7 @@ export class AgentRepository {
         action: "agent.plan",
         payload,
         payloadHash: this.reviewPayloadHash(payload),
-      }, timestamp);
+      }, timestamp, true);
       const updatedRun = this.database.prepare(`
         UPDATE runs
         SET status = 'running', process_id = NULL, process_group_id = NULL,
@@ -2149,6 +2149,7 @@ export class AgentRepository {
     workItemId: string,
     input: CreateReviewInput,
     requestedAt = new Date().toISOString(),
+    allowPlanReview = false,
   ): ReviewRecord {
     this.requireWorkItem(workItemId);
     if (input.runId && this.requireRun(input.runId).workItemId !== workItemId) {
@@ -2156,6 +2157,9 @@ export class AgentRepository {
     }
     const payload = z.json().parse(this.redact(input.payload));
     const action = this.controlValue(input.action, "review action");
+    if (action === "agent.plan" && !allowPlanReview) {
+      throw new Error("Plan reviews must be created through pauseRunForPlanReview");
+    }
     const payloadJson = JSON.stringify(payload);
     const payloadHash = this.hashPayload(payloadJson);
     if (input.payloadHash !== payloadHash) {
@@ -2309,6 +2313,7 @@ export class AgentRepository {
       if (item.state !== "needs_review" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
         throw new RunAttemptNotActiveError();
       }
+      this.assertSolePendingReview(review);
       const latestReview = this.database.prepare(`
         SELECT id FROM reviews
         WHERE run_id = ? AND action = 'agent.plan'
@@ -2414,6 +2419,7 @@ export class AgentRepository {
       if (item.state !== "needs_review" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
         throw new RunAttemptNotActiveError();
       }
+      this.assertSolePendingReview(review);
       const latestReview = this.database.prepare(`
         SELECT id FROM reviews
         WHERE run_id = ? AND action = 'agent.plan'
@@ -2804,6 +2810,15 @@ export class AgentRepository {
     const parsed = planReviewPayloadSchema.safeParse(JSON.parse(payloadJson));
     if (!parsed.success) throw new Error("Plan review payload is invalid");
     return parsed.data;
+  }
+
+  private assertSolePendingReview(review: ReviewRecord): void {
+    const pending = this.database
+      .prepare("SELECT id FROM reviews WHERE work_item_id = ? AND status = 'pending'")
+      .all(review.workItemId);
+    if (pending.length !== 1 || value(pending[0]!, "id") !== review.id) {
+      throw new Error("Plan review must be the sole pending review");
+    }
   }
 
   private requireExactPlanArtifact(
