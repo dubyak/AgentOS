@@ -109,6 +109,45 @@ function claimExecutingGeneralRun(repository: AgentRepository, sourceEventId: st
   return { item, claim };
 }
 
+function claimPlanningRun(
+  repository: AgentRepository,
+  sourceEventId: string,
+  mode: "plan" | "plan_only" = "plan",
+) {
+  const item = repository.ingest({
+    ...generalEnvelope,
+    source_event_id: sourceEventId,
+    mode,
+  });
+  repository.transition(item.id, "ready");
+  const claim = repository.claimNext({ engine: "fake" })!;
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+  return { item, claim };
+}
+
+function recordPlanArtifact(
+  repository: AgentRepository,
+  runId: string,
+  attemptToken: string,
+  round: number,
+  plan = `# Plan ${round}\n\nExecute safely.`,
+) {
+  const artifactHash = createHash("sha256").update(plan, "utf8").digest("hex");
+  const artifact = repository.recordRunArtifact(runId, attemptToken, {
+    kind: "agent.plan",
+    path: `/tmp/plan-${round}.md`,
+    metadata: {
+      label: `Plan ${round}`,
+      media_type: "text/markdown",
+      sha256: artifactHash,
+      bytes: Buffer.byteLength(plan, "utf8"),
+    },
+  });
+  return { artifact, artifactHash, plan };
+}
+
 function claimStaleArticleContinuation(repository: AgentRepository, sourceEventId: string) {
   const item = repository.ingest({ ...articleEnvelope, source_event_id: sourceEventId });
   repository.transition(item.id, "ready");
@@ -1198,6 +1237,432 @@ describe("AgentRepository", () => {
       "pending",
       "pending",
     ]);
+  });
+
+  it("parks an owned planning run behind one exact artifact-bound plan review", () => {
+    const repository = createRepository();
+    const { item, claim } = claimPlanningRun(repository, "plan-review-pause");
+    const identity = {
+      pid: 8123,
+      processGroupId: 8123,
+      startedAt: "2026-08-10T12:00:00.000Z",
+      ownershipToken: "11111111-1111-4111-8111-111111111111",
+    };
+    repository.recordProcessIdentity(claim.run.id, claim.run.attemptToken, identity);
+    const { artifact, artifactHash } = recordPlanArtifact(
+      repository,
+      claim.run.id,
+      claim.run.attemptToken,
+      1,
+    );
+
+    const paused = repository.pauseRunForPlanReview(
+      claim.run.id,
+      claim.run.attemptToken,
+      { artifactId: artifact.id, artifactHash },
+    );
+
+    expect(paused).toMatchObject({
+      workItem: { id: item.id, state: "needs_review" },
+      review: {
+        workItemId: item.id,
+        runId: claim.run.id,
+        action: "agent.plan",
+        status: "pending",
+        payloadHash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+        payload: { artifact_id: artifact.id, artifact_sha256: artifactHash },
+      },
+    });
+    expect(repository.listRuns(item.id)).toEqual([
+      expect.objectContaining({
+        id: claim.run.id,
+        status: "running",
+        attemptNumber: claim.run.attemptNumber,
+        attemptToken: claim.run.attemptToken,
+        leaseExpiresAt: undefined,
+        processId: undefined,
+        processGroupId: undefined,
+        processStartedAt: undefined,
+        processOwnershipToken: undefined,
+        endedAt: undefined,
+      }),
+    ]);
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "passed" },
+      { stageKey: "plan_review", status: "waiting_for_human" },
+      { stageKey: "execute", status: "pending" },
+      { stageKey: "review", status: "pending" },
+    ]);
+    expect(repository.listReviews(item.id)).toEqual([paused.review]);
+    expect(repository.listPlanHistory(item.id, claim.run.id)).toEqual([{
+      round: 1,
+      artifact,
+      review: paused.review,
+      revisionNotes: undefined,
+    }]);
+    expect(repository.claimPlanContinuation()).toBeUndefined();
+  });
+
+  it("fences plan review pause by the active token and exact same-run artifact hash", () => {
+    const repository = createRepository();
+    const first = claimPlanningRun(repository, "plan-review-fence-first");
+    const firstPlan = recordPlanArtifact(
+      repository,
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      1,
+    );
+    const second = claimPlanningRun(repository, "plan-review-fence-second");
+    const secondPlan = recordPlanArtifact(
+      repository,
+      second.claim.run.id,
+      second.claim.run.attemptToken,
+      1,
+      "# Other plan",
+    );
+    const stagesBefore = repository.listRunStages(first.claim.run.id);
+
+    expect(() => repository.pauseRunForPlanReview(
+      first.claim.run.id,
+      "stale-token",
+      { artifactId: firstPlan.artifact.id, artifactHash: firstPlan.artifactHash },
+    )).toThrow(RunAttemptNotActiveError);
+    expect(() => repository.pauseRunForPlanReview(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      { artifactId: firstPlan.artifact.id, artifactHash: "0".repeat(64) },
+    )).toThrow("Plan artifact hash mismatch");
+    expect(() => repository.pauseRunForPlanReview(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      { artifactId: secondPlan.artifact.id, artifactHash: secondPlan.artifactHash },
+    )).toThrow("Plan artifact does not belong to this run");
+
+    expect(repository.getWorkItem(first.item.id)?.state).toBe("running");
+    expect(repository.listRunStages(first.claim.run.id)).toEqual(stagesBefore);
+    expect(repository.listReviews(first.item.id)).toEqual([]);
+
+    const paused = repository.pauseRunForPlanReview(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      { artifactId: firstPlan.artifact.id, artifactHash: firstPlan.artifactHash },
+    );
+    expect(() => repository.pauseRunForPlanReview(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      { artifactId: firstPlan.artifact.id, artifactHash: firstPlan.artifactHash },
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listReviews(first.item.id)).toEqual([paused.review]);
+  });
+
+  it("approves only an exact pending plan review and continues the same run with a rotated token", () => {
+    const repository = createRepository();
+    const { item, claim } = claimPlanningRun(repository, "plan-review-approval");
+    const { artifact, artifactHash } = recordPlanArtifact(
+      repository,
+      claim.run.id,
+      claim.run.attemptToken,
+      1,
+    );
+    const { review } = repository.pauseRunForPlanReview(
+      claim.run.id,
+      claim.run.attemptToken,
+      { artifactId: artifact.id, artifactHash },
+    );
+
+    expect(() => repository.approvePlanReview(review.id, "sha256:wrong", "will"))
+      .toThrow("Review payload hash mismatch");
+    expect(() => repository.rejectReview(review.id, review.payloadHash, "will", "wrong path"))
+      .toThrow("Plan reviews require a specialized decision");
+    expect(repository.getReview(review.id)).toEqual(review);
+
+    const approved = repository.approvePlanReview(review.id, review.payloadHash, "will");
+    expect(approved).toMatchObject({
+      status: "approved",
+      decidedBy: "will",
+      decidedAt: expect.any(String),
+    });
+    expect(repository.getWorkItem(item.id)?.state).toBe("ready");
+    expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "plan_review"))
+      .toMatchObject({ status: "passed", endedAt: expect.any(String) });
+    expect(repository.claimNext()).toBeUndefined();
+
+    const continued = repository.claimPlanContinuation({ engine: "claude", leaseMs: 10_000 })!;
+    expect(continued.workItem.state).toBe("running");
+    expect(continued.run).toMatchObject({
+      id: claim.run.id,
+      attemptNumber: claim.run.attemptNumber,
+      status: "running",
+      leaseExpiresAt: expect.any(String),
+    });
+    expect(continued.run.attemptToken).not.toBe(claim.run.attemptToken);
+    expect(repository.listRuns(item.id)).toHaveLength(1);
+    expect(repository.heartbeat(claim.run.id, claim.run.attemptToken)).toBe(false);
+    expect(() => repository.approvePlanReview(review.id, review.payloadHash))
+      .toThrow("Review is no longer pending");
+  });
+
+  it("completes plan-only work at plan approval without making it claimable", () => {
+    const repository = createRepository();
+    const { item, claim } = claimPlanningRun(repository, "plan-only-approval", "plan_only");
+    const { artifact, artifactHash } = recordPlanArtifact(
+      repository,
+      claim.run.id,
+      claim.run.attemptToken,
+      1,
+    );
+    const { review } = repository.pauseRunForPlanReview(
+      claim.run.id,
+      claim.run.attemptToken,
+      { artifactId: artifact.id, artifactHash },
+    );
+
+    repository.approvePlanReview(review.id, review.payloadHash, "will");
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+    expect(repository.listRuns(item.id)).toEqual([
+      expect.objectContaining({
+        id: claim.run.id,
+        status: "completed",
+        leaseExpiresAt: undefined,
+        endedAt: expect.any(String),
+      }),
+    ]);
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "passed" },
+      { stageKey: "plan_review", status: "passed" },
+      { stageKey: "execute", status: "skipped" },
+      { stageKey: "review", status: "skipped" },
+    ]);
+    expect(repository.claimPlanContinuation()).toBeUndefined();
+  });
+
+  it("records notes on immutable plan revisions and makes the same attempt claimable", () => {
+    const repository = createRepository();
+    const { item, claim } = claimPlanningRun(repository, "plan-review-revision");
+    const firstPlan = recordPlanArtifact(
+      repository,
+      claim.run.id,
+      claim.run.attemptToken,
+      1,
+    );
+    const firstPause = repository.pauseRunForPlanReview(
+      claim.run.id,
+      claim.run.attemptToken,
+      { artifactId: firstPlan.artifact.id, artifactHash: firstPlan.artifactHash },
+    );
+
+    expect(() => repository.requestPlanRevision(
+      firstPause.review.id,
+      firstPause.review.payloadHash,
+      "   ",
+      "will",
+    )).toThrow("Plan revision notes are required");
+    expect(repository.getReview(firstPause.review.id)).toEqual(firstPause.review);
+
+    const rejected = repository.requestPlanRevision(
+      firstPause.review.id,
+      firstPause.review.payloadHash,
+      "Add a rollback step.",
+      "will",
+    );
+    expect(rejected).toMatchObject({
+      status: "rejected",
+      decisionNote: "Add a rollback step.",
+      decidedBy: "will",
+    });
+    expect(repository.getWorkItem(item.id)?.state).toBe("ready");
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "retrying" },
+      { stageKey: "plan_review", status: "pending" },
+      { stageKey: "execute", status: "pending" },
+      { stageKey: "review", status: "pending" },
+    ]);
+
+    const continued = repository.claimPlanContinuation()!;
+    expect(continued.run).toMatchObject({
+      id: claim.run.id,
+      attemptNumber: claim.run.attemptNumber,
+      status: "running",
+    });
+    expect(continued.run.attemptToken).not.toBe(claim.run.attemptToken);
+    repository.transitionRunStage(
+      continued.run.id,
+      continued.run.attemptToken,
+      "plan",
+      "running",
+    );
+    const secondPlan = recordPlanArtifact(
+      repository,
+      continued.run.id,
+      continued.run.attemptToken,
+      2,
+      "# Revised plan\n\nAdd rollback.",
+    );
+    const secondPause = repository.pauseRunForPlanReview(
+      continued.run.id,
+      continued.run.attemptToken,
+      { artifactId: secondPlan.artifact.id, artifactHash: secondPlan.artifactHash },
+    );
+
+    expect(repository.getArtifact(firstPlan.artifact.id)).toEqual(firstPlan.artifact);
+    expect(repository.listPlanHistory(item.id, claim.run.id).map((entry) => ({
+      round: entry.round,
+      artifactId: entry.artifact.id,
+      reviewStatus: entry.review.status,
+      revisionNotes: entry.revisionNotes,
+    }))).toEqual([
+      {
+        round: 1,
+        artifactId: firstPlan.artifact.id,
+        reviewStatus: "rejected",
+        revisionNotes: "Add a rollback step.",
+      },
+      {
+        round: 2,
+        artifactId: secondPlan.artifact.id,
+        reviewStatus: "pending",
+        revisionNotes: undefined,
+      },
+    ]);
+    expect(repository.listReviews(item.id)).toEqual([rejected, secondPause.review]);
+  });
+
+  it("blocks the third plan revision request using the frozen limit of two", () => {
+    const repository = createRepository();
+    const { item, claim } = claimPlanningRun(repository, "plan-review-limit");
+    let activeClaim = claim;
+    let blockedReviewId: string | undefined;
+
+    expect(JSON.parse(claim.run.policySnapshot!).policy.limits.planRevisions).toBe(2);
+    for (let round = 1; round <= 3; round += 1) {
+      const plan = recordPlanArtifact(
+        repository,
+        activeClaim.run.id,
+        activeClaim.run.attemptToken,
+        round,
+      );
+      const paused = repository.pauseRunForPlanReview(
+        activeClaim.run.id,
+        activeClaim.run.attemptToken,
+        { artifactId: plan.artifact.id, artifactHash: plan.artifactHash },
+      );
+      blockedReviewId = paused.review.id;
+      repository.requestPlanRevision(
+        paused.review.id,
+        paused.review.payloadHash,
+        `Revision ${round} notes.`,
+      );
+      if (round < 3) {
+        activeClaim = repository.claimPlanContinuation()!;
+        repository.transitionRunStage(
+          activeClaim.run.id,
+          activeClaim.run.attemptToken,
+          "plan",
+          "running",
+        );
+      }
+    }
+
+    expect(repository.getReview(blockedReviewId!)?.status).toBe("rejected");
+    expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
+    expect(repository.listRuns(item.id)).toEqual([
+      expect.objectContaining({
+        id: claim.run.id,
+        status: "failed",
+        leaseExpiresAt: undefined,
+        endedAt: expect.any(String),
+        errorSummary: "Plan revision limit exhausted",
+      }),
+    ]);
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "passed" },
+      { stageKey: "plan_review", status: "failed" },
+      { stageKey: "execute", status: "skipped" },
+      { stageKey: "review", status: "skipped" },
+    ]);
+    expect(repository.listReviews(item.id).map(({ status, decisionNote }) => ({
+      status,
+      decisionNote,
+    }))).toEqual([
+      { status: "rejected", decisionNote: "Revision 1 notes." },
+      { status: "rejected", decisionNote: "Revision 2 notes." },
+      { status: "rejected", decisionNote: "Revision 3 notes." },
+    ]);
+    expect(repository.claimPlanContinuation()).toBeUndefined();
+  });
+
+  it("rejects stale plan decisions, altered artifact identity, and output reviews without changes", () => {
+    const { database, repository } = createRepositoryFixture();
+    const planning = claimPlanningRun(repository, "plan-decision-fences");
+    const plan = recordPlanArtifact(
+      repository,
+      planning.claim.run.id,
+      planning.claim.run.attemptToken,
+      1,
+    );
+    const paused = repository.pauseRunForPlanReview(
+      planning.claim.run.id,
+      planning.claim.run.attemptToken,
+      { artifactId: plan.artifact.id, artifactHash: plan.artifactHash },
+    );
+    const stateBefore = repository.getWorkItem(planning.item.id);
+    const stagesBefore = repository.listRunStages(planning.claim.run.id);
+
+    database.prepare("UPDATE artifacts SET metadata_json = ? WHERE id = ?").run(
+      JSON.stringify({ sha256: "0".repeat(64) }),
+      plan.artifact.id,
+    );
+    expect(() => repository.approvePlanReview(
+      paused.review.id,
+      paused.review.payloadHash,
+    )).toThrow("Plan artifact hash mismatch");
+    expect(repository.getReview(paused.review.id)).toEqual(paused.review);
+    expect(repository.getWorkItem(planning.item.id)).toEqual(stateBefore);
+    expect(repository.listRunStages(planning.claim.run.id)).toEqual(stagesBefore);
+
+    const outputItem = repository.ingest({
+      ...slackEnvelope,
+      source_event_id: "plan-decision-output-review",
+    });
+    repository.transition(outputItem.id, "ready");
+    const outputClaim = repository.claimNext({ engine: "fake" })!;
+    const payload = { output: "Draft", exit_code: 0 };
+    repository.finishRun(outputClaim.run.id, outputClaim.run.attemptToken, {
+      state: "needs_review",
+      review: {
+        action: "agent.output",
+        payload,
+        payloadHash: repository.reviewPayloadHash(payload),
+      },
+    });
+    const outputReview = repository.listReviews(outputItem.id)[0]!;
+
+    expect(() => repository.approvePlanReview(outputReview.id, outputReview.payloadHash))
+      .toThrow("Review is not a plan review");
+    expect(() => repository.requestPlanRevision(
+      outputReview.id,
+      outputReview.payloadHash,
+      "Revise the output.",
+    )).toThrow("Review is not a plan review");
+    expect(repository.getReview(outputReview.id)).toEqual(outputReview);
+    expect(repository.getWorkItem(outputItem.id)?.state).toBe("needs_review");
   });
 
   it("settles the associated human stage inside approval and rejection transactions", () => {

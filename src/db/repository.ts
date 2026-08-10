@@ -48,6 +48,25 @@ const inputGateRequestSchema = z.strictObject({
 
 const inputGateResponseSchema = z.strictObject({ response: z.string() });
 
+const artifactSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
+
+const planArtifactMetadataSchema = z.object({
+  sha256: artifactSha256Schema,
+}).passthrough();
+
+const planReviewPayloadSchema = z.strictObject({
+  artifact_id: z.string().min(1),
+  artifact_sha256: artifactSha256Schema,
+});
+
+const frozenPlanLimitSchema = z.object({
+  policy: z.object({
+    limits: z.object({
+      planRevisions: z.number().int().min(1),
+    }).passthrough(),
+  }).passthrough(),
+}).passthrough();
+
 export interface EventRecord {
   id: number;
   workItemId: string;
@@ -140,6 +159,11 @@ export interface CreateArtifactInput {
   metadata?: unknown;
 }
 
+export interface PausePlanReviewInput {
+  artifactId: string;
+  artifactHash: string;
+}
+
 export interface ClaimOptions {
   engine?: string;
   leaseMs?: number;
@@ -223,6 +247,18 @@ export interface ReviewRecord {
   decidedAt?: string;
   decidedBy?: string;
   decisionNote?: string;
+}
+
+export interface PausePlanReviewResult {
+  review: ReviewRecord;
+  workItem: WorkItem;
+}
+
+export interface PlanHistoryRecord {
+  round: number;
+  artifact: ArtifactRecord;
+  review: ReviewRecord;
+  revisionNotes?: string;
 }
 
 export interface RepositoryOptions {
@@ -937,6 +973,86 @@ export class AgentRepository {
     });
   }
 
+  pauseRunForPlanReview(
+    runId: string,
+    attemptToken: string,
+    input: PausePlanReviewInput,
+  ): PausePlanReviewResult {
+    return transaction(this.database, () => {
+      const timestamp = new Date().toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (run.status === "cancelling") throw new RunAttemptNotActiveError();
+      const item = this.requireWorkItem(run.workItemId);
+      if (item.state !== "running") throw new RunAttemptNotActiveError();
+      const artifact = this.requireExactPlanArtifact(
+        input.artifactId,
+        input.artifactHash,
+        item.id,
+        run.id,
+      );
+      const duplicate = this.database.prepare(`
+        SELECT payload_json FROM reviews
+        WHERE run_id = ? AND action = 'agent.plan'
+      `).all(run.id).some((row) => {
+        const parsed = planReviewPayloadSchema.safeParse(JSON.parse(value(row, "payload_json")));
+        return parsed.success && parsed.data.artifact_id === artifact.id;
+      });
+      if (duplicate) throw new Error("Plan artifact already has a review");
+
+      const planRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan'")
+        .get(run.id);
+      const reviewStageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan_review'")
+        .get(run.id);
+      if (!planRow || !reviewStageRow) throw new Error("Run has no plan review stages");
+      const planStage = mapRunStage(planRow);
+      const reviewStage = mapRunStage(reviewStageRow);
+      if (planStage.status !== "running") {
+        throw new Error(`Invalid stage transition: ${planStage.status} -> passed`);
+      }
+      if (reviewStage.status !== "pending") {
+        throw new Error(`Invalid stage transition: ${reviewStage.status} -> waiting_for_human`);
+      }
+      if (this.hasPendingReview(item.id)) throw new Error("Work item already has a pending review");
+
+      this.updateSettledStage(run, planStage, "passed", timestamp);
+      this.updateSettledStage(run, reviewStage, "waiting_for_human", timestamp);
+      const payload = {
+        artifact_id: artifact.id,
+        artifact_sha256: input.artifactHash,
+      };
+      const review = this.insertReview(item.id, {
+        runId: run.id,
+        action: "agent.plan",
+        payload,
+        payloadHash: this.reviewPayloadHash(payload),
+      }, timestamp);
+      const updatedRun = this.database.prepare(`
+        UPDATE runs
+        SET status = 'running', process_id = NULL, process_group_id = NULL,
+            process_started_at = NULL, process_ownership_token = NULL,
+            lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND attempt_token = ?
+          AND status IN ('claimed', 'running') AND lease_expires_at IS NOT NULL
+      `).run(timestamp, run.id, attemptToken);
+      if (updatedRun.changes !== 1) throw new RunAttemptNotActiveError();
+      assertTransition(item.state, "needs_review");
+      const updatedWork = this.database
+        .prepare("UPDATE work_items SET state = 'needs_review', updated_at = ? WHERE id = ? AND state = 'running'")
+        .run(timestamp, item.id);
+      if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(item.id, run.id, "work.transitioned", {
+        from: item.state,
+        to: "needs_review",
+      }, timestamp);
+      return {
+        review,
+        workItem: this.requireWorkItem(item.id),
+      };
+    });
+  }
+
   transition(id: string, to: WorkState): WorkItem {
     return transaction(this.database, () => {
       const item = this.requireWorkItem(id);
@@ -988,6 +1104,94 @@ export class AgentRepository {
       const run = this.requireRun(runId);
       const attemptToken = randomUUID();
       assertTransition(item.state, "running");
+      const updatedRun = this.database.prepare(`
+        UPDATE runs
+        SET attempt_token = ?, lease_expires_at = ?, process_id = NULL,
+            process_group_id = NULL, process_started_at = NULL,
+            process_ownership_token = NULL, updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND status = 'running'
+          AND lease_expires_at IS NULL
+      `).run(attemptToken, leaseExpiresAt, timestamp, run.id, run.attemptToken);
+      if (updatedRun.changes !== 1) return undefined;
+      const updatedWork = this.database
+        .prepare("UPDATE work_items SET state = 'running', updated_at = ? WHERE id = ? AND state = 'ready'")
+        .run(timestamp, item.id);
+      if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(item.id, run.id, "run.continued", {
+        attempt: run.attemptNumber,
+      }, timestamp);
+      return {
+        workItem: this.requireWorkItem(item.id),
+        run: this.requireRun(run.id),
+      };
+    });
+  }
+
+  claimPlanContinuation(options: ClaimOptions = {}): ClaimedRun | undefined {
+    return transaction(this.database, () => {
+      const candidate = this.database.prepare(`
+        SELECT work_items.id AS work_item_id, runs.id AS run_id
+        FROM work_items
+        JOIN runs ON runs.work_item_id = work_items.id
+        JOIN run_stages AS plan
+          ON plan.run_id = runs.id AND plan.stage_key = 'plan'
+        JOIN run_stages AS plan_review
+          ON plan_review.run_id = runs.id AND plan_review.stage_key = 'plan_review'
+        WHERE work_items.state = 'ready'
+          AND runs.status = 'running'
+          AND runs.lease_expires_at IS NULL
+          AND (
+            (plan.status = 'retrying' AND plan_review.status = 'pending')
+            OR (plan.status = 'passed' AND plan_review.status = 'passed')
+          )
+          AND EXISTS (
+            SELECT 1 FROM reviews
+            WHERE reviews.run_id = runs.id
+              AND reviews.action = 'agent.plan'
+              AND reviews.status IN ('approved', 'rejected')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM reviews
+            WHERE reviews.run_id = runs.id
+              AND reviews.action = 'agent.plan'
+              AND reviews.status = 'pending'
+          )
+        ORDER BY work_items.created_at, work_items.id
+        LIMIT 1
+      `).get();
+      if (!candidate) return undefined;
+
+      const timestamp = (options.now ?? new Date()).toISOString();
+      const leaseMs = options.leaseMs ?? 30_000;
+      const leaseExpiresAt = new Date(Date.parse(timestamp) + leaseMs).toISOString();
+      const item = this.requireWorkItem(value(candidate, "work_item_id"));
+      const run = this.requireRun(value(candidate, "run_id"));
+      const latestReviewRow = this.database.prepare(`
+        SELECT * FROM reviews
+        WHERE run_id = ? AND action = 'agent.plan'
+        ORDER BY requested_at DESC, rowid DESC
+        LIMIT 1
+      `).get(run.id);
+      if (!latestReviewRow) throw new Error("Plan continuation has no plan decision");
+      const latestReview = mapReview(latestReviewRow);
+      const payload = this.parseVerifiedPlanReviewPayload(latestReviewRow, latestReview.payloadHash);
+      this.requireExactPlanArtifact(
+        payload.artifact_id,
+        payload.artifact_sha256,
+        item.id,
+        run.id,
+      );
+      const stages = this.listRunStages(run.id);
+      const planStatus = stages.find(({ stageKey }) => stageKey === "plan")?.status;
+      const reviewStatus = stages.find(({ stageKey }) => stageKey === "plan_review")?.status;
+      if (
+        (latestReview.status === "approved" && (planStatus !== "passed" || reviewStatus !== "passed"))
+        || (latestReview.status === "rejected" && (planStatus !== "retrying" || reviewStatus !== "pending"))
+      ) {
+        throw new Error("Plan continuation state does not match its latest decision");
+      }
+
+      const attemptToken = randomUUID();
       const updatedRun = this.database.prepare(`
         UPDATE runs
         SET attempt_token = ?, lease_expires_at = ?, process_id = NULL,
@@ -2004,6 +2208,32 @@ export class AgentRepository {
       .map(mapArtifact);
   }
 
+  listPlanHistory(workItemId: string, runId: string): PlanHistoryRecord[] {
+    this.requireWorkItem(workItemId);
+    const run = this.requireRun(runId);
+    if (run.workItemId !== workItemId) throw new Error("Run does not belong to work item");
+    return this.database.prepare(`
+      SELECT * FROM reviews
+      WHERE work_item_id = ? AND run_id = ? AND action = 'agent.plan'
+      ORDER BY requested_at, rowid
+    `).all(workItemId, runId).map((row, index) => {
+      const review = mapReview(row);
+      const payload = this.parseVerifiedPlanReviewPayload(row, review.payloadHash);
+      const artifact = this.requireExactPlanArtifact(
+        payload.artifact_id,
+        payload.artifact_sha256,
+        workItemId,
+        runId,
+      );
+      return {
+        round: index + 1,
+        artifact,
+        review,
+        revisionNotes: review.status === "rejected" ? review.decisionNote : undefined,
+      };
+    });
+  }
+
   getArtifact(id: string): ArtifactRecord | undefined {
     const row = this.database.prepare("SELECT * FROM artifacts WHERE id = ?").get(id);
     return row ? mapArtifact(row) : undefined;
@@ -2055,6 +2285,247 @@ export class AgentRepository {
       }));
   }
 
+  approvePlanReview(
+    id: string,
+    expectedPayloadHash: string,
+    decidedBy?: string,
+  ): ReviewRecord {
+    return transaction(this.database, () => {
+      const row = this.database.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
+      if (!row) throw new Error(`Review not found: ${id}`);
+      const review = mapReview(row);
+      if (review.status !== "pending") throw new Error("Review is no longer pending");
+      if (review.action !== "agent.plan") throw new Error("Review is not a plan review");
+      if (review.runId === undefined) throw new Error("Plan review is not bound to a run");
+      const payload = this.parseVerifiedPlanReviewPayload(row, expectedPayloadHash);
+      const item = this.requireWorkItem(review.workItemId);
+      const run = this.requireRun(review.runId);
+      this.requireExactPlanArtifact(
+        payload.artifact_id,
+        payload.artifact_sha256,
+        item.id,
+        run.id,
+      );
+      if (item.state !== "needs_review" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
+        throw new RunAttemptNotActiveError();
+      }
+      const latestReview = this.database.prepare(`
+        SELECT id FROM reviews
+        WHERE run_id = ? AND action = 'agent.plan'
+        ORDER BY requested_at DESC, rowid DESC
+        LIMIT 1
+      `).get(run.id);
+      if (!latestReview || value(latestReview, "id") !== review.id) {
+        throw new Error("Plan review is not the current review for this run");
+      }
+      const planRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan'")
+        .get(run.id);
+      const reviewStageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan_review'")
+        .get(run.id);
+      if (!planRow || !reviewStageRow) throw new Error("Run has no plan review stages");
+      const planStage = mapRunStage(planRow);
+      const reviewStage = mapRunStage(reviewStageRow);
+      if (planStage.status !== "passed" || reviewStage.status !== "waiting_for_human") {
+        throw new Error("Plan review decision requires the current waiting plan stage");
+      }
+
+      const timestamp = new Date().toISOString();
+      const safeDecidedBy = decidedBy === undefined ? undefined : String(this.redact(decidedBy));
+      const updatedReview = this.database.prepare(`
+        UPDATE reviews
+        SET status = 'approved', decided_at = ?, decided_by = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(timestamp, safeDecidedBy ?? null, review.id);
+      if (updatedReview.changes !== 1) throw new Error("Review is no longer pending");
+      this.updateSettledStage(run, reviewStage, "passed", timestamp);
+
+      const planOnly = run.resolvedMode === "plan_only";
+      if (planOnly) {
+        const stages = this.listRunStages(run.id);
+        if (stages.some((stage) => (
+          (stage.stageKey === "execute" || stage.stageKey === "review")
+          && stage.status !== "skipped"
+        ))) {
+          throw new Error("Plan-only run has invalid terminal stage state");
+        }
+        const updatedRun = this.database.prepare(`
+          UPDATE runs
+          SET status = 'completed', process_id = NULL, process_group_id = NULL,
+              process_started_at = NULL, process_ownership_token = NULL,
+              lease_expires_at = NULL, ended_at = ?, updated_at = ?
+          WHERE id = ? AND status = 'running' AND lease_expires_at IS NULL
+        `).run(timestamp, timestamp, run.id);
+        if (updatedRun.changes !== 1) throw new RunAttemptNotActiveError();
+      } else {
+        this.database
+          .prepare("UPDATE runs SET updated_at = ? WHERE id = ? AND status = 'running' AND lease_expires_at IS NULL")
+          .run(timestamp, run.id);
+      }
+      const nextState: WorkState = planOnly ? "completed" : "ready";
+      const updatedWork = this.database
+        .prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ? AND state = 'needs_review'")
+        .run(nextState, timestamp, item.id);
+      if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(item.id, run.id, "review.approved", {
+        review_id: review.id,
+        decided_by: safeDecidedBy ?? null,
+        payload_hash: review.payloadHash,
+      }, timestamp);
+      if (planOnly) {
+        this.appendEvent(item.id, run.id, "run.finished", {
+          state: "completed",
+          exit_code: null,
+          error_summary: null,
+        }, timestamp);
+      }
+      this.appendEvent(item.id, run.id, "work.transitioned", {
+        from: item.state,
+        to: nextState,
+      }, timestamp);
+      return this.requireReview(review.id);
+    });
+  }
+
+  requestPlanRevision(
+    id: string,
+    expectedPayloadHash: string,
+    notes: string,
+    decidedBy?: string,
+  ): ReviewRecord {
+    if (notes.trim().length === 0) throw new Error("Plan revision notes are required");
+    return transaction(this.database, () => {
+      const row = this.database.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
+      if (!row) throw new Error(`Review not found: ${id}`);
+      const review = mapReview(row);
+      if (review.status !== "pending") throw new Error("Review is no longer pending");
+      if (review.action !== "agent.plan") throw new Error("Review is not a plan review");
+      if (review.runId === undefined) throw new Error("Plan review is not bound to a run");
+      const payload = this.parseVerifiedPlanReviewPayload(row, expectedPayloadHash);
+      const item = this.requireWorkItem(review.workItemId);
+      const run = this.requireRun(review.runId);
+      this.requireExactPlanArtifact(
+        payload.artifact_id,
+        payload.artifact_sha256,
+        item.id,
+        run.id,
+      );
+      if (item.state !== "needs_review" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
+        throw new RunAttemptNotActiveError();
+      }
+      const latestReview = this.database.prepare(`
+        SELECT id FROM reviews
+        WHERE run_id = ? AND action = 'agent.plan'
+        ORDER BY requested_at DESC, rowid DESC
+        LIMIT 1
+      `).get(run.id);
+      if (!latestReview || value(latestReview, "id") !== review.id) {
+        throw new Error("Plan review is not the current review for this run");
+      }
+      const planRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan'")
+        .get(run.id);
+      const reviewStageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan_review'")
+        .get(run.id);
+      if (!planRow || !reviewStageRow) throw new Error("Run has no plan review stages");
+      const planStage = mapRunStage(planRow);
+      const reviewStage = mapRunStage(reviewStageRow);
+      if (planStage.status !== "passed" || reviewStage.status !== "waiting_for_human") {
+        throw new Error("Plan review decision requires the current waiting plan stage");
+      }
+
+      const limit = this.planRevisionLimit(run);
+      const rejectedCount = numberValue(this.database.prepare(`
+        SELECT COUNT(*) AS rejected_count FROM reviews
+        WHERE run_id = ? AND action = 'agent.plan' AND status = 'rejected'
+      `).get(run.id)!, "rejected_count");
+      const exhausted = rejectedCount >= limit;
+      const timestamp = new Date().toISOString();
+      const safeNotes = String(this.redact(notes));
+      const safeDecidedBy = decidedBy === undefined ? undefined : String(this.redact(decidedBy));
+      const updatedReview = this.database.prepare(`
+        UPDATE reviews
+        SET status = 'rejected', decided_at = ?, decided_by = ?, decision_note = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(timestamp, safeDecidedBy ?? null, safeNotes, review.id);
+      if (updatedReview.changes !== 1) throw new Error("Review is no longer pending");
+      this.appendEvent(item.id, run.id, "review.rejected", {
+        review_id: review.id,
+        decided_by: safeDecidedBy ?? null,
+        payload_hash: review.payloadHash,
+      }, timestamp);
+
+      if (exhausted) {
+        const errorSummary = "Plan revision limit exhausted";
+        this.settleRunStages(run, "failed", timestamp, { errorSummary });
+        const updatedRun = this.database.prepare(`
+          UPDATE runs
+          SET status = 'failed', process_id = NULL, process_group_id = NULL,
+              process_started_at = NULL, process_ownership_token = NULL,
+              lease_expires_at = NULL, ended_at = ?, error_summary = ?, updated_at = ?
+          WHERE id = ? AND status = 'running' AND lease_expires_at IS NULL
+        `).run(timestamp, errorSummary, timestamp, run.id);
+        if (updatedRun.changes !== 1) throw new RunAttemptNotActiveError();
+        const updatedWork = this.database
+          .prepare("UPDATE work_items SET state = 'blocked', updated_at = ? WHERE id = ? AND state = 'needs_review'")
+          .run(timestamp, item.id);
+        if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+        this.appendEvent(item.id, run.id, "run.finished", {
+          state: "blocked",
+          exit_code: null,
+          error_summary: errorSummary,
+        }, timestamp);
+        this.appendEvent(item.id, run.id, "work.transitioned", {
+          from: item.state,
+          to: "blocked",
+        }, timestamp);
+        return this.requireReview(review.id);
+      }
+
+      const updatedPlan = this.database.prepare(`
+        UPDATE run_stages
+        SET status = 'retrying', attempt_count = 0, started_at = NULL, ended_at = NULL,
+            output_text = NULL, error_summary = NULL
+        WHERE id = ? AND status = 'passed'
+      `).run(planStage.id);
+      const updatedReviewStage = this.database.prepare(`
+        UPDATE run_stages
+        SET status = 'pending', started_at = NULL, ended_at = NULL,
+            output_text = NULL, error_summary = NULL
+        WHERE id = ? AND status = 'waiting_for_human'
+      `).run(reviewStage.id);
+      if (updatedPlan.changes !== 1 || updatedReviewStage.changes !== 1) {
+        throw new RunAttemptNotActiveError();
+      }
+      this.appendEvent(item.id, run.id, "stage.transitioned", {
+        stage_key: "plan",
+        from: "passed",
+        to: "retrying",
+        attempt_count: 0,
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "stage.transitioned", {
+        stage_key: "plan_review",
+        from: "waiting_for_human",
+        to: "pending",
+        attempt_count: reviewStage.attemptCount,
+      }, timestamp);
+      const updatedWork = this.database
+        .prepare("UPDATE work_items SET state = 'ready', updated_at = ? WHERE id = ? AND state = 'needs_review'")
+        .run(timestamp, item.id);
+      if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+      this.database
+        .prepare("UPDATE runs SET updated_at = ? WHERE id = ? AND status = 'running' AND lease_expires_at IS NULL")
+        .run(timestamp, run.id);
+      this.appendEvent(item.id, run.id, "work.transitioned", {
+        from: item.state,
+        to: "ready",
+      }, timestamp);
+      return this.requireReview(review.id);
+    });
+  }
+
   resolveReview(
     id: string,
     decision: Exclude<ReviewStatus, "pending">,
@@ -2065,6 +2536,9 @@ export class AgentRepository {
     return transaction(this.database, () => {
       const review = this.requireReview(id);
       if (review.status !== "pending") throw new Error("Review is no longer pending");
+      if (review.action === "agent.plan") {
+        throw new Error("Plan reviews require a specialized decision");
+      }
       const item = this.requireWorkItem(review.workItemId);
       if (item.state !== "needs_review") {
         throw new Error("Review decision requires needs_review state");
@@ -2313,6 +2787,49 @@ export class AgentRepository {
       to: status,
       attempt_count: stage.attemptCount,
     }, timestamp);
+  }
+
+  private parseVerifiedPlanReviewPayload(
+    row: Row,
+    expectedPayloadHash: string,
+  ): z.infer<typeof planReviewPayloadSchema> {
+    const storedHash = value(row, "payload_hash");
+    const payloadJson = value(row, "payload_json");
+    if (
+      expectedPayloadHash !== storedHash
+      || this.hashPayload(payloadJson) !== storedHash
+    ) {
+      throw new Error("Review payload hash mismatch");
+    }
+    const parsed = planReviewPayloadSchema.safeParse(JSON.parse(payloadJson));
+    if (!parsed.success) throw new Error("Plan review payload is invalid");
+    return parsed.data;
+  }
+
+  private requireExactPlanArtifact(
+    artifactId: string,
+    expectedHash: string,
+    workItemId: string,
+    runId: string,
+  ): ArtifactRecord {
+    const artifact = this.getArtifact(artifactId);
+    if (!artifact) throw new Error(`Plan artifact not found: ${artifactId}`);
+    if (artifact.workItemId !== workItemId || artifact.runId !== runId) {
+      throw new Error("Plan artifact does not belong to this run");
+    }
+    if (artifact.kind !== "agent.plan") throw new Error("Artifact is not an agent plan");
+    const metadata = planArtifactMetadataSchema.safeParse(artifact.metadata);
+    if (!metadata.success || metadata.data.sha256 !== expectedHash) {
+      throw new Error("Plan artifact hash mismatch");
+    }
+    return artifact;
+  }
+
+  private planRevisionLimit(run: RunRecord): number {
+    if (run.policySnapshot === undefined) throw new Error("Run has no frozen planning policy");
+    const snapshot = frozenPlanLimitSchema.safeParse(JSON.parse(run.policySnapshot));
+    if (!snapshot.success) throw new Error("Run has no frozen plan revision limit");
+    return snapshot.data.policy.limits.planRevisions;
   }
 
   private requireWorkItem(id: string): WorkItem {

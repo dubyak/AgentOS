@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,9 @@ interface ContenderResult {
   id?: string;
   claimed?: boolean;
   opened?: boolean;
+  runId?: string;
+  attemptNumber?: number;
+  attemptToken?: string;
 }
 
 const contenderSource = String.raw`
@@ -36,10 +40,20 @@ const contenderSource = String.raw`
     try {
       const repository = new AgentRepository(database);
       const envelope = JSON.parse(process.env.AGENTOS_TEST_ENVELOPE);
+      const planContinuation = process.env.AGENTOS_TEST_OPERATION === "plan_continue"
+        ? repository.claimPlanContinuation()
+        : undefined;
       const result = process.env.AGENTOS_TEST_OPERATION === "open"
         ? { opened: true }
         : process.env.AGENTOS_TEST_OPERATION === "ingest"
           ? { id: repository.ingest(envelope).id }
+          : process.env.AGENTOS_TEST_OPERATION === "plan_continue"
+            ? {
+                claimed: planContinuation !== undefined,
+                runId: planContinuation?.run.id,
+                attemptNumber: planContinuation?.run.attemptNumber,
+                attemptToken: planContinuation?.run.attemptToken,
+              }
           : process.env.AGENTOS_TEST_OPERATION === "continue"
             ? { claimed: repository.claimInputContinuation() !== undefined }
             : { claimed: repository.claimNext({ engine: process.env.AGENTOS_TEST_ENGINE }) !== undefined };
@@ -57,7 +71,7 @@ const contenderSource = String.raw`
 
 async function runContenders(
   path: string,
-  operation: "open" | "ingest" | "claim" | "continue",
+  operation: "open" | "ingest" | "claim" | "continue" | "plan_continue",
   envelope: typeof slackEnvelope | Record<string, unknown> = slackEnvelope,
 ): Promise<ContenderResult[]> {
   const databaseUrl = new URL("../src/db/database.ts", import.meta.url).href;
@@ -268,6 +282,91 @@ describe("SQLite repository coordination", () => {
       ]);
       expect(verificationRepo.listRuns(item.id)[0]?.attemptToken)
         .not.toBe(originalClaim.run.attemptToken);
+      expect(verificationRepo.events(item.id).filter((event) => event.type === "run.continued"))
+        .toHaveLength(1);
+      verificationDatabase.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("grants one same-run plan continuation with a rotated token under concurrent writers", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-plan-continuation-concurrency-"));
+    const path = join(directory, "agentos.sqlite");
+
+    try {
+      const database = openDatabase(path);
+      const repository = new AgentRepository(database);
+      const item = repository.ingest({
+        ...slackEnvelope,
+        source_event_id: "plan-continuation-race",
+        workflow: "general",
+        mode: "plan",
+      });
+      repository.transition(item.id, "ready");
+      const originalClaim = repository.claimNext({ engine: "codex" })!;
+      repository.transitionRunStage(
+        originalClaim.run.id,
+        originalClaim.run.attemptToken,
+        "prepare",
+        "running",
+      );
+      repository.transitionRunStage(
+        originalClaim.run.id,
+        originalClaim.run.attemptToken,
+        "prepare",
+        "passed",
+      );
+      repository.transitionRunStage(
+        originalClaim.run.id,
+        originalClaim.run.attemptToken,
+        "plan",
+        "running",
+      );
+      const plan = "# Plan\n\nExecute safely.";
+      const artifactHash = createHash("sha256").update(plan, "utf8").digest("hex");
+      const artifact = repository.recordRunArtifact(
+        originalClaim.run.id,
+        originalClaim.run.attemptToken,
+        {
+          kind: "agent.plan",
+          path: "/tmp/plan.md",
+          metadata: {
+            sha256: artifactHash,
+            bytes: Buffer.byteLength(plan, "utf8"),
+            media_type: "text/markdown",
+          },
+        },
+      );
+      const paused = repository.pauseRunForPlanReview(
+        originalClaim.run.id,
+        originalClaim.run.attemptToken,
+        { artifactId: artifact.id, artifactHash },
+      );
+      repository.approvePlanReview(paused.review.id, paused.review.payloadHash, "reviewer");
+      database.close();
+
+      const claims = await runContenders(path, "plan_continue");
+      expect(claims.map((result) => result.claimed).sort()).toEqual([false, true]);
+      const winner = claims.find((result) => result.claimed)!;
+      expect(winner).toMatchObject({
+        runId: originalClaim.run.id,
+        attemptNumber: originalClaim.run.attemptNumber,
+        attemptToken: expect.any(String),
+      });
+      expect(winner.attemptToken).not.toBe(originalClaim.run.attemptToken);
+
+      const verificationDatabase = openDatabase(path);
+      const verificationRepo = new AgentRepository(verificationDatabase);
+      expect(verificationRepo.listRuns(item.id)).toEqual([
+        expect.objectContaining({
+          id: originalClaim.run.id,
+          attemptNumber: originalClaim.run.attemptNumber,
+          attemptToken: winner.attemptToken,
+          status: "running",
+          leaseExpiresAt: expect.any(String),
+        }),
+      ]);
       expect(verificationRepo.events(item.id).filter((event) => event.type === "run.continued"))
         .toHaveLength(1);
       verificationDatabase.close();
