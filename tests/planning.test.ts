@@ -76,6 +76,22 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`);
     }
   });
 
+  it("advertises only a plan decision for explicit planning modes", () => {
+    for (const mode of ["plan", "plan_only"] as const) {
+      const prompt = buildPlanningPrompt({
+        workItem: workItem(),
+        mode,
+        role: "planner",
+      });
+
+      expect(prompt).toContain(
+        'For completion: {"status":"completed","output":"{\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}","artifacts":[]}',
+      );
+      expect(prompt).toContain("Produce an explicit plan for this work. Do not return a direct decision.");
+      expect(prompt).not.toContain('\\"decision\\":\\"direct\\"');
+    }
+  });
+
   it("accepts either strict decision shape for Agent-selected mode", () => {
     expect(parsePlanningOutput('{"decision":"direct"}')).toEqual({
       decision: "direct",

@@ -80,12 +80,17 @@ const STANDARD_RESULT_ENVELOPE = [
   'For failure: {"status":"failed","error":"<error>","retryable":false}',
 ].join("\n");
 
-const PLANNING_RESULT_ENVELOPE = [
-  "Return exactly one JSON object and no surrounding prose.",
-  'For completion: {"status":"completed","output":"{\\"decision\\":\\"direct\\"} or {\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}","artifacts":[]}',
-  'For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}',
-  'For failure: {"status":"failed","error":"<error>","retryable":false}',
-].join("\n");
+function planningResultEnvelope(mode: PlanningMode): string {
+  const output = mode === "agent_selected"
+    ? '{\\"decision\\":\\"direct\\"} or {\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}'
+    : '{\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}';
+  return [
+    "Return exactly one JSON object and no surrounding prose.",
+    `For completion: {"status":"completed","output":"${output}","artifacts":[]}`,
+    'For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}',
+    'For failure: {"status":"failed","error":"<error>","retryable":false}',
+  ].join("\n");
+}
 
 export function buildPlanningPrompt(input: PlanningPromptInput): string {
   const redactedInput = redactInput(input, input.sensitiveValues);
@@ -107,9 +112,11 @@ export function buildPlanningPrompt(input: PlanningPromptInput): string {
   }
   lines.push(
     "## Current objective",
-    "Decide whether this work should execute directly or needs an explicit plan.",
+    redactedInput.mode === "agent_selected"
+      ? "Decide whether this work should execute directly or needs an explicit plan."
+      : "Produce an explicit plan for this work. Do not return a direct decision.",
     "## Required result envelope",
-    PLANNING_RESULT_ENVELOPE,
+    planningResultEnvelope(redactedInput.mode),
   );
   return assertContextSize(lines.join("\n"), "Planning");
 }
