@@ -1463,13 +1463,10 @@ export class AgentRepository {
 
       const item = this.requireWorkItem(run.workItemId);
       const stages = this.listRunStages(run.id);
-      if (
-        item.workflow === "article"
-        && run.workflowId === undefined
-        && run.workflowVersion === undefined
-      ) {
+      if (run.workflowId === undefined && run.workflowVersion === undefined) {
+        const recoveryLabel = item.workflow === "article" ? "Article" : "unversioned";
         if (stages.length !== 0) {
-          throw new Error(`Recovered Article run has inconsistent stage state: ${run.id}`);
+          throw new Error(`Recovered ${recoveryLabel} run has inconsistent stage state: ${run.id}`);
         }
         const newestInputRow = this.database.prepare(`
           SELECT * FROM human_gates
@@ -1481,7 +1478,7 @@ export class AgentRepository {
         try {
           newestInput = newestInputRow === undefined ? undefined : mapHumanGate(newestInputRow);
         } catch {
-          throw new Error(`Recovered Article run has inconsistent input gate state: ${run.id}`);
+          throw new Error(`Recovered ${recoveryLabel} run has inconsistent input gate state: ${run.id}`);
         }
         if (
           newestInput === undefined
@@ -1489,7 +1486,7 @@ export class AgentRepository {
           || newestInput.status !== "responded"
           || newestInput.response === undefined
         ) {
-          throw new Error(`Recovered Article run has inconsistent input gate state: ${run.id}`);
+          throw new Error(`Recovered ${recoveryLabel} run has inconsistent input gate state: ${run.id}`);
         }
         const updatedRun = this.database.prepare(`
           UPDATE runs

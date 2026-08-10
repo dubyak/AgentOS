@@ -383,21 +383,19 @@ export class Worker {
         }
       }
       try {
-        let articleInputContinuation = false;
-        if (this.repository.getWorkItem(claimedRun.workItemId)?.workflow === "article") {
-          try {
-            articleInputContinuation = this.repository.listHumanGates(claimedRun.workItemId)
-              .some((gate) => gate.runId === claimedRun.id);
-          } catch {
-            this.repository.recoverStaleRun(
-              claimedRun.id,
-              recoveryClaim.recoveryToken,
-              "unverified",
-              new Date(),
-              recoveryIdentity,
-            );
-            continue;
-          }
+        let inputContinuation = false;
+        try {
+          inputContinuation = this.repository.listHumanGates(claimedRun.workItemId)
+            .some((gate) => gate.runId === claimedRun.id);
+        } catch {
+          this.repository.recoverStaleRun(
+            claimedRun.id,
+            recoveryClaim.recoveryToken,
+            "unverified",
+            new Date(),
+            recoveryIdentity,
+          );
+          continue;
         }
         if (
           (
@@ -405,7 +403,7 @@ export class Worker {
               claimedRun.workflowId === "general"
               && claimedRun.workflowVersion !== undefined
             )
-            || articleInputContinuation
+            || inputContinuation
           )
           && claimedRun.status !== "cancelling"
           && outcome !== "unverified"

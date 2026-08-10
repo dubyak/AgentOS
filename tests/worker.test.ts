@@ -634,6 +634,56 @@ describe("Worker", () => {
     expect(adapter.prompts[0]).toContain("Continue the interrupted execution stage.");
   });
 
+  it("recovers a stale claimed Research continuation in the same run with its response", async () => {
+    const { repo, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Compare orchestration systems",
+      workflow: "research",
+      payload: { instructions: "Compare this harness." },
+      requested_engine: "fake",
+      project: "AgentOS",
+    });
+    repo.transition(item.id, "ready");
+    await new Worker(repo, {
+      adapters: [new FakeAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which harness?" }],
+        reason: "The comparison target is required.",
+        suggestedAssumptions: [],
+      }])],
+      runtimeDirectory: directory,
+    }).tick();
+    const gate = repo.listHumanGates(item.id)[0]!;
+    repo.respondToInputGate(gate.id, gate.requestHash, "AgentOS");
+    const stale = repo.claimInputContinuation({
+      leaseMs: 1,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    })!;
+    const adapter = new RecordingFakeAdapter([
+      { status: "completed", artifacts: [], output: "Recovered comparison", exitCode: 0 },
+    ]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    expect(await worker.tick()).toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: stale.run.id, attemptNumber: 1, status: "completed" }),
+    ]);
+    expect(repo.listRuns(item.id)[0]?.attemptToken).not.toBe(stale.run.attemptToken);
+    expect(adapter.prompts).toHaveLength(1);
+    expect(adapter.prompts[0]).toContain("Compare this harness.");
+    expect(adapter.prompts[0]).toContain("Question scope: Which harness?");
+    expect(adapter.prompts[0]).toContain("Response: AgentOS");
+    expect(adapter.prompts[0]).toContain("Continue the interrupted execution stage.");
+  });
+
   it("recovers a stale continuation claim before the waiting stage advances", async () => {
     const { repo, directory } = createStore();
     const item = enqueue(repo);

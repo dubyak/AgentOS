@@ -39,6 +39,14 @@ const articleEnvelope = {
   },
 };
 
+const researchEnvelope = {
+  ...slackEnvelope,
+  source_event_id: "research-workflow",
+  workflow: "research" as const,
+  payload: { instructions: "Compare this harness." },
+  project: "AgentOS",
+};
+
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -91,6 +99,24 @@ function claimExecutingGeneralRun(repository: AgentRepository, sourceEventId: st
 
 function claimStaleArticleContinuation(repository: AgentRepository, sourceEventId: string) {
   const item = repository.ingest({ ...articleEnvelope, source_event_id: sourceEventId });
+  repository.transition(item.id, "ready");
+  const claim = repository.claimNext({ engine: "fake" })!;
+  const paused = repository.pauseRunForInput(
+    claim.run.id,
+    claim.run.attemptToken,
+    inputGateRequest,
+  );
+  if (paused.kind !== "waiting") throw new Error("Expected a waiting input gate");
+  repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, "AgentOS");
+  const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+  const stale = repository.claimInputContinuation({ leaseMs: 1_000, now: claimedAt })!;
+  const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+  const recovery = repository.claimStaleRun(stale.run, recoveredAt)!;
+  return { item, gate: paused.gate, stale, recoveredAt, recovery };
+}
+
+function claimStaleResearchContinuation(repository: AgentRepository, sourceEventId: string) {
+  const item = repository.ingest({ ...researchEnvelope, source_event_id: sourceEventId });
   repository.transition(item.id, "ready");
   const claim = repository.claimNext({ engine: "fake" })!;
   const paused = repository.pauseRunForInput(
@@ -1551,6 +1577,67 @@ describe("AgentRepository", () => {
       "not_running",
       recoveredAt,
     )).toThrow("Recovered Article run has inconsistent input gate state");
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
+  });
+
+  it("resumes a stale unversioned Research continuation under its recovery token", () => {
+    const repository = createRepository();
+    const { item, stale, recoveredAt, recovery } = claimStaleResearchContinuation(
+      repository,
+      `research-recovery-${crypto.randomUUID()}`,
+    );
+
+    const result = repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    );
+
+    expect(result.kind).toBe("resumed");
+    if (result.kind !== "resumed") return;
+    expect(result.claim.workItem).toMatchObject({ id: item.id, state: "running" });
+    expect(result.claim.run).toMatchObject({
+      id: stale.run.id,
+      attemptNumber: 1,
+      attemptToken: recovery.recoveryToken,
+      status: "running",
+    });
+    expect(repository.listRunStages(stale.run.id)).toEqual([]);
+    expect(repository.events(item.id).at(-1)).toMatchObject({
+      type: "run.resumed",
+      data: { attempt: 1, process_recovery: "not_running" },
+    });
+  });
+
+  it.each([
+    {
+      failure: "missing persisted response",
+      corrupt(database: DatabaseSync, gateId: string) {
+        database.prepare("UPDATE human_gates SET response_json = NULL WHERE id = ?").run(gateId);
+      },
+    },
+    {
+      failure: "unexpected stage binding",
+      corrupt(database: DatabaseSync, gateId: string) {
+        database.prepare("UPDATE human_gates SET stage_key = 'execute' WHERE id = ?").run(gateId);
+      },
+    },
+  ])("rejects a stale unversioned Research continuation with $failure", ({ corrupt }) => {
+    const { database, repository } = createRepositoryFixture();
+    const { item, gate, stale, recoveredAt, recovery } = claimStaleResearchContinuation(
+      repository,
+      `research-invalid-recovery-${crypto.randomUUID()}`,
+    );
+    corrupt(database, gate.id);
+
+    expect(() => repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    )).toThrow("Recovered unversioned run has inconsistent input gate state");
     expect(repository.getWorkItem(item.id)?.state).toBe("running");
     expect(repository.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
   });
