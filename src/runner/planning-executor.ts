@@ -220,9 +220,20 @@ function readVerifiedPlan(
   const expectedPath = planPath(runDirectory, round);
   if (resolve(artifact.path) !== expectedPath) throw new Error("Plan artifact path is invalid");
   const metadata = parsePlanMetadata(artifact, claim, round);
+  const content = readPhysicalPlan(expectedPath);
+  if (content.byteLength !== metadata.bytes) {
+    throw new Error("Plan artifact bytes do not match metadata");
+  }
+  if (createHash("sha256").update(content).digest("hex") !== metadata.sha256) {
+    throw new Error("Plan artifact hash does not match metadata");
+  }
+  return content.toString("utf8");
+}
+
+function readPhysicalPlan(path: string): Buffer {
   let descriptor: number | undefined;
   try {
-    const pathStatus = lstatSync(expectedPath);
+    const pathStatus = lstatSync(path);
     if (
       pathStatus.isSymbolicLink()
       || !pathStatus.isFile()
@@ -230,16 +241,12 @@ function readVerifiedPlan(
     ) {
       throw new Error("Plan artifact is not a read-only physical file");
     }
-    descriptor = openSync(expectedPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     const status = fstatSync(descriptor);
-    if (!status.isFile() || (status.mode & 0o777) !== 0o400 || status.size !== metadata.bytes) {
-      throw new Error("Plan artifact bytes do not match metadata");
+    if (!status.isFile() || (status.mode & 0o777) !== 0o400) {
+      throw new Error("Plan artifact is not a read-only physical file");
     }
-    const content = readFileSync(descriptor);
-    if (createHash("sha256").update(content).digest("hex") !== metadata.sha256) {
-      throw new Error("Plan artifact hash does not match metadata");
-    }
-    return content.toString("utf8");
+    return readFileSync(descriptor);
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
@@ -364,9 +371,32 @@ export function recoverPlanningCheckpoint(
     && artifact.kind === "agent.plan"
     && !reviewed.has(artifact.id)
   ));
-  if (candidates.length === 0) return false;
-  if (candidates.length !== 1) throw new Error("Recovered planning checkpoint is ambiguous");
   const round = history.length + 1;
+  if (candidates.length === 0) {
+    const path = planPath(runDirectory, round);
+    let content: Buffer;
+    try {
+      content = readPhysicalPlan(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+    const artifact = repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+      kind: "agent.plan",
+      path,
+      metadata: {
+        label: `Plan ${round}`,
+        ...expectedMetadata(claim, round, content),
+      },
+    });
+    const metadata = parsePlanMetadata(artifact, claim, round);
+    repository.pauseRunForPlanReview(claim.run.id, claim.run.attemptToken, {
+      artifactId: artifact.id,
+      artifactHash: metadata.sha256,
+    });
+    return true;
+  }
+  if (candidates.length !== 1) throw new Error("Recovered planning checkpoint is ambiguous");
   const artifact = candidates[0]!;
   readVerifiedPlan(artifact, claim, runDirectory, round);
   const metadata = parsePlanMetadata(artifact, claim, round);
@@ -425,12 +455,13 @@ export async function executePlanningStages(
 
   repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
   const history = planHistory(repository, claim, handlers.runDirectory);
+  const invocationMode = mode === "agent_selected" && history.length > 0 ? "plan" : mode;
   const policy = frozenPolicy(claim);
   let plannerResult: AgentResult;
   try {
     plannerResult = await handlers.plan(buildPlanningPrompt({
       workItem: safeWorkItem(repository, claim.workItem),
-      mode,
+      mode: invocationMode,
       role: role(policy.policy.planning.selectors),
       priorPlans: history,
     }));
@@ -457,7 +488,7 @@ export async function executePlanningStages(
 
   let decision;
   try {
-    decision = parsePlanningOutput(plannerResult.output, mode);
+    decision = parsePlanningOutput(plannerResult.output, invocationMode);
   } catch (error) {
     const result = failedResult(repository, error);
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "failed", {

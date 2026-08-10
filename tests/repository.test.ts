@@ -1769,6 +1769,47 @@ describe("AgentRepository", () => {
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
   });
 
+  it("does not resolve agent-selected direct after an explicit plan enters revision", () => {
+    const repository = createRepository();
+    const item = repository.ingest({
+      ...generalEnvelope,
+      source_event_id: "agent-selected-revision-remains-planned",
+      mode: "agent_selected",
+    });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+    const firstPlan = recordPlanArtifact(
+      repository,
+      claim.run.id,
+      claim.run.attemptToken,
+      1,
+    );
+    const paused = repository.pauseRunForPlanReview(
+      claim.run.id,
+      claim.run.attemptToken,
+      { artifactId: firstPlan.artifact.id, artifactHash: firstPlan.artifactHash },
+    );
+    repository.requestPlanRevision(
+      paused.review.id,
+      paused.review.payloadHash,
+      "Add rollback steps.",
+    );
+    const continued = repository.claimPlanContinuation()!;
+    repository.transitionRunStage(continued.run.id, continued.run.attemptToken, "plan", "running");
+    const stagesBefore = repository.listRunStages(claim.run.id);
+
+    expect(() => repository.resolveAgentSelectedDirect(
+      continued.run.id,
+      continued.run.attemptToken,
+    )).toThrow("Agent-selected revision requires a plan");
+
+    expect(repository.listRunStages(claim.run.id)).toEqual(stagesBefore);
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+  });
+
   it.each(["agent.plan", "agent.output"] as const)(
     "cancels an exact pending %s review while retaining immutable artifacts",
     (action) => {

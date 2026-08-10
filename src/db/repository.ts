@@ -1066,6 +1066,14 @@ export class AgentRepository {
       }
       const item = this.requireWorkItem(run.workItemId);
       if (item.state !== "running") throw new RunAttemptNotActiveError();
+      const priorPlanReview = this.database.prepare(`
+        SELECT 1 AS present FROM reviews
+        WHERE run_id = ? AND action = 'agent.plan'
+        LIMIT 1
+      `).get(run.id);
+      if (priorPlanReview !== undefined) {
+        throw new Error("Agent-selected revision requires a plan");
+      }
       const stages = this.listRunStages(run.id);
       const prepare = stages.find(({ stageKey }) => stageKey === "prepare");
       const plan = stages.find(({ stageKey }) => stageKey === "plan");

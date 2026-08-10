@@ -210,6 +210,38 @@ describe("executePlanningStages", () => {
     }
   });
 
+  it("requires another plan when an agent-selected plan enters revision", async () => {
+    const { repository, claim, item, runDirectory } = createClaim("agent_selected");
+    const firstReview = await parkPlan(repository, claim, runDirectory, "# Selected plan");
+    repository.requestPlanRevision(
+      firstReview.id,
+      firstReview.payloadHash,
+      "Add rollback steps.",
+    );
+    const continued = repository.claimPlanContinuation()!;
+    let executorCalls = 0;
+
+    const outcome = await executePlanningStages(repository, continued, handlers(runDirectory, {
+      plan: async (prompt) => {
+        expect(prompt).toContain("## Mode\nplan");
+        return completed('{"decision":"direct"}');
+      },
+      execute: async () => {
+        executorCalls += 1;
+        return completed("must not execute");
+      },
+    }));
+
+    expect(outcome).toMatchObject({
+      kind: "result",
+      result: { status: "failed", error: expect.stringContaining("direct is not allowed") },
+    });
+    expect(executorCalls).toBe(0);
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "plan"))
+      .toMatchObject({ status: "failed" });
+  });
+
   it("ends plan-only at approval and records one reduced deliberate fallback", async () => {
     const planOnly = createClaim("plan_only");
     let planOnlyExecutorCalls = 0;
@@ -277,6 +309,35 @@ describe("executePlanningStages", () => {
     });
 
     expect(recoverPlanningCheckpoint(repository, claim, runDirectory)).toBe(true);
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repository.listReviews(item.id)).toHaveLength(1);
+  });
+
+  it("adopts a read-only plan file when a crash precedes its artifact insert", () => {
+    const { repository, claim, item, runDirectory } = createClaim("plan");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+    const path = join(runDirectory, "plans", "round-1", "plan.md");
+    mkdirSync(join(runDirectory, "plans", "round-1"), { recursive: true, mode: 0o700 });
+    const plan = "# Plan written before crash";
+    writeFileSync(path, plan, { mode: 0o600 });
+    chmodSync(path, 0o400);
+
+    expect(repository.listArtifacts(item.id)).toEqual([]);
+    expect(recoverPlanningCheckpoint(repository, claim, runDirectory)).toBe(true);
+
+    const artifact = repository.listArtifacts(item.id)[0]!;
+    expect(artifact).toMatchObject({
+      kind: "agent.plan",
+      path,
+      metadata: {
+        bytes: Buffer.byteLength(plan),
+        sha256: createHash("sha256").update(plan).digest("hex"),
+        round: 1,
+        mode: "plan",
+      },
+    });
     expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
     expect(repository.listReviews(item.id)).toHaveLength(1);
   });
