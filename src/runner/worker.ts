@@ -383,9 +383,30 @@ export class Worker {
         }
       }
       try {
+        let articleInputContinuation = false;
+        if (this.repository.getWorkItem(claimedRun.workItemId)?.workflow === "article") {
+          try {
+            articleInputContinuation = this.repository.listHumanGates(claimedRun.workItemId)
+              .some((gate) => gate.runId === claimedRun.id);
+          } catch {
+            this.repository.recoverStaleRun(
+              claimedRun.id,
+              recoveryClaim.recoveryToken,
+              "unverified",
+              new Date(),
+              recoveryIdentity,
+            );
+            continue;
+          }
+        }
         if (
-          claimedRun.workflowId === "general"
-          && claimedRun.workflowVersion !== undefined
+          (
+            (
+              claimedRun.workflowId === "general"
+              && claimedRun.workflowVersion !== undefined
+            )
+            || articleInputContinuation
+          )
           && claimedRun.status !== "cancelling"
           && outcome !== "unverified"
         ) {
@@ -502,7 +523,31 @@ export class Worker {
     try {
       if (claim.workItem.workflow === "article") {
         try {
-          prepared = this.articleWorkflow.prepare(claim.workItem, runDirectory, recorder);
+          let continuationPrompt: string | undefined;
+          if (options.interactionGateId !== undefined) {
+            try {
+              continuationPrompt = buildInvocationContext({
+                workItem: claim.workItem,
+                humanGates: this.repository.listHumanGates(claim.workItem.id)
+                  .filter((gate) => gate.runId === claim.run.id),
+                currentObjective: "Continue the interrupted execution stage.",
+              });
+            } catch (error) {
+              throw new ArticleWorkflowBlockedError(
+                error instanceof Error ? error.message : String(error),
+              );
+            }
+          }
+          const recordedContext = this.repository.listArtifacts(claim.workItem.id)
+            .some((artifact) => artifact.runId === claim.run.id && artifact.kind === "article.context");
+          prepared = this.articleWorkflow.prepare(claim.workItem, runDirectory, recorder, {
+            snapshot: options.interactionGateId !== undefined || recordedContext
+              ? "required"
+              : options.reuseDirectory
+                ? "if_present"
+                : "new",
+            continuationPrompt,
+          });
         } catch (error) {
           if (error instanceof RunAttemptNotActiveError) {
             fenced = true;

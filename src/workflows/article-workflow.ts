@@ -37,6 +37,11 @@ export interface PreparedArticleWorkflow {
   context: ArticleContextPack;
 }
 
+export interface ArticlePreparationOptions {
+  snapshot: "new" | "if_present" | "required";
+  continuationPrompt?: string;
+}
+
 export interface CompletedArticleWorkflow {
   state: "completed" | "blocked" | "failed" | "cancelled";
   output: string;
@@ -113,11 +118,13 @@ export class ArticleWorkflow {
     item: WorkItem,
     runDirectory: string,
     recorder: ArticleWorkflowRecorder,
+    preparation: ArticlePreparationOptions = { snapshot: "new" },
   ): PreparedArticleWorkflow {
     const sourcePath = requiredSourcePath(item);
     const workflowInstructions = articleManifestInstructions(item.source_event_id, sourcePath);
-    const continued = hasPreparedContext(runDirectory);
-    const context = continued
+    const loadSnapshot = preparation.snapshot === "required"
+      || preparation.snapshot === "if_present" && hasPreparedContext(runDirectory);
+    const context = loadSnapshot
       ? loadArticleContextPack(item, {
           runDirectory,
           workflowInstructions,
@@ -131,7 +138,15 @@ export class ArticleWorkflow {
           maxBytes: this.options.contextMaxBytes,
           workflowInstructions,
         });
-    if (continued) return { prompt: context.prompt, context };
+    const prompt = preparation.continuationPrompt === undefined
+      ? context.prompt
+      : `${context.prompt}\n\n${preparation.continuationPrompt}`;
+    if (Buffer.byteLength(prompt, "utf8") > this.options.contextMaxBytes) {
+      throw new ArticleWorkflowBlockedError(
+        `Article continuation context exceeds ${this.options.contextMaxBytes} bytes`,
+      );
+    }
+    if (loadSnapshot) return { prompt, context };
     chmodSync(context.manifestPath, 0o400);
     recorder.artifact({
       kind: "article.context",
@@ -147,7 +162,7 @@ export class ArticleWorkflow {
       selected_paths: context.selectedPaths,
       total_bytes: context.totalBytes,
     });
-    return { prompt: context.prompt, context };
+    return { prompt, context };
   }
 
   complete(

@@ -1461,8 +1461,61 @@ export class AgentRepository {
         throw new RunAttemptNotActiveError();
       }
 
-      const definition = this.getRunWorkflowDefinition(run.id);
+      const item = this.requireWorkItem(run.workItemId);
       const stages = this.listRunStages(run.id);
+      if (
+        item.workflow === "article"
+        && run.workflowId === undefined
+        && run.workflowVersion === undefined
+      ) {
+        if (stages.length !== 0) {
+          throw new Error(`Recovered Article run has inconsistent stage state: ${run.id}`);
+        }
+        const newestInputRow = this.database.prepare(`
+          SELECT * FROM human_gates
+          WHERE run_id = ? AND kind = 'input'
+          ORDER BY round DESC
+          LIMIT 1
+        `).get(run.id);
+        let newestInput: HumanGateRecord | undefined;
+        try {
+          newestInput = newestInputRow === undefined ? undefined : mapHumanGate(newestInputRow);
+        } catch {
+          throw new Error(`Recovered Article run has inconsistent input gate state: ${run.id}`);
+        }
+        if (
+          newestInput === undefined
+          || newestInput.stageKey !== undefined
+          || newestInput.status !== "responded"
+          || newestInput.response === undefined
+        ) {
+          throw new Error(`Recovered Article run has inconsistent input gate state: ${run.id}`);
+        }
+        const updatedRun = this.database.prepare(`
+          UPDATE runs
+          SET status = 'running', process_id = NULL, process_group_id = NULL,
+              process_started_at = NULL, process_ownership_token = NULL, updated_at = ?
+          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running')
+        `).run(timestamp, run.id, recoveryToken);
+        if (updatedRun.changes !== 1) throw new RunAttemptNotActiveError();
+        const updatedWork = this.database
+          .prepare("UPDATE work_items SET state = 'running', updated_at = ? WHERE id = ? AND state = 'running'")
+          .run(timestamp, run.workItemId);
+        if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+        this.appendEvent(run.workItemId, run.id, "run.resumed", {
+          attempt: run.attemptNumber,
+          process_recovery: outcome,
+        }, timestamp);
+        return {
+          kind: "resumed",
+          claim: {
+            run: this.requireRun(run.id),
+            workItem: this.requireWorkItem(run.workItemId),
+          },
+        };
+      }
+
+      const definition = this.getRunWorkflowDefinition(run.id);
       const stagesMatch = stages.length === definition.stages.length
         && stages.every((stage, position) => {
           const expected = definition.stages[position];

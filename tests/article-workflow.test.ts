@@ -186,6 +186,9 @@ describe("article workflow orchestration", () => {
     expect(adapter.calls).toBe(2);
     expect(adapter.requests[1]?.prompt).toContain("Durable article body.");
     expect(adapter.requests[1]?.prompt).not.toContain("Changed live");
+    expect(adapter.requests[1]?.prompt).toContain("### Clarification 1");
+    expect(adapter.requests[1]?.prompt).toContain("Response: captured article");
+    expect(adapter.requests[1]?.prompt).toContain("Continue the interrupted execution stage.");
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
     expect(readFileSync(join(runDirectory, "article-context", "raw.md"), "utf8")).toBe(
       rawSnapshotBefore,
@@ -233,6 +236,125 @@ describe("article workflow orchestration", () => {
     expect(adapter.requests[1]?.prompt).toContain(ORIGINAL_INDEX.trim());
     expect(adapter.requests[1]?.prompt).not.toContain("External live-vault edit");
     expect(readFileSync(join(fixture.wikiRoot, "index.md"), "utf8")).toBe(changedIndex);
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+  });
+
+  it("blocks a continuation when its complete recorded context snapshot is missing", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "The target scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 },
+    ]);
+    const worker = workerFor(fixture, adapter);
+    await worker.tick();
+    const run = fixture.repository.listRuns(fixture.item.id)[0]!;
+    const runDirectory = join(fixture.runtimeDirectory, "runs", run.id);
+    rmSync(join(runDirectory, "article-context.json"));
+    rmSync(join(runDirectory, "article-context"), { recursive: true });
+    writeFileSync(join(fixture.wikiRoot, "AGENTS.md"), "# Changed live instructions\n");
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "captured article");
+
+    await worker.tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    expect(adapter.calls).toBe(1);
+    expect(fixture.repository.listArtifacts(fixture.item.id).filter(
+      ({ kind }) => kind === "article.context",
+    )).toHaveLength(1);
+    expect(fixture.repository.events(fixture.item.id).filter(
+      ({ type }) => type === "article.context_selected",
+    )).toHaveLength(1);
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+  });
+
+  it("blocks oversized Article continuation history before a second adapter call", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "The target scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 },
+    ]);
+    const worker = workerFor(fixture, adapter);
+    await worker.tick();
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "x".repeat(160_000));
+
+    await worker.tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    expect(adapter.calls).toBe(1);
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+  });
+
+  it("recovers a stale claimed Article continuation with its persisted response", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "The target scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 },
+    ]);
+    await workerFor(fixture, adapter).tick();
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "captured article");
+    const stale = fixture.repository.claimInputContinuation({
+      leaseMs: 1,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    })!;
+    const recoveryWorker = new Worker(fixture.repository, {
+      adapters: [adapter],
+      runtimeDirectory: fixture.runtimeDirectory,
+      article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes: 160_000 },
+      recoverProcess: async () => "not_running",
+    });
+
+    await recoveryWorker.tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.listRuns(fixture.item.id)).toEqual([
+      expect.objectContaining({ id: stale.run.id, attemptNumber: 1, status: "completed" }),
+    ]);
+    expect(fixture.repository.listRuns(fixture.item.id)[0]?.attemptToken).not.toBe(
+      stale.run.attemptToken,
+    );
+    expect(adapter.calls).toBe(2);
+    expect(adapter.requests[1]?.prompt).toContain("Response: captured article");
+    expect(fixture.repository.listArtifacts(fixture.item.id).filter(
+      ({ kind }) => kind === "article.context",
+    )).toHaveLength(1);
+  });
+
+  it("cancels an Article run while it is parked for input", async () => {
+    const fixture = createFixture();
+    const worker = workerFor(fixture, new StubAdapter([{
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "The target scope is required.",
+      suggestedAssumptions: [],
+    }]));
+    await worker.tick();
+
+    expect(await worker.cancel(fixture.item.id)).toBe(true);
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("cancelled");
+    expect(fixture.repository.listHumanGates(fixture.item.id)[0]?.status).toBe("cancelled");
+    expect(fixture.repository.listArtifacts(fixture.item.id).map(({ kind }) => kind)).toEqual([
+      "article.context",
+    ]);
+    expect(fixture.repository.listReviews(fixture.item.id)).toEqual([]);
     expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
   });
 
