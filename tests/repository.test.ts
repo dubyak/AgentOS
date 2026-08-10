@@ -62,6 +62,22 @@ function createRepository(): AgentRepository {
   return createRepositoryFixture().repository;
 }
 
+const inputGateRequest = {
+  questions: [{ id: "project", prompt: "Which project should I use?" }],
+  reason: "The request names no project.",
+  suggestedAssumptions: ["Use AgentOS"],
+} as const;
+
+function claimExecutingGeneralRun(repository: AgentRepository, sourceEventId: string) {
+  const item = repository.ingest({ ...generalEnvelope, source_event_id: sourceEventId });
+  repository.transition(item.id, "ready");
+  const claim = repository.claimNext({ engine: "fake" })!;
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+  return { item, claim };
+}
+
 describe("AgentRepository", () => {
   it("applies the versioned schema and required connection pragmas", () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-migrations-"));
@@ -79,6 +95,7 @@ describe("AgentRepository", () => {
     expect(tables).toEqual([
       "artifacts",
       "events",
+      "human_gates",
       "reviews",
       "run_stages",
       "runs",
@@ -92,6 +109,7 @@ describe("AgentRepository", () => {
       { version: 2 },
       { version: 3 },
       { version: 4 },
+      { version: 5 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -102,6 +120,145 @@ describe("AgentRepository", () => {
     expect(database.prepare("PRAGMA table_info(run_stages)").all()).toEqual(
       expect.arrayContaining([expect.objectContaining({ name: "attempt_count", dflt_value: "0" })]),
     );
+    expect(database.prepare("PRAGMA table_info(human_gates)").all().map((row) => row.name)).toEqual([
+      "id",
+      "work_item_id",
+      "run_id",
+      "stage_key",
+      "kind",
+      "status",
+      "round",
+      "limit_snapshot",
+      "request_hash",
+      "request_json",
+      "response_json",
+      "requested_at",
+      "resolved_at",
+      "resolved_by",
+    ]);
+    expect(database.prepare("PRAGMA foreign_key_list(human_gates)").all()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ table: "runs", from: "run_id", to: "id", on_delete: "CASCADE" }),
+        expect.objectContaining({ table: "work_items", from: "work_item_id", to: "id", on_delete: "CASCADE" }),
+      ]),
+    );
+    const gateTableSql = String(database.prepare(
+      "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'human_gates'",
+    ).get()?.sql);
+    expect(gateTableSql).toContain("UNIQUE(run_id, kind, round)");
+    expect(gateTableSql).toContain("request_hash GLOB 'sha256:*'");
+  });
+
+  it("preserves version-4 rows and foreign keys while adding input gates", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-migration-5-upgrade-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    const legacyDatabase = openDatabase(databasePath);
+    legacyDatabase.exec("PRAGMA foreign_keys=OFF");
+    legacyDatabase.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE work_items_v4 (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        source_event_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        workflow TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        source_url TEXT,
+        requested_engine TEXT,
+        classification TEXT,
+        project TEXT,
+        metadata_json TEXT,
+        state TEXT NOT NULL CHECK (state IN (
+          'inbox', 'ready', 'running', 'needs_review', 'blocked', 'failed', 'cancelled', 'completed'
+        )),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(source, source_event_id)
+      );
+      INSERT INTO work_items_v4 SELECT * FROM work_items;
+      DROP TABLE work_items;
+      ALTER TABLE work_items_v4 RENAME TO work_items;
+      DROP TABLE IF EXISTS human_gates;
+      DELETE FROM schema_migrations WHERE version = 5;
+      COMMIT;
+    `);
+    legacyDatabase.exec("PRAGMA foreign_keys=ON");
+    legacyDatabase.exec(`
+      INSERT INTO work_items (
+        id, source, source_event_id, title, workflow, payload_json, state, created_at, updated_at
+      ) VALUES (
+        'legacy-work', 'slack', 'legacy-event', 'Legacy item', 'general', '{}', 'needs_review',
+        '2026-08-09T00:00:00.000Z', '2026-08-09T00:00:00.000Z'
+      );
+      INSERT INTO workflow_versions (
+        workflow_id, version, definition_json, definition_hash, created_at
+      ) VALUES (
+        'general', 'legacy', '{}', 'sha256:legacy', '2026-08-09T00:00:00.000Z'
+      );
+      INSERT INTO runs (
+        id, work_item_id, status, engine, attempt_number, attempt_token, started_at,
+        workflow_id, workflow_version, created_at, updated_at
+      ) VALUES (
+        'legacy-run', 'legacy-work', 'completed', 'codex', 1, 'legacy-token',
+        '2026-08-09T00:00:00.000Z', 'general', 'legacy',
+        '2026-08-09T00:00:00.000Z', '2026-08-09T00:00:00.000Z'
+      );
+      INSERT INTO run_stages (
+        id, run_id, stage_key, kind, position, status, attempt_count, started_at, ended_at
+      ) VALUES (
+        'legacy-stage', 'legacy-run', 'execute', 'agent', 0, 'passed', 1,
+        '2026-08-09T00:00:00.000Z', '2026-08-09T00:01:00.000Z'
+      );
+      INSERT INTO reviews (
+        id, work_item_id, run_id, action, payload_hash, payload_json, status, requested_at
+      ) VALUES (
+        'legacy-review', 'legacy-work', 'legacy-run', 'agent.output', 'sha256:legacy', '{}',
+        'approved', '2026-08-09T00:01:00.000Z'
+      );
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, created_at)
+      VALUES (
+        'legacy-artifact', 'legacy-work', 'legacy-run', 'final', '/tmp/legacy.txt',
+        '2026-08-09T00:01:00.000Z'
+      );
+      INSERT INTO events (work_item_id, run_id, type, data_json, created_at)
+      VALUES (
+        'legacy-work', 'legacy-run', 'legacy.event', '{}', '2026-08-09T00:01:00.000Z'
+      );
+    `);
+    legacyDatabase.close();
+
+    const database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const repository = new AgentRepository(database);
+
+    expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([
+      { version: 1 },
+      { version: 2 },
+      { version: 3 },
+      { version: 4 },
+      { version: 5 },
+    ]);
+    expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
+    expect(repository.listRuns("legacy-work")).toEqual([
+      expect.objectContaining({ id: "legacy-run", workflowId: "general", workflowVersion: "legacy" }),
+    ]);
+    expect(repository.listRunStages("legacy-run")).toEqual([
+      expect.objectContaining({ id: "legacy-stage", status: "passed", attemptCount: 1 }),
+    ]);
+    expect(repository.listReviews("legacy-work")).toEqual([
+      expect.objectContaining({ id: "legacy-review", status: "approved" }),
+    ]);
+    expect(repository.listArtifacts("legacy-work")).toEqual([
+      expect.objectContaining({ id: "legacy-artifact", path: "/tmp/legacy.txt" }),
+    ]);
+    expect(repository.events("legacy-work")).toEqual([
+      expect.objectContaining({ type: "legacy.event" }),
+    ]);
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
   });
 
   it("upgrades version-3 stage rows with attempt counts matching their status", () => {
@@ -113,6 +270,23 @@ describe("AgentRepository", () => {
       INSERT INTO schema_migrations VALUES (1, '2026-08-09T00:00:00.000Z');
       INSERT INTO schema_migrations VALUES (2, '2026-08-09T00:00:00.000Z');
       INSERT INTO schema_migrations VALUES (3, '2026-08-09T00:00:00.000Z');
+      CREATE TABLE work_items (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        source_event_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        workflow TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        source_url TEXT,
+        requested_engine TEXT,
+        classification TEXT,
+        project TEXT,
+        metadata_json TEXT,
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(source, source_event_id)
+      );
       CREATE TABLE run_stages (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -150,6 +324,251 @@ describe("AgentRepository", () => {
       { status: "skipped", attempt_count: 0 },
       { status: "cancelled", attempt_count: 1 },
     ]);
+  });
+
+  it("parks a versioned general execution behind an immutable input gate", () => {
+    const { repository } = createRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "first-input-gate");
+    const identity = {
+      pid: 8123,
+      processGroupId: 8123,
+      startedAt: "2026-08-09T12:00:00.000Z",
+      ownershipToken: "11111111-1111-4111-8111-111111111111",
+    };
+    repository.recordProcessIdentity(claim.run.id, claim.run.attemptToken, identity);
+
+    const paused = repository.pauseRunForInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      inputGateRequest,
+    );
+
+    expect(paused).toMatchObject({
+      kind: "waiting",
+      workItem: { id: item.id, state: "needs_input" },
+      gate: {
+        workItemId: item.id,
+        runId: claim.run.id,
+        stageKey: "execute",
+        kind: "input",
+        status: "pending",
+        round: 1,
+        limitSnapshot: 3,
+        request: inputGateRequest,
+      },
+    });
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting gate");
+    expect(paused.gate.requestHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(repository.listHumanGates(item.id)).toEqual([paused.gate]);
+    expect(repository.listRuns(item.id)).toEqual([
+      expect.objectContaining({
+        id: claim.run.id,
+        status: "running",
+        attemptNumber: 1,
+        attemptToken: claim.run.attemptToken,
+        leaseExpiresAt: undefined,
+        processId: undefined,
+        processGroupId: undefined,
+        processStartedAt: undefined,
+        processOwnershipToken: undefined,
+        endedAt: undefined,
+      }),
+    ]);
+    expect(repository.listRunStages(claim.run.id).map((stage) => ({
+      stageKey: stage.stageKey,
+      status: stage.status,
+      attemptCount: stage.attemptCount,
+      endedAt: stage.endedAt,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", attemptCount: 1, endedAt: expect.any(String) },
+      { stageKey: "execute", status: "waiting_for_human", attemptCount: 1, endedAt: undefined },
+      { stageKey: "review", status: "pending", attemptCount: 0, endedAt: undefined },
+    ]);
+    expect(repository.events(item.id).slice(-3).map((event) => event.type)).toEqual([
+      "stage.transitioned",
+      "gate.requested",
+      "work.transitioned",
+    ]);
+  });
+
+  it("verifies input request bytes before responding and continues the same fenced run", () => {
+    const { database, repository } = createRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "respond-input-gate");
+    const paused = repository.pauseRunForInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      inputGateRequest,
+    );
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting gate");
+    const gate = paused.gate;
+
+    expect(() => repository.transition(item.id, "ready")).toThrow(
+      "Pending input gate must be resolved through an input decision",
+    );
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_input");
+    expect(() => repository.respondToInputGate(gate.id, "sha256:wrong", "AgentOS", "will"))
+      .toThrow("Input gate request hash mismatch");
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_input");
+    expect(repository.listHumanGates(item.id)).toEqual([gate]);
+
+    const originalRequestJson = String(database.prepare(
+      "SELECT request_json FROM human_gates WHERE id = ?",
+    ).get(gate.id)?.request_json);
+    database.prepare("UPDATE human_gates SET request_json = ? WHERE id = ?")
+      .run(`${originalRequestJson} `, gate.id);
+    expect(() => repository.respondToInputGate(gate.id, gate.requestHash, "AgentOS", "will"))
+      .toThrow("Input gate request hash mismatch");
+    expect(repository.listHumanGates(item.id)[0]).toMatchObject({ status: "pending" });
+    database.prepare("UPDATE human_gates SET request_json = ? WHERE id = ?")
+      .run(originalRequestJson, gate.id);
+
+    const responded = repository.respondToInputGate(gate.id, gate.requestHash, "AgentOS", "will");
+    expect(responded).toMatchObject({
+      ...gate,
+      status: "responded",
+      response: { response: "AgentOS" },
+      resolvedBy: "will",
+      resolvedAt: expect.any(String),
+    });
+    expect(repository.getWorkItem(item.id)?.state).toBe("ready");
+    expect(repository.listRuns(item.id)).toHaveLength(1);
+    expect(repository.claimNext({ engine: "claude" })).toBeUndefined();
+    expect(repository.listRuns(item.id)).toHaveLength(1);
+    expect(() => repository.respondToInputGate(gate.id, gate.requestHash, "duplicate"))
+      .toThrow("Input gate is no longer pending");
+    expect(repository.listHumanGates(item.id)).toEqual([responded]);
+
+    const continued = repository.claimInputContinuation({ leaseMs: 10_000 })!;
+    expect(continued.workItem.state).toBe("running");
+    expect(continued.run).toMatchObject({
+      id: claim.run.id,
+      attemptNumber: claim.run.attemptNumber,
+      status: "running",
+      leaseExpiresAt: expect.any(String),
+    });
+    expect(continued.run.attemptToken).not.toBe(claim.run.attemptToken);
+    expect(repository.listRuns(item.id)).toHaveLength(1);
+    expect(() => repository.pauseRunForInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      inputGateRequest,
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.heartbeat(claim.run.id, claim.run.attemptToken)).toBe(false);
+    expect(() => repository.finishRun(claim.run.id, claim.run.attemptToken, { state: "failed" }))
+      .toThrow(RunAttemptNotActiveError);
+  });
+
+  it("redacts and validates input gate requests and responses before persistence", () => {
+    const { database, repository } = createSensitiveRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "redacted-input-gate");
+
+    expect(() => repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {
+      questions: [{ id: "", prompt: "Which installation-secret?" }],
+      reason: "installation-secret",
+      suggestedAssumptions: [],
+    })).toThrow();
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.listHumanGates(item.id)).toEqual([]);
+
+    const paused = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {
+      questions: [{ id: "project", prompt: "Which installation-secret?" }],
+      reason: "installation-secret",
+      suggestedAssumptions: ["installation-secret"],
+    });
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting gate");
+    expect(paused.gate.request).toEqual({
+      questions: [{ id: "project", prompt: "Which [REDACTED]?" }],
+      reason: "[REDACTED]",
+      suggestedAssumptions: ["[REDACTED]"],
+    });
+    const responded = repository.respondToInputGate(
+      paused.gate.id,
+      paused.gate.requestHash,
+      "installation-secret",
+      "installation-secret",
+    );
+    expect(responded.response).toEqual({ response: "[REDACTED]" });
+    expect(responded.resolvedBy).toBe("[REDACTED]");
+    expect(JSON.stringify(database.prepare("SELECT * FROM human_gates").all()))
+      .not.toContain("installation-secret");
+  });
+
+  it("cancels a pending gate, its run, work item, and unfinished stages atomically", () => {
+    const repository = createRepository();
+    const { item, claim } = claimExecutingGeneralRun(repository, "cancel-input-gate");
+    const paused = repository.pauseRunForInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      inputGateRequest,
+    );
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting gate");
+
+    expect(() => repository.cancelInputGate(paused.gate.id, "sha256:wrong", "will"))
+      .toThrow("Input gate request hash mismatch");
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_input");
+    expect(repository.listHumanGates(item.id)[0]).toMatchObject({ status: "pending" });
+
+    const cancelled = repository.cancelInputGate(
+      paused.gate.id,
+      paused.gate.requestHash,
+      "will",
+    );
+    expect(cancelled).toMatchObject({
+      status: "cancelled",
+      resolvedAt: expect.any(String),
+      resolvedBy: "will",
+    });
+    expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      id: claim.run.id,
+      status: "cancelled",
+      leaseExpiresAt: undefined,
+      endedAt: expect.any(String),
+    });
+    expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual([
+      "passed",
+      "cancelled",
+      "cancelled",
+    ]);
+  });
+
+  it("blocks a fourth input request while preserving the first three gate rounds", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "gate-limit" });
+    repository.transition(item.id, "ready");
+    let claim = repository.claimNext({ engine: "fake" })!;
+
+    for (let round = 1; round <= 3; round += 1) {
+      const paused = repository.pauseRunForInput(
+        claim.run.id,
+        claim.run.attemptToken,
+        {
+          ...inputGateRequest,
+          reason: `Round ${round}`,
+        },
+        round === 1 ? 3 : 99,
+      );
+      if (paused.kind !== "waiting") throw new Error(`Expected waiting round ${round}`);
+      expect(paused.gate).toMatchObject({ round, limitSnapshot: 3, status: "pending" });
+      repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, `response-${round}`);
+      claim = repository.claimInputContinuation()!;
+    }
+    const priorGates = repository.listHumanGates(item.id);
+
+    const exhausted = repository.pauseRunForInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      inputGateRequest,
+      99,
+    );
+
+    expect(exhausted).toMatchObject({ kind: "limit_exhausted", workItem: { state: "blocked" } });
+    expect(repository.listHumanGates(item.id)).toEqual(priorGates);
+    expect(repository.listHumanGates(item.id)).toHaveLength(3);
+    expect(repository.events(item.id).at(-1)).toMatchObject({
+      type: "gate.limit_exhausted",
+      data: { limit: 3 },
+    });
   });
 
   it("snapshots general@1.1.0 and creates its exact pending stage sequence when claimed", () => {

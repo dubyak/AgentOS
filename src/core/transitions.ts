@@ -3,7 +3,8 @@ import type { WorkState } from "./schema.js";
 const ALLOWED: Record<WorkState, readonly WorkState[]> = {
   inbox: ["ready", "cancelled"],
   ready: ["running", "cancelled"],
-  running: ["needs_review", "blocked", "failed", "cancelled", "completed"],
+  running: ["needs_input", "needs_review", "blocked", "failed", "cancelled", "completed"],
+  needs_input: ["ready", "cancelled"],
   needs_review: ["blocked", "cancelled", "completed"],
   blocked: ["ready", "failed", "cancelled"],
   failed: ["ready", "cancelled"],

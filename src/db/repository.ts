@@ -12,6 +12,7 @@ import {
   workItemSchema,
 } from "../core/schema.js";
 import { assertTransition } from "../core/transitions.js";
+import type { AgentQuestion } from "../runner/adapter.js";
 import {
   parseWorkflowDefinition,
   type WorkflowDefinition,
@@ -21,6 +22,29 @@ import { defaultWorkflowDefinition, workflowDefinition } from "../workflows/regi
 
 type Row = Record<string, SQLOutputValue>;
 type JsonValue = z.infer<ReturnType<typeof z.json>>;
+
+const inputGateRequestSchema = z.strictObject({
+  questions: z.array(z.strictObject({
+    id: z.string().refine((questionId) => questionId.trim().length > 0),
+    prompt: z.string().max(4_000),
+  })).max(5).superRefine((questions, context) => {
+    const ids = new Set<string>();
+    questions.forEach((question, index) => {
+      if (ids.has(question.id)) {
+        context.addIssue({
+          code: "custom",
+          message: "Question IDs must be unique",
+          path: [index, "id"],
+        });
+      }
+      ids.add(question.id);
+    });
+  }),
+  reason: z.string().max(4_000).refine((reason) => reason.trim().length > 0),
+  suggestedAssumptions: z.array(z.string().max(2_000)).max(10),
+});
+
+const inputGateResponseSchema = z.strictObject({ response: z.string() });
 
 export interface EventRecord {
   id: number;
@@ -118,6 +142,33 @@ export interface ClaimedRun {
   workItem: WorkItem;
   run: RunRecord;
 }
+
+export interface InputGateRequest {
+  questions: readonly AgentQuestion[];
+  reason: string;
+  suggestedAssumptions: readonly string[];
+}
+
+export interface HumanGateRecord {
+  id: string;
+  workItemId: string;
+  runId: string;
+  stageKey?: string;
+  kind: "input";
+  status: "pending" | "responded" | "cancelled";
+  round: number;
+  limitSnapshot: number;
+  requestHash: string;
+  request: InputGateRequest;
+  response?: { response: string };
+  requestedAt: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+}
+
+export type PauseForInputResult =
+  | { kind: "waiting"; gate: HumanGateRecord; workItem: WorkItem }
+  | { kind: "limit_exhausted"; workItem: WorkItem };
 
 export interface StaleRunRecoveryClaim {
   run: RunRecord;
@@ -318,6 +369,28 @@ function mapArtifact(row: Row): ArtifactRecord {
   };
 }
 
+function mapHumanGate(row: Row): HumanGateRecord {
+  const responseJson = optionalString(row, "response_json");
+  return {
+    id: value(row, "id"),
+    workItemId: value(row, "work_item_id"),
+    runId: value(row, "run_id"),
+    stageKey: optionalString(row, "stage_key"),
+    kind: value(row, "kind") as "input",
+    status: value(row, "status") as HumanGateRecord["status"],
+    round: numberValue(row, "round"),
+    limitSnapshot: numberValue(row, "limit_snapshot"),
+    requestHash: value(row, "request_hash"),
+    request: inputGateRequestSchema.parse(JSON.parse(value(row, "request_json"))),
+    response: responseJson === undefined
+      ? undefined
+      : inputGateResponseSchema.parse(JSON.parse(responseJson)),
+    requestedAt: value(row, "requested_at"),
+    resolvedAt: optionalString(row, "resolved_at"),
+    resolvedBy: optionalString(row, "resolved_by"),
+  };
+}
+
 export class AgentRepository {
   private readonly sensitiveValues: readonly string[];
 
@@ -428,6 +501,15 @@ export class AgentRepository {
       .prepare("SELECT * FROM run_stages WHERE run_id = ? ORDER BY position")
       .all(runId)
       .map(mapRunStage);
+  }
+
+  listHumanGates(workItemId?: string): HumanGateRecord[] {
+    const rows = workItemId === undefined
+      ? this.database.prepare("SELECT * FROM human_gates ORDER BY requested_at, id").all()
+      : this.database
+          .prepare("SELECT * FROM human_gates WHERE work_item_id = ? ORDER BY requested_at, id")
+          .all(workItemId);
+    return rows.map(mapHumanGate);
   }
 
   getRunWorkflowDefinition(runId: string): WorkflowDefinition {
@@ -569,6 +651,133 @@ export class AgentRepository {
       .map(mapRun);
   }
 
+  pauseRunForInput(
+    runId: string,
+    attemptToken: string,
+    request: InputGateRequest,
+    clarificationLimit = 3,
+  ): PauseForInputResult {
+    return transaction(this.database, () => {
+      const timestamp = new Date().toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (run.status === "cancelling") throw new RunAttemptNotActiveError();
+      const item = this.requireWorkItem(run.workItemId);
+      if (item.state !== "running") throw new RunAttemptNotActiveError();
+
+      const sanitizedRequest = inputGateRequestSchema.parse(this.redact(request));
+      const requestJson = JSON.stringify(sanitizedRequest);
+      const requestHash = this.hashPayload(requestJson);
+      const priorGates = this.database
+        .prepare("SELECT * FROM human_gates WHERE run_id = ? AND kind = 'input' ORDER BY round")
+        .all(run.id)
+        .map(mapHumanGate);
+      if (
+        priorGates.length === 0
+        && (!Number.isSafeInteger(clarificationLimit) || clarificationLimit < 1)
+      ) {
+        throw new Error("Clarification limit must be a positive integer");
+      }
+      const limitSnapshot = priorGates[0]?.limitSnapshot ?? clarificationLimit;
+      const round = priorGates.length + 1;
+
+      let executeStage: RunStageRecord | undefined;
+      if (run.workflowId === "general" && run.workflowVersion !== undefined) {
+        const row = this.database
+          .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'execute'")
+          .get(run.id);
+        if (!row) throw new Error("Versioned general run has no execute stage");
+        executeStage = mapRunStage(row);
+        if (executeStage.status !== "running") {
+          throw new Error(`Invalid stage transition: ${executeStage.status} -> waiting_for_human`);
+        }
+      }
+
+      if (round > limitSnapshot) {
+        const errorSummary = "Clarification limit exhausted";
+        this.settleRunStages(run, "failed", timestamp, { errorSummary });
+        this.database.prepare(`
+          UPDATE runs
+          SET status = 'failed', process_id = NULL, process_group_id = NULL,
+              process_started_at = NULL, process_ownership_token = NULL,
+              lease_expires_at = NULL, ended_at = ?, error_summary = ?, updated_at = ?
+          WHERE id = ? AND attempt_token = ?
+        `).run(timestamp, errorSummary, timestamp, run.id, attemptToken);
+        assertTransition(item.state, "blocked");
+        this.database
+          .prepare("UPDATE work_items SET state = 'blocked', updated_at = ? WHERE id = ?")
+          .run(timestamp, item.id);
+        this.appendEvent(item.id, run.id, "work.transitioned", {
+          from: item.state,
+          to: "blocked",
+        }, timestamp);
+        this.appendEvent(item.id, run.id, "gate.limit_exhausted", {
+          limit: limitSnapshot,
+        }, timestamp);
+        return { kind: "limit_exhausted", workItem: this.requireWorkItem(item.id) };
+      }
+
+      if (executeStage !== undefined) {
+        const updated = this.database
+          .prepare(`
+            UPDATE run_stages SET status = 'waiting_for_human'
+            WHERE id = ? AND status = 'running'
+          `)
+          .run(executeStage.id);
+        if (updated.changes !== 1) throw new RunAttemptNotActiveError();
+        this.appendEvent(item.id, run.id, "stage.transitioned", {
+          stage_key: executeStage.stageKey,
+          from: executeStage.status,
+          to: "waiting_for_human",
+          attempt_count: executeStage.attemptCount,
+        }, timestamp);
+      }
+
+      const gateId = randomUUID();
+      this.database.prepare(`
+        INSERT INTO human_gates (
+          id, work_item_id, run_id, stage_key, kind, status, round, limit_snapshot,
+          request_hash, request_json, requested_at
+        ) VALUES (?, ?, ?, ?, 'input', 'pending', ?, ?, ?, ?, ?)
+      `).run(
+        gateId,
+        item.id,
+        run.id,
+        executeStage?.stageKey ?? null,
+        round,
+        limitSnapshot,
+        requestHash,
+        requestJson,
+        timestamp,
+      );
+      this.database.prepare(`
+        UPDATE runs
+        SET status = 'running', process_id = NULL, process_group_id = NULL,
+            process_started_at = NULL, process_ownership_token = NULL,
+            lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND attempt_token = ?
+      `).run(timestamp, run.id, attemptToken);
+      assertTransition(item.state, "needs_input");
+      this.database
+        .prepare("UPDATE work_items SET state = 'needs_input', updated_at = ? WHERE id = ?")
+        .run(timestamp, item.id);
+      this.appendEvent(item.id, run.id, "gate.requested", {
+        gate_id: gateId,
+        round,
+        limit: limitSnapshot,
+        request_hash: requestHash,
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "work.transitioned", {
+        from: item.state,
+        to: "needs_input",
+      }, timestamp);
+      return {
+        kind: "waiting",
+        gate: this.requireHumanGate(gateId),
+        workItem: this.requireWorkItem(item.id),
+      };
+    });
+  }
+
   transition(id: string, to: WorkState): WorkItem {
     return transaction(this.database, () => {
       const item = this.requireWorkItem(id);
@@ -578,6 +787,9 @@ export class AgentRepository {
       if (item.state === "needs_review" && this.hasPendingReview(id)) {
         throw new Error("Pending review must be resolved through a review decision");
       }
+      if (item.state === "needs_input" && this.hasPendingInputGate(id)) {
+        throw new Error("Pending input gate must be resolved through an input decision");
+      }
       assertTransition(item.state, to);
       const now = new Date().toISOString();
       this.database.prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?").run(to, now, id);
@@ -586,10 +798,75 @@ export class AgentRepository {
     });
   }
 
+  claimInputContinuation(options: ClaimOptions = {}): ClaimedRun | undefined {
+    return transaction(this.database, () => {
+      const candidate = this.database.prepare(`
+        SELECT work_items.id AS work_item_id, runs.id AS run_id
+        FROM work_items
+        JOIN runs ON runs.work_item_id = work_items.id
+        JOIN human_gates ON human_gates.run_id = runs.id
+        WHERE work_items.state = 'ready'
+          AND runs.status = 'running'
+          AND runs.lease_expires_at IS NULL
+          AND human_gates.kind = 'input'
+          AND human_gates.status = 'responded'
+          AND human_gates.round = (
+            SELECT MAX(newest.round)
+            FROM human_gates AS newest
+            WHERE newest.run_id = runs.id AND newest.kind = 'input'
+          )
+        ORDER BY work_items.created_at, work_items.id
+        LIMIT 1
+      `).get();
+      if (!candidate) return undefined;
+
+      const timestamp = (options.now ?? new Date()).toISOString();
+      const leaseMs = options.leaseMs ?? 30_000;
+      const leaseExpiresAt = new Date(Date.parse(timestamp) + leaseMs).toISOString();
+      const workItemId = value(candidate, "work_item_id");
+      const runId = value(candidate, "run_id");
+      const item = this.requireWorkItem(workItemId);
+      const run = this.requireRun(runId);
+      const attemptToken = randomUUID();
+      assertTransition(item.state, "running");
+      const updatedRun = this.database.prepare(`
+        UPDATE runs
+        SET attempt_token = ?, lease_expires_at = ?, process_id = NULL,
+            process_group_id = NULL, process_started_at = NULL,
+            process_ownership_token = NULL, updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND status = 'running'
+          AND lease_expires_at IS NULL
+      `).run(attemptToken, leaseExpiresAt, timestamp, run.id, run.attemptToken);
+      if (updatedRun.changes !== 1) return undefined;
+      const updatedWork = this.database
+        .prepare("UPDATE work_items SET state = 'running', updated_at = ? WHERE id = ? AND state = 'ready'")
+        .run(timestamp, item.id);
+      if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(item.id, run.id, "run.continued", {
+        attempt: run.attemptNumber,
+      }, timestamp);
+      return {
+        workItem: this.requireWorkItem(item.id),
+        run: this.requireRun(run.id),
+      };
+    });
+  }
+
   claimNext(options: ClaimOptions = {}): ClaimedRun | undefined {
     return transaction(this.database, () => {
       const candidate = this.database
-        .prepare("SELECT id, state, workflow, requested_engine FROM work_items WHERE state = 'ready' ORDER BY created_at, id LIMIT 1")
+        .prepare(`
+          SELECT id, state, workflow, requested_engine
+          FROM work_items
+          WHERE state = 'ready'
+            AND NOT EXISTS (
+              SELECT 1 FROM runs
+              WHERE runs.work_item_id = work_items.id
+                AND runs.status IN ('claimed', 'running', 'cancelling')
+            )
+          ORDER BY created_at, id
+          LIMIT 1
+        `)
         .get();
       if (!candidate) return undefined;
 
@@ -1232,6 +1509,115 @@ export class AgentRepository {
     });
   }
 
+  respondToInputGate(
+    id: string,
+    expectedRequestHash: string,
+    response: string,
+    decidedBy?: string,
+  ): HumanGateRecord {
+    return transaction(this.database, () => {
+      const gate = this.requirePendingInputGate(id, expectedRequestHash);
+      const item = this.requireWorkItem(gate.workItemId);
+      const run = this.requireRun(gate.runId);
+      if (item.state !== "needs_input" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
+        throw new RunAttemptNotActiveError();
+      }
+      const timestamp = new Date().toISOString();
+      const safeResponse = String(this.redact(response));
+      const safeDecidedBy = decidedBy === undefined ? undefined : String(this.redact(decidedBy));
+      const updated = this.database.prepare(`
+        UPDATE human_gates
+        SET status = 'responded', response_json = ?, resolved_at = ?, resolved_by = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(
+        JSON.stringify({ response: safeResponse }),
+        timestamp,
+        safeDecidedBy ?? null,
+        gate.id,
+      );
+      if (updated.changes !== 1) throw new Error("Input gate is no longer pending");
+      assertTransition(item.state, "ready");
+      this.database
+        .prepare("UPDATE work_items SET state = 'ready', updated_at = ? WHERE id = ? AND state = 'needs_input'")
+        .run(timestamp, item.id);
+      this.appendEvent(item.id, run.id, "gate.responded", {
+        gate_id: gate.id,
+        request_hash: gate.requestHash,
+        decided_by: safeDecidedBy ?? null,
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "work.transitioned", {
+        from: item.state,
+        to: "ready",
+      }, timestamp);
+      return this.requireHumanGate(gate.id);
+    });
+  }
+
+  cancelInputGate(
+    id: string,
+    expectedRequestHash: string,
+    decidedBy?: string,
+  ): HumanGateRecord {
+    return transaction(this.database, () => {
+      const gate = this.requirePendingInputGate(id, expectedRequestHash);
+      const item = this.requireWorkItem(gate.workItemId);
+      const run = this.requireRun(gate.runId);
+      if (item.state !== "needs_input" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
+        throw new RunAttemptNotActiveError();
+      }
+      const timestamp = new Date().toISOString();
+      const safeDecidedBy = decidedBy === undefined ? undefined : String(this.redact(decidedBy));
+      const updated = this.database.prepare(`
+        UPDATE human_gates
+        SET status = 'cancelled', resolved_at = ?, resolved_by = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(timestamp, safeDecidedBy ?? null, gate.id);
+      if (updated.changes !== 1) throw new Error("Input gate is no longer pending");
+
+      const unfinishedStages = this.listRunStages(run.id).filter((stage) => (
+        stage.status === "pending"
+        || stage.status === "running"
+        || stage.status === "waiting_for_human"
+        || stage.status === "retrying"
+      ));
+      for (const stage of unfinishedStages) {
+        this.database
+          .prepare("UPDATE run_stages SET status = 'cancelled', ended_at = ? WHERE id = ?")
+          .run(timestamp, stage.id);
+        this.appendEvent(item.id, run.id, "stage.transitioned", {
+          stage_key: stage.stageKey,
+          from: stage.status,
+          to: "cancelled",
+          attempt_count: stage.attemptCount,
+        }, timestamp);
+      }
+      this.database.prepare(`
+        UPDATE runs
+        SET status = 'cancelled', process_id = NULL, process_group_id = NULL,
+            process_started_at = NULL, process_ownership_token = NULL,
+            lease_expires_at = NULL, ended_at = ?, error_summary = ?, updated_at = ?
+        WHERE id = ? AND status = 'running' AND lease_expires_at IS NULL
+      `).run(timestamp, "Input gate cancelled", timestamp, run.id);
+      assertTransition(item.state, "cancelled");
+      this.database
+        .prepare("UPDATE work_items SET state = 'cancelled', updated_at = ? WHERE id = ?")
+        .run(timestamp, item.id);
+      this.appendEvent(item.id, run.id, "gate.cancelled", {
+        gate_id: gate.id,
+        request_hash: gate.requestHash,
+        decided_by: safeDecidedBy ?? null,
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "run.cancelled", {
+        reason: "input_gate_cancelled",
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "work.transitioned", {
+        from: item.state,
+        to: "cancelled",
+      }, timestamp);
+      return this.requireHumanGate(gate.id);
+    });
+  }
+
   createReview(workItemId: string, input: CreateReviewInput): ReviewRecord {
     return transaction(this.database, () => this.insertReview(workItemId, input));
   }
@@ -1611,6 +1997,30 @@ export class AgentRepository {
     return mapRun(row);
   }
 
+  private requireHumanGate(id: string): HumanGateRecord {
+    const row = this.database.prepare("SELECT * FROM human_gates WHERE id = ?").get(id);
+    if (!row) throw new Error(`Input gate not found: ${id}`);
+    return mapHumanGate(row);
+  }
+
+  private requirePendingInputGate(
+    id: string,
+    expectedRequestHash: string,
+  ): HumanGateRecord {
+    const row = this.database.prepare("SELECT * FROM human_gates WHERE id = ?").get(id);
+    if (!row) throw new Error(`Input gate not found: ${id}`);
+    const gate = mapHumanGate(row);
+    if (gate.status !== "pending") throw new Error("Input gate is no longer pending");
+    const actualRequestHash = this.hashPayload(value(row, "request_json"));
+    if (
+      expectedRequestHash !== gate.requestHash
+      || actualRequestHash !== gate.requestHash
+    ) {
+      throw new Error("Input gate request hash mismatch");
+    }
+    return gate;
+  }
+
   private requireActiveRunAttempt(
     runId: string,
     attemptToken: string,
@@ -1714,6 +2124,12 @@ export class AgentRepository {
   private hasPendingReview(workItemId: string): boolean {
     return this.database
       .prepare("SELECT 1 AS present FROM reviews WHERE work_item_id = ? AND status = 'pending' LIMIT 1")
+      .get(workItemId) !== undefined;
+  }
+
+  private hasPendingInputGate(workItemId: string): boolean {
+    return this.database
+      .prepare("SELECT 1 AS present FROM human_gates WHERE work_item_id = ? AND status = 'pending' LIMIT 1")
       .get(workItemId) !== undefined;
   }
 

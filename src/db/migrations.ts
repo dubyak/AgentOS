@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 interface Migration {
   version: number;
   sql: string;
+  requiresForeignKeysOff?: boolean;
 }
 
 const MIGRATIONS: readonly Migration[] = [
@@ -154,33 +155,104 @@ const MIGRATIONS: readonly Migration[] = [
       WHERE status IN ('running', 'retrying', 'passed', 'failed', 'cancelled');
     `,
   },
+  {
+    version: 5,
+    requiresForeignKeysOff: true,
+    sql: `
+      CREATE TABLE work_items_new (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        source_event_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        workflow TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        source_url TEXT,
+        requested_engine TEXT,
+        classification TEXT,
+        project TEXT,
+        metadata_json TEXT,
+        state TEXT NOT NULL CHECK (state IN (
+          'inbox', 'ready', 'running', 'needs_input', 'needs_review', 'blocked', 'failed', 'cancelled', 'completed'
+        )),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(source, source_event_id)
+      );
+
+      INSERT INTO work_items_new (
+        id, source, source_event_id, title, workflow, payload_json, source_url,
+        requested_engine, classification, project, metadata_json, state, created_at, updated_at
+      )
+      SELECT
+        id, source, source_event_id, title, workflow, payload_json, source_url,
+        requested_engine, classification, project, metadata_json, state, created_at, updated_at
+      FROM work_items;
+
+      DROP TABLE work_items;
+      ALTER TABLE work_items_new RENAME TO work_items;
+
+      CREATE TABLE human_gates (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        stage_key TEXT,
+        kind TEXT NOT NULL CHECK (kind IN ('input')),
+        status TEXT NOT NULL CHECK (status IN ('pending','responded','cancelled')),
+        round INTEGER NOT NULL CHECK (round >= 1),
+        limit_snapshot INTEGER NOT NULL CHECK (limit_snapshot >= 1),
+        request_hash TEXT NOT NULL CHECK (request_hash GLOB 'sha256:*'),
+        request_json TEXT NOT NULL,
+        response_json TEXT,
+        requested_at TEXT NOT NULL,
+        resolved_at TEXT,
+        resolved_by TEXT,
+        UNIQUE(run_id, kind, round)
+      );
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {
-  database.exec("BEGIN IMMEDIATE");
-  try {
-    database.exec(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY,
-        applied_at TEXT NOT NULL
-      );
-    `);
-
-    const applied = database.prepare("SELECT version FROM schema_migrations");
-    const record = database.prepare(
-      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      applied_at TEXT NOT NULL
     );
+  `);
 
-    const appliedVersions = new Set(applied.all().map((row) => Number(row.version)));
-    for (const migration of MIGRATIONS) {
-      if (appliedVersions.has(migration.version)) continue;
-      database.exec(migration.sql);
-      record.run(migration.version, new Date().toISOString());
+  for (const migration of MIGRATIONS) {
+    const foreignKeysEnabled = Number(
+      database.prepare("PRAGMA foreign_keys").get()?.foreign_keys,
+    ) === 1;
+    let transactionOpen = false;
+    try {
+      if (migration.requiresForeignKeysOff && foreignKeysEnabled) {
+        database.exec("PRAGMA foreign_keys=OFF");
+      }
+      database.exec("BEGIN IMMEDIATE");
+      transactionOpen = true;
+      const applied = database
+        .prepare("SELECT 1 AS applied FROM schema_migrations WHERE version = ?")
+        .get(migration.version);
+      if (!applied) {
+        database.exec(migration.sql);
+        if (migration.requiresForeignKeysOff) {
+          const violations = database.prepare("PRAGMA foreign_key_check").all();
+          if (violations.length > 0) throw new Error("Migration produced foreign key violations");
+        }
+        database
+          .prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+          .run(migration.version, new Date().toISOString());
+      }
+      database.exec("COMMIT");
+      transactionOpen = false;
+    } catch (error) {
+      if (transactionOpen) database.exec("ROLLBACK");
+      throw error;
+    } finally {
+      if (migration.requiresForeignKeysOff && foreignKeysEnabled) {
+        database.exec("PRAGMA foreign_keys=ON");
+      }
     }
-
-    database.exec("COMMIT");
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
   }
 }

@@ -4,6 +4,7 @@ export const WORK_STATES = [
   "inbox",
   "ready",
   "running",
+  "needs_input",
   "needs_review",
   "blocked",
   "failed",

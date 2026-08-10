@@ -40,7 +40,9 @@ const contenderSource = String.raw`
         ? { opened: true }
         : process.env.AGENTOS_TEST_OPERATION === "ingest"
           ? { id: repository.ingest(envelope).id }
-          : { claimed: repository.claimNext({ engine: process.env.AGENTOS_TEST_ENGINE }) !== undefined };
+          : process.env.AGENTOS_TEST_OPERATION === "continue"
+            ? { claimed: repository.claimInputContinuation() !== undefined }
+            : { claimed: repository.claimNext({ engine: process.env.AGENTOS_TEST_ENGINE }) !== undefined };
       process.send({ type: "result", result }, () => process.disconnect());
     } finally {
       database.close();
@@ -55,7 +57,7 @@ const contenderSource = String.raw`
 
 async function runContenders(
   path: string,
-  operation: "open" | "ingest" | "claim",
+  operation: "open" | "ingest" | "claim" | "continue",
 ): Promise<ContenderResult[]> {
   const databaseUrl = new URL("../src/db/database.ts", import.meta.url).href;
   const repositoryUrl = new URL("../src/db/repository.ts", import.meta.url).href;
@@ -127,6 +129,7 @@ describe("SQLite repository coordination", () => {
           { version: 2 },
           { version: 3 },
           { version: 4 },
+          { version: 5 },
         ]);
         verificationDatabase.close();
       }
@@ -164,6 +167,7 @@ describe("SQLite repository coordination", () => {
         { version: 2 },
         { version: 3 },
         { version: 4 },
+        { version: 5 },
       ]);
       expect(verificationRepository.getWorkItem(item.id)).toMatchObject({ state: "running" });
       expect(verificationRepository.listRuns(item.id)).toEqual([
@@ -202,6 +206,48 @@ describe("SQLite repository coordination", () => {
       expect(
         verificationRepo.events(item!.id).filter((event) => event.type === "run.claimed"),
       ).toHaveLength(1);
+      verificationDatabase.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("grants one same-run continuation claim under concurrent writers", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-continuation-concurrency-"));
+    const path = join(directory, "agentos.sqlite");
+
+    try {
+      const database = openDatabase(path);
+      const repository = new AgentRepository(database);
+      const item = repository.ingest({ ...slackEnvelope, source_event_id: "continuation-race" });
+      repository.transition(item.id, "ready");
+      const originalClaim = repository.claimNext({ engine: "codex" })!;
+      const paused = repository.pauseRunForInput(originalClaim.run.id, originalClaim.run.attemptToken, {
+        questions: [{ id: "project", prompt: "Which project?" }],
+        reason: "No project was named.",
+        suggestedAssumptions: ["Use AgentOS"],
+      });
+      if (paused.kind !== "waiting") throw new Error("Expected a waiting gate");
+      repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, "AgentOS");
+      database.close();
+
+      const claims = await runContenders(path, "continue");
+      expect(claims.map((result) => result.claimed).sort()).toEqual([false, true]);
+
+      const verificationDatabase = openDatabase(path);
+      const verificationRepo = new AgentRepository(verificationDatabase);
+      expect(verificationRepo.listRuns(item.id)).toEqual([
+        expect.objectContaining({
+          id: originalClaim.run.id,
+          attemptNumber: originalClaim.run.attemptNumber,
+          status: "running",
+          leaseExpiresAt: expect.any(String),
+        }),
+      ]);
+      expect(verificationRepo.listRuns(item.id)[0]?.attemptToken)
+        .not.toBe(originalClaim.run.attemptToken);
+      expect(verificationRepo.events(item.id).filter((event) => event.type === "run.continued"))
+        .toHaveLength(1);
       verificationDatabase.close();
     } finally {
       rmSync(directory, { recursive: true, force: true });

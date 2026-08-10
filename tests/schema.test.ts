@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseIntakeEnvelope } from "../src/core/schema.js";
+import { parseIntakeEnvelope, workItemSchema } from "../src/core/schema.js";
 
 const validSlack = {
   source: "slack",
@@ -17,5 +17,17 @@ describe("parseIntakeEnvelope", () => {
 
   it("rejects an empty source event identifier", () => {
     expect(() => parseIntakeEnvelope({ ...validSlack, source_event_id: "" })).toThrow();
+  });
+});
+
+describe("workItemSchema", () => {
+  it("accepts a work item waiting for human input", () => {
+    expect(workItemSchema.parse({
+      ...validSlack,
+      id: "work-1",
+      state: "needs_input",
+      created_at: "2026-08-09T12:00:00.000Z",
+      updated_at: "2026-08-09T12:00:00.000Z",
+    }).state).toBe("needs_input");
   });
 });
