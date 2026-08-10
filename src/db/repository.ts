@@ -1592,10 +1592,15 @@ export class AgentRepository {
           }
         : result;
       const staged = this.listRunStages(run.id).length > 0;
+      const yoloCompletion = staged
+        && run.yolo
+        && (run.workflowId === "general" || run.workflowId === "coding")
+        && effectiveResult.state === "completed";
       if (
         staged
         && (run.workflowId === "general" || run.workflowId === "coding")
         && effectiveResult.state === "completed"
+        && !yoloCompletion
       ) {
         throw new Error(
           run.workflowId === "general"
@@ -1620,7 +1625,24 @@ export class AgentRepository {
             ? "cancelled"
             : "failed";
 
-      if (effectiveResult.state === "needs_review") {
+      if (yoloCompletion) {
+        const stages = this.listRunStages(run.id);
+        const prepare = stages.find(({ stageKey }) => stageKey === "prepare");
+        const plan = stages.find(({ stageKey }) => stageKey === "plan");
+        const planReview = stages.find(({ stageKey }) => stageKey === "plan_review");
+        const execute = stages.find(({ stageKey }) => stageKey === "execute");
+        const review = stages.find(({ stageKey }) => stageKey === "review");
+        if (
+          prepare?.status !== "passed"
+          || plan?.status !== "skipped"
+          || planReview?.status !== "skipped"
+          || execute?.status !== "running"
+          || review?.status !== "skipped"
+        ) {
+          throw new Error("YOLO completion has invalid stage state");
+        }
+        this.updateSettledStage(run, execute, "passed", now, { output, errorSummary });
+      } else if (effectiveResult.state === "needs_review") {
         this.settleRunStages(run, "review", now, { output, errorSummary });
       } else if (effectiveResult.state === "cancelled") {
         this.settleRunStages(run, "cancelled", now, { output, errorSummary });

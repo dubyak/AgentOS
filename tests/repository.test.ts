@@ -1852,6 +1852,39 @@ describe("AgentRepository", () => {
     },
   );
 
+  it("completes a staged YOLO run without creating an output review", () => {
+    const repository = createRepository();
+    const item = repository.ingest({
+      ...generalEnvelope,
+      source_event_id: "yolo-completion",
+      mode: "plan",
+      yolo: true,
+    });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+
+    repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "completed",
+      output: "fast result",
+    });
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+    expect(repository.listReviews(item.id)).toEqual([]);
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
+      { stageKey: "execute", status: "passed" },
+      { stageKey: "review", status: "skipped" },
+    ]);
+  });
+
   it("settles the associated human stage inside approval and rejection transactions", () => {
     for (const decision of ["approved", "rejected"] as const) {
       const repository = createRepository();
