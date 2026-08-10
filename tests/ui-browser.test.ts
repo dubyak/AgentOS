@@ -531,6 +531,24 @@ describe("operational Kanban browser", () => {
     await expect(page.locator("#detail-content .form-error").textContent()).resolves.toContain("Input gate request hash mismatch");
     await expect(responseField.inputValue()).resolves.toBe("AgentOS");
 
+    await responseField.focus();
+    await responseField.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(3, 3));
+    const previousField = await responseField.elementHandle();
+    const refreshedDetail = page.waitForResponse((response) => (
+      response.request().method() === "GET"
+      && response.url() === `${origin}/api/work-items/${inputItemId}`
+    ));
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await refreshedDetail;
+    await page.waitForFunction((field) => !field?.isConnected, previousField);
+    await expect(responseField.inputValue()).resolves.toBe("AgentOS");
+    await expect(page.locator("#detail-content .form-error").textContent()).resolves.toContain("Input gate request hash mismatch");
+    await expect(responseField.evaluate((field: HTMLTextAreaElement) => ({
+      focused: document.activeElement === field,
+      selectionStart: field.selectionStart,
+      selectionEnd: field.selectionEnd,
+    }))).resolves.toEqual({ focused: true, selectionStart: 3, selectionEnd: 3 });
+
     const responseRequest = page.waitForRequest((request) => (
       request.method() === "POST" && /\/api\/human-gates\/[^/]+\/respond$/.test(request.url())
     ));

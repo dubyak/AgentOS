@@ -310,6 +310,16 @@ function detailSection(title) {
 }
 
 function renderDetail(detail, events) {
+  const currentInputForm = detailContent.querySelector("[data-input-gate]");
+  const currentTextarea = currentInputForm?.querySelector("textarea");
+  const preservedInput = currentInputForm && currentTextarea ? {
+    gateId: currentInputForm.dataset.inputGate,
+    value: currentTextarea.value,
+    error: currentInputForm.querySelector(".form-error")?.textContent ?? "",
+    focused: document.activeElement === currentTextarea,
+    selectionStart: currentTextarea.selectionStart,
+    selectionEnd: currentTextarea.selectionEnd,
+  } : undefined;
   const view = detailViewModel(detail);
   detailTitle.textContent = detail.title;
   detailState.textContent = STATE_LABELS[detail.state];
@@ -383,6 +393,14 @@ function renderDetail(detail, events) {
     inputForm.append(label, textarea, error);
     inputSection.append(inputForm);
     detailContent.append(inputSection);
+    if (preservedInput?.gateId === view.pendingInput.id) {
+      textarea.value = preservedInput.value;
+      error.textContent = preservedInput.error;
+      if (preservedInput.focused) {
+        textarea.focus();
+        textarea.setSelectionRange(preservedInput.selectionStart, preservedInput.selectionEnd);
+      }
+    }
   }
 
   const actions = detailSection("Available actions");
