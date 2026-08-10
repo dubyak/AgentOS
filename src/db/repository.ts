@@ -1496,16 +1496,35 @@ export class AgentRepository {
         throw new Error(`Recovered staged run has inconsistent stage state: ${run.id}`);
       }
       if (firstUnfinished.status === "waiting_for_human") {
-        const newestInput = this.database.prepare(`
-          SELECT stage_key, status FROM human_gates
+        const [prepare, execute, review] = stages;
+        if (
+          definition.id !== "general"
+          || prepare?.stageKey !== "prepare"
+          || prepare.status !== "passed"
+          || execute?.stageKey !== "execute"
+          || execute.status !== "waiting_for_human"
+          || review?.stageKey !== "review"
+          || review.status !== "pending"
+        ) {
+          throw new Error(`Recovered staged run has inconsistent stage state: ${run.id}`);
+        }
+        const newestInputRow = this.database.prepare(`
+          SELECT * FROM human_gates
           WHERE run_id = ? AND kind = 'input'
           ORDER BY round DESC
           LIMIT 1
         `).get(run.id);
+        let newestInput: HumanGateRecord | undefined;
+        try {
+          newestInput = newestInputRow === undefined ? undefined : mapHumanGate(newestInputRow);
+        } catch {
+          throw new Error(`Recovered staged run has inconsistent input gate state: ${run.id}`);
+        }
         if (
           newestInput === undefined
-          || optionalString(newestInput, "stage_key") !== firstUnfinished.stageKey
-          || value(newestInput, "status") !== "responded"
+          || newestInput.stageKey !== firstUnfinished.stageKey
+          || newestInput.status !== "responded"
+          || newestInput.response === undefined
         ) {
           throw new Error(`Recovered staged run has inconsistent input gate state: ${run.id}`);
         }

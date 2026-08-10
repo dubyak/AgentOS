@@ -1495,6 +1495,75 @@ describe("AgentRepository", () => {
     });
   });
 
+  it("rejects recovered human waiting outside the exact general continuation stage", () => {
+    const { database, repository } = createRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "resume-invalid-waiting-stage");
+    const paused = repository.pauseRunForInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      inputGateRequest,
+    );
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting input gate");
+    repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, "AgentOS");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimInputContinuation({ leaseMs: 1_000, now: claimedAt })!;
+    database.prepare(`
+      UPDATE run_stages
+      SET status = CASE stage_key
+        WHEN 'prepare' THEN 'waiting_for_human'
+        WHEN 'execute' THEN 'pending'
+        ELSE status
+      END
+      WHERE run_id = ?
+    `).run(stale.run.id);
+    database.prepare("UPDATE human_gates SET stage_key = 'prepare' WHERE id = ?")
+      .run(paused.gate.id);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(
+      repository.listStaleRuns(recoveredAt)[0]!,
+      recoveredAt,
+    )!;
+
+    expect(() => repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    )).toThrow("Recovered staged run has inconsistent stage state");
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
+  });
+
+  it("rejects recovered human waiting when the responded gate has no response", () => {
+    const { database, repository } = createRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "resume-missing-input-response");
+    const paused = repository.pauseRunForInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      inputGateRequest,
+    );
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting input gate");
+    repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, "AgentOS");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimInputContinuation({ leaseMs: 1_000, now: claimedAt })!;
+    database.prepare("UPDATE human_gates SET response_json = NULL WHERE id = ?")
+      .run(paused.gate.id);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(
+      repository.listStaleRuns(recoveredAt)[0]!,
+      recoveredAt,
+    )!;
+
+    expect(() => repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    )).toThrow("Recovered staged run has inconsistent input gate state");
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
+  });
+
   it("retries an interrupted staged run when its stage budget remains", () => {
     const repository = createRepository();
     const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-running-stage" });
