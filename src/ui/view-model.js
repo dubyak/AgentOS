@@ -2,6 +2,7 @@ export const STATE_LABELS = {
   inbox: "Inbox",
   ready: "Ready",
   running: "Running",
+  needs_input: "Needs input",
   needs_review: "Needs review",
   blocked: "Blocked",
   failed: "Failed",
@@ -9,11 +10,11 @@ export const STATE_LABELS = {
   completed: "Completed",
 };
 
-export const ACTIVE_STATES = ["inbox", "ready", "running", "needs_review"];
+export const ACTIVE_STATES = ["inbox", "ready", "running", "needs_input", "needs_review"];
 export const HISTORY_STATES = ["blocked", "failed", "completed", "cancelled"];
 
 const QUEUE_STATES = {
-  attention: new Set(["inbox", "needs_review", "blocked", "failed"]),
+  attention: new Set(["inbox", "needs_input", "needs_review", "blocked", "failed"]),
   needs_review: new Set(["needs_review"]),
   running: new Set(["running"]),
   blocked: new Set(["blocked", "failed"]),
@@ -21,6 +22,7 @@ const QUEUE_STATES = {
 
 const ATTENTION_REASONS = {
   inbox: "Needs triage",
+  needs_input: "Input requested",
   needs_review: "Review required",
   blocked: "Blocked",
   failed: "Run failed",
@@ -50,6 +52,7 @@ const STATE_ACTIONS = {
   ],
   ready: [{ kind: "cancel", state: "cancelled", label: "Cancel" }],
   running: [{ kind: "cancel", state: "cancelled", label: "Cancel run" }],
+  needs_input: [],
   needs_review: [],
   blocked: [
     { kind: "transition", state: "ready", label: "Retry" },
@@ -168,7 +171,7 @@ export function executionRailViewModel(detail, events) {
     {
       id: "running",
       label: "Running",
-      status: detail.state === "running" ? "current" : ran || terminalAfterRun ? "complete" : "upcoming",
+      status: detail.state === "running" || detail.state === "needs_input" ? "current" : ran || terminalAfterRun ? "complete" : "upcoming",
     },
     {
       id: "review",
@@ -186,6 +189,8 @@ export function executionRailViewModel(detail, events) {
 
 export function detailViewModel(detail) {
   const reviews = Array.isArray(detail.reviews) ? detail.reviews : [];
+  const humanGates = Array.isArray(detail.humanGates) ? detail.humanGates : [];
+  const pendingInput = [...humanGates].reverse().find((gate) => gate.status === "pending");
   const runs = Array.isArray(detail.runs) ? detail.runs : [];
   const artifacts = (Array.isArray(detail.artifacts) ? detail.artifacts : []).map((artifact) => ({
     ...artifact,
@@ -198,7 +203,25 @@ export function detailViewModel(detail) {
     href: artifactHref(artifact.id),
   }));
   const actions = [...(STATE_ACTIONS[detail.state] ?? [])];
-  for (const review of reviews) {
+  if (pendingInput) {
+    actions.push(
+      {
+        kind: "input",
+        decision: "respond",
+        gateId: pendingInput.id,
+        requestHash: pendingInput.requestHash,
+        label: "Respond and continue",
+      },
+      {
+        kind: "input",
+        decision: "cancel",
+        gateId: pendingInput.id,
+        requestHash: pendingInput.requestHash,
+        label: "Cancel",
+      },
+    );
+  }
+  for (const review of pendingInput ? [] : reviews) {
     if (review.status !== "pending") continue;
     actions.push(
       {
@@ -237,6 +260,7 @@ export function detailViewModel(detail) {
     reviews,
     artifacts,
     actions,
+    pendingInput,
     empty: {
       runs: runs.length === 0 ? "No runs recorded." : undefined,
       outputs: outputs.length === 0 ? "No run output yet." : undefined,

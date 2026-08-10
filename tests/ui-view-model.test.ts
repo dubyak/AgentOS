@@ -99,6 +99,17 @@ describe("Kanban UI view models", () => {
     expect(viewModels.queueItems(items, events, "running").map((entry: { state: string }) => entry.state)).toEqual(["running"]);
   });
 
+  it("keeps input requests active and visible in attention", () => {
+    const inputItem = { ...item, state: "needs_input" };
+    const events = new Map([[inputItem.id, []]]);
+
+    expect(viewModels.ACTIVE_STATES).toContain("needs_input");
+    expect(cardViewModel(inputItem, []).attentionReason).toBe("Input requested");
+    expect(viewModels.queueItems([inputItem], events, "attention")).toEqual([
+      expect.objectContaining({ state: "needs_input", attentionReason: "Input requested" }),
+    ]);
+  });
+
   it("translates a review-bound run into a five-stage execution rail", () => {
     expect(viewModels.executionRailViewModel).toBeTypeOf("function");
     if (typeof viewModels.executionRailViewModel !== "function") return;
@@ -257,6 +268,43 @@ describe("Kanban UI view models", () => {
     expect(detailViewModel({ ...detail, state: "ready", reviews: [] }).actions).toEqual([
       { kind: "cancel", state: "cancelled", label: "Cancel" },
     ]);
+  });
+
+  it("projects one pending input response action and no output approval", () => {
+    const requestHash = `sha256:${"a".repeat(64)}`;
+    const view = detailViewModel({
+      ...detail,
+      state: "needs_input",
+      reviews: [{ ...detail.reviews[0], action: "agent.output" }],
+      humanGates: [{
+        id: "gate-1",
+        status: "pending",
+        requestHash,
+        request: {
+          reason: "The repository name is ambiguous.",
+          questions: [{ id: "name", prompt: "Which product name should I use?" }],
+          suggestedAssumptions: ["Use the package name."],
+        },
+      }],
+    });
+
+    expect(view.pendingInput).toEqual(expect.objectContaining({ id: "gate-1", requestHash }));
+    expect(view.actions.filter((action: { label: string }) => action.label === "Respond and continue")).toHaveLength(1);
+    expect(view.actions).toContainEqual({
+      kind: "input",
+      decision: "respond",
+      gateId: "gate-1",
+      requestHash,
+      label: "Respond and continue",
+    });
+    expect(view.actions).toContainEqual({
+      kind: "input",
+      decision: "cancel",
+      gateId: "gate-1",
+      requestHash,
+      label: "Cancel",
+    });
+    expect(view.actions.some((action: { label: string }) => action.label === "Approve agent.output")).toBe(false);
   });
 
   it("closes an open detail drawer only for the Escape key", () => {

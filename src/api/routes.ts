@@ -42,6 +42,15 @@ const decisionSchema = z.object({
   decidedBy: z.string().trim().min(1).optional(),
   decisionNote: z.string().trim().min(1).optional(),
 });
+const inputResponseSchema = z.object({
+  requestHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  response: z.string().trim().min(1),
+  decidedBy: z.string().trim().min(1),
+}).strict();
+const inputCancellationSchema = z.object({
+  requestHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  decidedBy: z.string().trim().min(1),
+}).strict();
 
 function exactMatch(actual: string | undefined, expected: string): boolean {
   if (actual === undefined) return false;
@@ -251,6 +260,7 @@ export async function registerApiRoutes(
       runs,
       reviews: options.repository.listReviews(item.id),
       artifacts: options.repository.listArtifacts(item.id),
+      humanGates: options.repository.listHumanGates(item.id),
     };
   });
 
@@ -348,5 +358,26 @@ export async function registerApiRoutes(
       body.decidedBy,
       body.decisionNote,
     );
+  });
+
+  server.post<{ Params: { id: string } }>("/api/human-gates/:id/respond", async (request) => {
+    const body = inputResponseSchema.parse(request.body ?? {});
+    const gate = options.repository.respondToInputGate(
+      request.params.id,
+      body.requestHash,
+      body.response,
+      body.decidedBy,
+    );
+    return { gate, workItem: options.repository.getWorkItem(gate.workItemId) };
+  });
+
+  server.post<{ Params: { id: string } }>("/api/human-gates/:id/cancel", async (request) => {
+    const body = inputCancellationSchema.parse(request.body ?? {});
+    const gate = options.repository.cancelInputGate(
+      request.params.id,
+      body.requestHash,
+      body.decidedBy,
+    );
+    return { gate, workItem: options.repository.getWorkItem(gate.workItemId) };
   });
 }

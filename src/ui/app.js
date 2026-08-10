@@ -1,5 +1,4 @@
 import {
-  ACTIVE_STATES,
   HISTORY_STATES,
   STATE_LABELS,
   cardViewModel,
@@ -136,10 +135,12 @@ function selectedItems() {
 
 function renderBoard() {
   const visible = selectedItems();
-  for (const workState of ACTIVE_STATES) {
+  for (const workState of ["inbox", "ready", "running", "needs_review"]) {
     const lane = document.querySelector(`.lane[data-state="${workState}"]`);
     const container = lane.querySelector(".lane-items");
-    const items = visible.filter((item) => item.state === workState);
+    const items = visible.filter((item) => (
+      item.state === workState || workState === "running" && item.state === "needs_input"
+    ));
     container.replaceChildren();
     if (items.length === 0) {
       container.append(document.querySelector("#empty-lane-template").content.cloneNode(true));
@@ -152,7 +153,7 @@ function renderBoard() {
   }
   renderQueue(visible);
   renderHistory(visible);
-  const attentionStates = new Set(["inbox", "needs_review", "blocked", "failed"]);
+  const attentionStates = new Set(["inbox", "needs_input", "needs_review", "blocked", "failed"]);
   document.querySelector("#attention-count").textContent = String(state.items.filter((item) => attentionStates.has(item.state)).length);
   boardStatus.textContent = `${visible.length} of ${state.items.length} work items shown`;
 }
@@ -345,6 +346,45 @@ function renderDetail(detail, events) {
   execution.append(rail);
   detailContent.append(execution);
 
+  if (view.pendingInput) {
+    const inputSection = detailSection("Input requested");
+    const inputForm = document.createElement("form");
+    inputForm.className = "detail-record";
+    inputForm.dataset.inputGate = view.pendingInput.id;
+    inputForm.append(textElement("p", "record-meta", view.pendingInput.request.reason));
+
+    const questions = document.createElement("ul");
+    questions.className = "artifact-list";
+    for (const question of view.pendingInput.request.questions) {
+      questions.append(textElement("li", "", question.prompt));
+    }
+    inputForm.append(questions);
+
+    if (view.pendingInput.request.suggestedAssumptions.length > 0) {
+      inputForm.append(textElement("p", "detail-label", "Suggested assumptions"));
+      const assumptions = document.createElement("ul");
+      assumptions.className = "artifact-list";
+      for (const assumption of view.pendingInput.request.suggestedAssumptions) {
+        assumptions.append(textElement("li", "", assumption));
+      }
+      inputForm.append(assumptions);
+    }
+
+    const responseId = `input-response-${view.pendingInput.id}`;
+    const label = textElement("label", "", "Response");
+    label.htmlFor = responseId;
+    const textarea = document.createElement("textarea");
+    textarea.id = responseId;
+    textarea.name = "response";
+    textarea.required = true;
+    textarea.rows = 4;
+    const error = textElement("p", "form-error", "");
+    error.setAttribute("role", "alert");
+    inputForm.append(label, textarea, error);
+    inputSection.append(inputForm);
+    detailContent.append(inputSection);
+  }
+
   const actions = detailSection("Available actions");
   actions.classList.add("action-section");
   const actionList = document.createElement("div");
@@ -356,6 +396,10 @@ function renderDetail(detail, events) {
       button.dataset.decision = action.decision;
       button.dataset.reviewId = action.reviewId;
       button.dataset.payloadHash = action.payloadHash;
+    } else if (action.kind === "input") {
+      button.dataset.inputDecision = action.decision;
+      button.dataset.gateId = action.gateId;
+      button.dataset.requestHash = action.requestHash;
     } else {
       button.dataset.state = action.state;
     }
@@ -527,7 +571,20 @@ detailContent.addEventListener("click", async (event) => {
   if (!button || !state.selectedId) return;
   button.disabled = true;
   try {
-    if (button.dataset.state === "cancelled") {
+    if (button.dataset.inputDecision && button.dataset.gateId && button.dataset.requestHash) {
+      const inputForm = detailContent.querySelector(
+        `[data-input-gate="${CSS.escape(button.dataset.gateId)}"]`,
+      );
+      const response = inputForm?.querySelector("textarea")?.value ?? "";
+      await mutation(
+        `/api/human-gates/${encodeURIComponent(button.dataset.gateId)}/${button.dataset.inputDecision}`,
+        {
+          requestHash: button.dataset.requestHash,
+          ...(button.dataset.inputDecision === "respond" ? { response } : {}),
+          decidedBy: "local-user",
+        },
+      );
+    } else if (button.dataset.state === "cancelled") {
       await mutation(`/api/work-items/${encodeURIComponent(state.selectedId)}/cancel`);
     } else if (button.dataset.state) {
       await mutation(`/api/work-items/${encodeURIComponent(state.selectedId)}/transition`, { state: button.dataset.state });
@@ -541,7 +598,16 @@ detailContent.addEventListener("click", async (event) => {
     await openDetail(state.selectedId);
   } catch (error) {
     button.disabled = false;
-    boardStatus.textContent = error instanceof Error ? error.message : "Action failed";
+    const message = error instanceof Error ? error.message : "Action failed";
+    if (button.dataset.gateId) {
+      const inputForm = detailContent.querySelector(
+        `[data-input-gate="${CSS.escape(button.dataset.gateId)}"]`,
+      );
+      const errorMessage = inputForm?.querySelector(".form-error");
+      if (errorMessage) errorMessage.textContent = message;
+    } else {
+      boardStatus.textContent = message;
+    }
   }
 });
 

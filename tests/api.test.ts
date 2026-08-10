@@ -501,6 +501,167 @@ describe("local API", () => {
     expect(response.body).not.toContain(claim.run.attemptToken);
   });
 
+  it("projects ordered input gates and fences response and cancellation mutations", async () => {
+    const { repository, server } = createApi();
+    const item = repository.ingest({ ...envelope, workflow: "general" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    const firstPause = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {
+      reason: "Choose the product name.",
+      questions: [{ id: "product", prompt: "Which product name should I use?" }],
+      suggestedAssumptions: ["Use the current repository name."],
+    });
+    if (firstPause.kind !== "waiting") throw new Error("Expected a waiting gate");
+    repository.respondToInputGate(firstPause.gate.id, firstPause.gate.requestHash, "AgentOS v1");
+    const continuation = repository.claimInputContinuation()!;
+    repository.continueRunStageAfterInput(
+      continuation.run.id,
+      continuation.run.attemptToken,
+      "execute",
+      firstPause.gate.id,
+    );
+    const secondPause = repository.pauseRunForInput(
+      continuation.run.id,
+      continuation.run.attemptToken,
+      {
+        reason: "Confirm the final product name.",
+        questions: [{ id: "confirmation", prompt: "What final name should I publish?" }],
+        suggestedAssumptions: ["Use AgentOS."],
+      },
+    );
+    if (secondPause.kind !== "waiting") throw new Error("Expected a waiting gate");
+    const other = repository.ingest({
+      ...envelope,
+      source_event_id: "api-other-item",
+      title: "Other item",
+    });
+
+    const detailResponse = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${item.id}`,
+      headers: readHeaders,
+    });
+    const otherDetailResponse = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${other.id}`,
+      headers: readHeaders,
+    });
+
+    expect(detailResponse.statusCode).toBe(200);
+    expect(detailResponse.json().humanGates).toEqual([
+      expect.objectContaining({
+        id: firstPause.gate.id,
+        status: "responded",
+        requestHash: firstPause.gate.requestHash,
+      }),
+      expect.objectContaining({
+        id: secondPause.gate.id,
+        status: "pending",
+        requestHash: secondPause.gate.requestHash,
+      }),
+    ]);
+    expect(otherDetailResponse.json().humanGates).toEqual([]);
+
+    for (const payload of [
+      { requestHash: `sha256:${"0".repeat(64)}`, response: "AgentOS", decidedBy: "local-user" },
+      { requestHash: secondPause.gate.requestHash, response: "   ", decidedBy: "local-user" },
+    ]) {
+      const rejected = await server.inject({
+        method: "POST",
+        url: `/api/human-gates/${secondPause.gate.id}/respond`,
+        headers: mutationHeaders,
+        payload,
+      });
+      expect([400, 409]).toContain(rejected.statusCode);
+      expect(repository.getWorkItem(item.id)?.state).toBe("needs_input");
+      expect(repository.listHumanGates(item.id).at(-1)).toMatchObject({ status: "pending" });
+    }
+
+    const crossItem = await server.inject({
+      method: "POST",
+      url: `/api/human-gates/${secondPause.gate.id}/respond`,
+      headers: mutationHeaders,
+      payload: {
+        workItemId: other.id,
+        requestHash: secondPause.gate.requestHash,
+        response: "AgentOS",
+        decidedBy: "local-user",
+      },
+    });
+    expect(crossItem.statusCode).toBe(400);
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_input");
+    expect(repository.getWorkItem(other.id)?.state).toBe("inbox");
+    expect(repository.listHumanGates(item.id).at(-1)).toMatchObject({ status: "pending" });
+
+    const responded = await server.inject({
+      method: "POST",
+      url: `/api/human-gates/${secondPause.gate.id}/respond`,
+      headers: mutationHeaders,
+      payload: {
+        requestHash: secondPause.gate.requestHash,
+        response: "AgentOS",
+        decidedBy: "local-user",
+      },
+    });
+    expect(responded.statusCode).toBe(200);
+    expect(responded.json()).toEqual({
+      gate: expect.objectContaining({
+        id: secondPause.gate.id,
+        status: "responded",
+        requestHash: secondPause.gate.requestHash,
+        response: { response: "AgentOS" },
+      }),
+      workItem: expect.objectContaining({ id: item.id, state: "ready" }),
+    });
+
+    const beforeDuplicate = repository.listHumanGates(item.id);
+    const duplicate = await server.inject({
+      method: "POST",
+      url: `/api/human-gates/${secondPause.gate.id}/respond`,
+      headers: mutationHeaders,
+      payload: {
+        requestHash: secondPause.gate.requestHash,
+        response: "Duplicate",
+        decidedBy: "local-user",
+      },
+    });
+    expect(duplicate.statusCode).toBe(409);
+    expect(repository.listHumanGates(item.id)).toEqual(beforeDuplicate);
+    expect(repository.getWorkItem(item.id)?.state).toBe("ready");
+  });
+
+  it("cancels a pending input gate with its expected request hash", async () => {
+    const { repository, server } = createApi();
+    const item = repository.ingest({ ...envelope, workflow: "general" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    const paused = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {
+      reason: "Choose a name.",
+      questions: [{ id: "name", prompt: "What name should I use?" }],
+      suggestedAssumptions: [],
+    });
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting gate");
+
+    const response = await server.inject({
+      method: "POST",
+      url: `/api/human-gates/${paused.gate.id}/cancel`,
+      headers: mutationHeaders,
+      payload: { requestHash: paused.gate.requestHash, decidedBy: "local-user" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      gate: expect.objectContaining({ id: paused.gate.id, status: "cancelled" }),
+      workItem: expect.objectContaining({ id: item.id, state: "cancelled" }),
+    });
+  });
+
   it("serves only persisted artifacts contained by their private run directory", async () => {
     const { database, repository, server, directory } = createApi();
     const item = repository.ingest(envelope);

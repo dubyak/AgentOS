@@ -29,6 +29,7 @@ describe("operational Kanban browser", () => {
   let reviewItemId: string;
   let completedItemId: string;
   let articleItemId: string;
+  let inputItemId: string;
   let server: ReturnType<typeof buildServer>;
   let database: ReturnType<typeof openDatabase>;
   let repository: AgentRepository;
@@ -209,6 +210,26 @@ describe("operational Kanban browser", () => {
       exitCode: 0,
     });
 
+    const inputItem = repository.ingest({
+      source: "manual",
+      source_event_id: "browser-needs-input",
+      title: "Name the local agent",
+      workflow: "general",
+      payload: { instructions: "Publish the selected product name" },
+    });
+    inputItemId = inputItem.id;
+    repository.transition(inputItem.id, "ready");
+    const inputRun = repository.claimNext({ engine: "codex" })!;
+    repository.transitionRunStage(inputRun.run.id, inputRun.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(inputRun.run.id, inputRun.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(inputRun.run.id, inputRun.run.attemptToken, "execute", "running");
+    const paused = repository.pauseRunForInput(inputRun.run.id, inputRun.run.attemptToken, {
+      reason: "The product name is ambiguous.",
+      questions: [{ id: "product-name", prompt: "Which product name should I use?" }],
+      suggestedAssumptions: ["Use the repository name."],
+    });
+    if (paused.kind !== "waiting") throw new Error("Expected browser input gate");
+
     const port = await reservePort();
     origin = `http://127.0.0.1:${port}`;
     server = buildServer({
@@ -256,9 +277,9 @@ describe("operational Kanban browser", () => {
     await expect(page.locator(`.queue-item[data-id="${completedItemId}"]`).count()).resolves.toBe(0);
     await expect(page.locator(`.history-item[data-id="${completedItemId}"]`).count()).resolves.toBe(1);
     await expect(page.locator(`.history-item[data-id="${articleItemId}"]`).count()).resolves.toBe(1);
-    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "0", "1"]);
-    await expect(page.locator("#attention-count").textContent()).resolves.toBe("1");
-    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("1");
+    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "1", "1"]);
+    await expect(page.locator("#attention-count").textContent()).resolves.toBe("2");
+    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("2");
     await expect(page.getByRole("button", { name: "Attention" }).getAttribute("aria-pressed")).resolves.toBe("true");
 
     const reviewCard = page.locator(`.run-card[data-id="${reviewItemId}"]`);
@@ -342,9 +363,9 @@ describe("operational Kanban browser", () => {
     await expect(page.locator('.artifact-list a').getAttribute("href")).resolves.toBe(
       "/api/artifacts/artifact-article-snapshot",
     );
-    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "0", "1"]);
-    await expect(page.locator("#attention-count").textContent()).resolves.toBe("1");
-    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("1");
+    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "1", "1"]);
+    await expect(page.locator("#attention-count").textContent()).resolves.toBe("2");
+    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("2");
     await page.close();
   }, 20_000);
 
@@ -468,6 +489,61 @@ describe("operational Kanban browser", () => {
       (id) => document.querySelector(`.history-item[data-id="${id}"]`)?.getAttribute("data-state") === "completed",
       reviewItemId,
     );
+    await page.close();
+  }, 20_000);
+
+  it("responds to a persisted input gate without losing a rejected response", async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await page.goto(origin);
+    await page.fill("#session-secret", "browser-install-secret");
+    await page.press("#session-secret", "Enter");
+    await page.waitForSelector(`.run-card[data-id="${inputItemId}"]`);
+
+    await expect(page.locator(`.queue-item[data-id="${inputItemId}"] .queue-state`).textContent()).resolves.toBe("Input requested");
+    await page.locator(`.run-card[data-id="${inputItemId}"]`).click();
+    await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Name the local agent");
+    await expect(page.getByText("The product name is ambiguous.", { exact: true }).count()).resolves.toBe(1);
+    await expect(page.getByText("Which product name should I use?", { exact: true }).count()).resolves.toBe(1);
+    await expect(page.getByText("Use the repository name.", { exact: true }).count()).resolves.toBe(1);
+    await expect(page.getByRole("button", { name: "Approve agent.output" }).count()).resolves.toBe(0);
+    await expect(page.getByRole("button", { name: "Respond and continue" }).count()).resolves.toBe(1);
+
+    const responseField = page.getByLabel("Response");
+    const respondButton = page.getByRole("button", { name: "Respond and continue" });
+    await responseField.scrollIntoViewIfNeeded();
+    await respondButton.scrollIntoViewIfNeeded();
+    await expect(responseField.isVisible()).resolves.toBe(true);
+    await expect(respondButton.isVisible()).resolves.toBe(true);
+    await responseField.fill("AgentOS");
+
+    await page.route("**/api/human-gates/*/respond", async (route) => {
+      await route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Input gate request hash mismatch" }),
+      });
+    }, { times: 1 });
+    const rejectedResponse = page.waitForResponse((response) => (
+      response.status() === 409 && /\/api\/human-gates\/[^/]+\/respond$/.test(response.url())
+    ));
+    await respondButton.click();
+    await rejectedResponse;
+    await expect(page.locator("#detail-content .form-error").textContent()).resolves.toContain("Input gate request hash mismatch");
+    await expect(responseField.inputValue()).resolves.toBe("AgentOS");
+
+    const responseRequest = page.waitForRequest((request) => (
+      request.method() === "POST" && /\/api\/human-gates\/[^/]+\/respond$/.test(request.url())
+    ));
+    await respondButton.click();
+    const request = await responseRequest;
+    expect(request.postDataJSON()).toEqual({
+      requestHash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+      response: "AgentOS",
+      decidedBy: "local-user",
+    });
+    await page.waitForFunction(() => document.querySelector("#detail-state")?.textContent === "Ready");
+    await expect(page.locator(`.run-card[data-id="${inputItemId}"]`).getAttribute("data-state")).resolves.toBe("ready");
+    expect(await page.evaluate(() => document.querySelector("#detail-drawer")?.contains(document.activeElement))).toBe(true);
     await page.close();
   }, 20_000);
 
