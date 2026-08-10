@@ -2187,9 +2187,16 @@ export class AgentRepository {
       ON CONFLICT(workflow_id, version) DO NOTHING
     `).run(definition.id, definition.version, definitionJson, definitionHash, createdAt);
     const stored = this.database
-      .prepare("SELECT definition_hash FROM workflow_versions WHERE workflow_id = ? AND version = ?")
+      .prepare(`
+        SELECT definition_json, definition_hash FROM workflow_versions
+        WHERE workflow_id = ? AND version = ?
+      `)
       .get(definition.id, definition.version);
-    if (!stored || value(stored, "definition_hash") !== definitionHash) {
+    if (
+      !stored
+      || value(stored, "definition_hash") !== definitionHash
+      || this.hashPayload(value(stored, "definition_json")) !== definitionHash
+    ) {
       throw new Error(`Workflow definition hash mismatch: ${definition.id}@${definition.version}`);
     }
   }

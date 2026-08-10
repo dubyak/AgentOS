@@ -1054,6 +1054,17 @@ describe("AgentRepository", () => {
     expect(() => repository.listRuns(item.id)).toThrow(`Run policy snapshot hash mismatch: ${claim.run.id}`);
   });
 
+  it("rejects a one-sided persisted policy snapshot pair", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "policy-hash-pair" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+
+    expect(() => database.prepare(`
+      UPDATE runs SET policy_snapshot_hash = NULL WHERE id = ?
+    `).run(claim.run.id)).toThrow(/CHECK constraint failed/);
+  });
+
   it("rolls back a general claim when the stored workflow version has a different hash", () => {
     const { database, repository } = createRepositoryFixture();
     database.prepare(`
@@ -1062,6 +1073,25 @@ describe("AgentRepository", () => {
       ) VALUES ('general', '2.0.0', '{}', ?, '2026-08-06T12:00:00.000Z')
     `).run(`sha256:${"0".repeat(64)}`);
     const item = repository.ingest({ ...generalEnvelope, source_event_id: "hash-mismatch" });
+    repository.transition(item.id, "ready");
+
+    expect(() => repository.claimNext({ engine: "fake" })).toThrow(
+      "Workflow definition hash mismatch: general@2.0.0",
+    );
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("ready");
+    expect(repository.listRuns(item.id)).toEqual([]);
+    expect(database.prepare("SELECT * FROM run_stages").all()).toEqual([]);
+  });
+
+  it("rolls back a general claim when stored workflow bytes do not match the expected hash", () => {
+    const { database, repository } = createRepositoryFixture();
+    database.prepare(`
+      INSERT INTO workflow_versions (
+        workflow_id, version, definition_json, definition_hash, created_at
+      ) VALUES ('general', '2.0.0', '{}', ?, '2026-08-06T12:00:00.000Z')
+    `).run("sha256:5ea3b308f90345dadf4a5ffc2521595ca827bfa7d3246540d8bbbbceab3d6b44");
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "definition-bytes-mismatch" });
     repository.transition(item.id, "ready");
 
     expect(() => repository.claimNext({ engine: "fake" })).toThrow(

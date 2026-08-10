@@ -234,6 +234,7 @@ const MIGRATIONS: readonly Migration[] = [
           (policy_snapshot_hash IS NULL AND policy_snapshot_json IS NULL)
           OR (
             policy_snapshot_json IS NOT NULL
+            AND policy_snapshot_hash IS NOT NULL
             AND length(policy_snapshot_hash) = 64
             AND policy_snapshot_hash NOT GLOB '*[^0-9a-f]*'
           )
