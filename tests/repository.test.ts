@@ -1735,6 +1735,123 @@ describe("AgentRepository", () => {
     expect(repository.listRunStages(planning.claim.run.id)).toEqual(stagesBefore);
   });
 
+  it("resolves an owned agent-selected direct decision without a plan review", () => {
+    const repository = createRepository();
+    const item = repository.ingest({
+      ...generalEnvelope,
+      source_event_id: "agent-selected-direct-decision",
+      mode: "agent_selected",
+    });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+
+    expect(() => repository.resolveAgentSelectedDirect(
+      claim.run.id,
+      "stale-token",
+    )).toThrow(RunAttemptNotActiveError);
+
+    repository.resolveAgentSelectedDirect(claim.run.id, claim.run.attemptToken);
+
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "passed" },
+      { stageKey: "plan_review", status: "skipped" },
+      { stageKey: "execute", status: "pending" },
+      { stageKey: "review", status: "pending" },
+    ]);
+    expect(repository.listReviews(item.id)).toEqual([]);
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+  });
+
+  it.each(["agent.plan", "agent.output"] as const)(
+    "cancels an exact pending %s review while retaining immutable artifacts",
+    (action) => {
+      const repository = createRepository();
+      let item;
+      let claim;
+      let review;
+      let artifact;
+      if (action === "agent.plan") {
+        ({ item, claim } = claimPlanningRun(repository, "cancel-plan-review"));
+        const recorded = recordPlanArtifact(
+          repository,
+          claim.run.id,
+          claim.run.attemptToken,
+          1,
+        );
+        artifact = recorded.artifact;
+        review = repository.pauseRunForPlanReview(
+          claim.run.id,
+          claim.run.attemptToken,
+          { artifactId: recorded.artifact.id, artifactHash: recorded.artifactHash },
+        ).review;
+      } else {
+        ({ item, claim } = claimExecutingGeneralRun(repository, "cancel-output-review"));
+        const payload = { output: "draft" };
+        repository.finishRun(claim.run.id, claim.run.attemptToken, {
+          state: "needs_review",
+          output: "draft",
+          artifacts: [{
+            kind: "agent.final_text",
+            path: "/tmp/final.txt",
+            metadata: { bytes: 5 },
+          }],
+          review: {
+            action: "agent.output",
+            payload,
+            payloadHash: repository.reviewPayloadHash(payload),
+          },
+        });
+        review = repository.listReviews(item.id)[0]!;
+        artifact = repository.listArtifacts(item.id)[0]!;
+      }
+
+      expect(() => repository.cancelPendingReview(
+        review.id,
+        "sha256:wrong",
+      )).toThrow("Review payload hash mismatch");
+      repository.cancelPendingReview(review.id, review.payloadHash, "will");
+
+      expect(repository.getReview(review.id)).toMatchObject({
+        status: "rejected",
+        decidedBy: "will",
+        decisionNote: "Cancellation requested",
+      });
+      expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
+      expect(repository.listRuns(item.id)).toEqual([
+        expect.objectContaining({
+          id: claim.run.id,
+          status: "cancelled",
+          leaseExpiresAt: undefined,
+          errorSummary: "Cancellation requested",
+        }),
+      ]);
+      expect(repository.getArtifact(artifact.id)).toEqual(artifact);
+      expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+        stageKey,
+        status,
+      }))).toEqual(action === "agent.plan" ? [
+        { stageKey: "prepare", status: "passed" },
+        { stageKey: "plan", status: "passed" },
+        { stageKey: "plan_review", status: "cancelled" },
+        { stageKey: "execute", status: "skipped" },
+        { stageKey: "review", status: "skipped" },
+      ] : [
+        { stageKey: "prepare", status: "passed" },
+        { stageKey: "plan", status: "skipped" },
+        { stageKey: "plan_review", status: "skipped" },
+        { stageKey: "execute", status: "passed" },
+        { stageKey: "review", status: "cancelled" },
+      ]);
+    },
+  );
+
   it("settles the associated human stage inside approval and rejection transactions", () => {
     for (const decision of ["approved", "rejected"] as const) {
       const repository = createRepository();

@@ -476,6 +476,9 @@ function isFrozenApplicabilitySkip(
   stage: Pick<RunStageRecord, "stageKey" | "status">,
 ): boolean {
   if (stage.status !== "skipped" || run.resolvedMode === undefined) return false;
+  if (stage.stageKey === "plan_review" && run.resolvedMode === "agent_selected") {
+    return true;
+  }
   if (stage.stageKey === "plan" || stage.stageKey === "plan_review") {
     return run.resolvedMode === "direct";
   }
@@ -1050,6 +1053,36 @@ export class AgentRepository {
         review,
         workItem: this.requireWorkItem(item.id),
       };
+    });
+  }
+
+  resolveAgentSelectedDirect(runId: string, attemptToken: string): void {
+    transaction(this.database, () => {
+      const timestamp = new Date().toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (run.status === "cancelling") throw new RunAttemptNotActiveError();
+      if (run.resolvedMode !== "agent_selected") {
+        throw new Error("Run is not agent-selected");
+      }
+      const item = this.requireWorkItem(run.workItemId);
+      if (item.state !== "running") throw new RunAttemptNotActiveError();
+      const stages = this.listRunStages(run.id);
+      const prepare = stages.find(({ stageKey }) => stageKey === "prepare");
+      const plan = stages.find(({ stageKey }) => stageKey === "plan");
+      const planReview = stages.find(({ stageKey }) => stageKey === "plan_review");
+      const execute = stages.find(({ stageKey }) => stageKey === "execute");
+      const review = stages.find(({ stageKey }) => stageKey === "review");
+      if (
+        prepare?.status !== "passed"
+        || plan?.status !== "running"
+        || planReview?.status !== "pending"
+        || execute?.status !== "pending"
+        || review?.status !== "pending"
+      ) {
+        throw new Error("Agent-selected direct decision has invalid stage state");
+      }
+      this.updateSettledStage(run, plan, "passed", timestamp);
+      this.updateSettledStage(run, planReview, "skipped", timestamp);
     });
   }
 
@@ -2527,6 +2560,94 @@ export class AgentRepository {
       this.appendEvent(item.id, run.id, "work.transitioned", {
         from: item.state,
         to: "ready",
+      }, timestamp);
+      return this.requireReview(review.id);
+    });
+  }
+
+  cancelPendingReview(
+    id: string,
+    expectedPayloadHash: string,
+    decidedBy?: string,
+  ): ReviewRecord {
+    return transaction(this.database, () => {
+      const row = this.database.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
+      if (!row) throw new Error(`Review not found: ${id}`);
+      const review = mapReview(row);
+      if (review.status !== "pending") throw new Error("Review is no longer pending");
+      if (review.runId === undefined) throw new Error("Review is not bound to a run");
+      if (review.action !== "agent.plan" && review.action !== "agent.output") {
+        throw new Error(`Review cannot be cancelled: ${review.action}`);
+      }
+      const payloadJson = value(row, "payload_json");
+      if (
+        expectedPayloadHash !== review.payloadHash
+        || this.hashPayload(payloadJson) !== review.payloadHash
+      ) {
+        throw new Error("Review payload hash mismatch");
+      }
+      const item = this.requireWorkItem(review.workItemId);
+      const run = this.requireRun(review.runId);
+      if (
+        item.state !== "needs_review"
+        || run.leaseExpiresAt !== undefined
+        || (review.action === "agent.plan" && run.status !== "running")
+        || (review.action === "agent.output" && run.status !== "completed")
+      ) {
+        throw new RunAttemptNotActiveError();
+      }
+      this.assertSolePendingReview(review);
+      if (review.action === "agent.plan") {
+        const payload = this.parseVerifiedPlanReviewPayload(row, expectedPayloadHash);
+        this.requireExactPlanArtifact(
+          payload.artifact_id,
+          payload.artifact_sha256,
+          item.id,
+          run.id,
+        );
+      }
+      const stages = this.listRunStages(run.id);
+      const waitingStage = stages.find(({ stageKey }) => (
+        stageKey === (review.action === "agent.plan" ? "plan_review" : "review")
+      ));
+      if (waitingStage?.status !== "waiting_for_human") {
+        throw new Error("Review cancellation requires the current waiting stage");
+      }
+
+      const timestamp = new Date().toISOString();
+      const errorSummary = "Cancellation requested";
+      const safeDecidedBy = decidedBy === undefined ? undefined : String(this.redact(decidedBy));
+      const updatedReview = this.database.prepare(`
+        UPDATE reviews
+        SET status = 'rejected', decided_at = ?, decided_by = ?, decision_note = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(timestamp, safeDecidedBy ?? null, errorSummary, review.id);
+      if (updatedReview.changes !== 1) throw new Error("Review is no longer pending");
+      this.settleRunStages(run, "cancelled", timestamp, { errorSummary });
+      const updatedRun = this.database.prepare(`
+        UPDATE runs
+        SET status = 'cancelled', process_id = NULL, process_group_id = NULL,
+            process_started_at = NULL, process_ownership_token = NULL,
+            lease_expires_at = NULL, ended_at = ?, error_summary = ?, updated_at = ?
+        WHERE id = ? AND status = ? AND lease_expires_at IS NULL
+      `).run(timestamp, errorSummary, timestamp, run.id, run.status);
+      if (updatedRun.changes !== 1) throw new RunAttemptNotActiveError();
+      const updatedWork = this.database
+        .prepare("UPDATE work_items SET state = 'cancelled', updated_at = ? WHERE id = ? AND state = 'needs_review'")
+        .run(timestamp, item.id);
+      if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(item.id, run.id, "run.cancellation_requested", {}, timestamp);
+      this.appendEvent(item.id, run.id, "review.rejected", {
+        review_id: review.id,
+        decided_by: safeDecidedBy ?? null,
+        payload_hash: review.payloadHash,
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "run.cancelled", {
+        reason: "review_cancelled",
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "work.transitioned", {
+        from: item.state,
+        to: "cancelled",
       }, timestamp);
       return this.requireReview(review.id);
     });
