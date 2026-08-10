@@ -8,11 +8,54 @@ const workflowStageSchema = z.object({
   maxAttempts: z.number().int().min(1).max(100),
 }).strict();
 
+export const workflowModeSchema = z.enum([
+  "workflow_default",
+  "direct",
+  "plan",
+  "deliberate",
+  "agent_selected",
+  "plan_only",
+]);
+
+const selectorSchema = z.object({
+  capability: z.string().trim().min(1),
+}).strict();
+
+const selectorSetSchema = z.object({
+  selectors: z.array(selectorSchema).min(1),
+}).strict();
+
+export const workflowPolicySchema = z.object({
+  defaultMode: workflowModeSchema.exclude(["workflow_default"]),
+  planning: z.object({
+    count: z.number().int().min(1).max(100),
+    selectors: z.array(selectorSchema).min(1),
+    diversityGroup: z.literal("provider_family").optional(),
+  }).strict(),
+  roles: z.object({
+    executor: selectorSetSchema,
+  }).strict(),
+  gates: z.object({
+    plan: z.enum(["required", "not_required"]),
+    output: z.enum(["required", "not_required"]),
+    protectedActions: z.literal("required"),
+  }).strict(),
+  limits: z.object({
+    clarificationRounds: z.number().int().min(1).max(100),
+    planRevisions: z.number().int().min(1).max(100),
+    outputRevisions: z.number().int().min(1).max(100),
+  }).strict(),
+  fallback: z.object({
+    insufficientPlanners: z.enum(["single_planner", "block"]),
+  }).strict(),
+}).strict();
+
 export const workflowDefinitionSchema = z.object({
   id: z.string().trim().min(1),
   version: z.string().regex(semanticVersion),
   stages: z.array(workflowStageSchema).min(1),
   completionGate: z.string().trim().min(1),
+  policy: workflowPolicySchema.optional(),
 }).strict().superRefine((definition, context) => {
   const stageKeys = new Set<string>();
   for (const stage of definition.stages) {
@@ -32,9 +75,23 @@ export const workflowDefinitionSchema = z.object({
       path: ["completionGate"],
     });
   }
+  if (definition.policy?.gates.plan === "required") {
+    for (const key of ["plan", "plan_review"]) {
+      if (!stageKeys.has(key)) {
+        context.addIssue({
+          code: "custom",
+          message: `Plan gate requires stage: ${key}`,
+          path: ["stages"],
+        });
+      }
+    }
+  }
 });
 
 export type WorkflowStageKind = "deterministic" | "agent" | "human_gate";
+export type WorkflowMode = z.infer<typeof workflowModeSchema>;
+export type AgentSelector = Readonly<z.infer<typeof selectorSchema>>;
+export type WorkflowPolicy = Readonly<z.infer<typeof workflowPolicySchema>>;
 
 export interface WorkflowStageDefinition {
   readonly key: string;
@@ -47,12 +104,19 @@ export interface WorkflowDefinition {
   readonly version: string;
   readonly stages: readonly WorkflowStageDefinition[];
   readonly completionGate: string;
+  readonly policy?: WorkflowPolicy;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const nested of Object.values(value)) deepFreeze(nested);
+    Object.freeze(value);
+  }
+  return value;
 }
 
 function freezeDefinition(definition: z.infer<typeof workflowDefinitionSchema>): WorkflowDefinition {
-  for (const stage of definition.stages) Object.freeze(stage);
-  Object.freeze(definition.stages);
-  return Object.freeze(definition);
+  return deepFreeze(definition) as WorkflowDefinition;
 }
 
 export function parseWorkflowDefinition(input: unknown): WorkflowDefinition {
@@ -79,4 +143,58 @@ export const GENERAL_WORKFLOW_V1_1 = parseWorkflowDefinition({
     { key: "review", kind: "human_gate", maxAttempts: 1 },
   ],
   completionGate: "review",
+});
+
+const generalPolicy = {
+  defaultMode: "agent_selected",
+  planning: {
+    count: 1,
+    selectors: [{ capability: "planning" }],
+  },
+  roles: {
+    executor: { selectors: [{ capability: "execution" }] },
+  },
+  gates: {
+    plan: "required",
+    output: "required",
+    protectedActions: "required",
+  },
+  limits: {
+    clarificationRounds: 3,
+    planRevisions: 2,
+    outputRevisions: 2,
+  },
+  fallback: { insufficientPlanners: "single_planner" },
+} as const;
+
+const codingPolicy = {
+  ...generalPolicy,
+  defaultMode: "plan",
+  roles: {
+    executor: { selectors: [{ capability: "coding" }] },
+  },
+} as const;
+
+const policyStages = [
+  { key: "prepare", kind: "deterministic", maxAttempts: 1 },
+  { key: "plan", kind: "agent", maxAttempts: 1 },
+  { key: "plan_review", kind: "human_gate", maxAttempts: 1 },
+  { key: "execute", kind: "agent", maxAttempts: 1 },
+  { key: "review", kind: "human_gate", maxAttempts: 1 },
+] as const;
+
+export const GENERAL_WORKFLOW_V2 = parseWorkflowDefinition({
+  id: "general",
+  version: "2.0.0",
+  stages: policyStages,
+  completionGate: "review",
+  policy: generalPolicy,
+});
+
+export const CODING_WORKFLOW_V1 = parseWorkflowDefinition({
+  id: "coding",
+  version: "1.0.0",
+  stages: policyStages,
+  completionGate: "review",
+  policy: codingPolicy,
 });

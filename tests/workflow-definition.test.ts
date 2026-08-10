@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   GENERAL_WORKFLOW_V1,
   GENERAL_WORKFLOW_V1_1,
+  GENERAL_WORKFLOW_V2,
   parseWorkflowDefinition,
 } from "../src/workflows/definition.js";
 
@@ -71,5 +72,77 @@ describe("workflow definitions", () => {
         stages: [{ ...validDefinition.stages[0], maxAttempts }, ...validDefinition.stages.slice(1)],
       })).toThrow();
     }
+  });
+
+  it("defines an immutable general 2.0.0 policy workflow", () => {
+    expect(GENERAL_WORKFLOW_V2).toMatchObject({
+      id: "general",
+      version: "2.0.0",
+      stages: [
+        { key: "prepare" },
+        { key: "plan" },
+        { key: "plan_review" },
+        { key: "execute" },
+        { key: "review" },
+      ],
+      policy: { defaultMode: "agent_selected" },
+    });
+    expect(Object.isFrozen(GENERAL_WORKFLOW_V2)).toBe(true);
+    expect(Object.isFrozen(GENERAL_WORKFLOW_V2.policy)).toBe(true);
+    expect(Object.isFrozen(GENERAL_WORKFLOW_V2.policy!.planning.selectors)).toBe(true);
+    expect(Object.isFrozen(GENERAL_WORKFLOW_V2.policy!.planning.selectors[0])).toBe(true);
+  });
+
+  it("rejects policy unknown keys, missing selectors, invalid limits, and plan gates without plan stages", () => {
+    const policyDefinition = {
+      id: "policy-test",
+      version: "1.0.0",
+      stages: [
+        { key: "prepare", kind: "deterministic", maxAttempts: 1 },
+        { key: "plan", kind: "agent", maxAttempts: 1 },
+        { key: "plan_review", kind: "human_gate", maxAttempts: 1 },
+        { key: "execute", kind: "agent", maxAttempts: 1 },
+        { key: "review", kind: "human_gate", maxAttempts: 1 },
+      ],
+      completionGate: "review",
+      policy: {
+        defaultMode: "plan",
+        planning: { count: 1, selectors: [{ capability: "planning" }] },
+        roles: { executor: { selectors: [{ capability: "execution" }] } },
+        gates: { plan: "required", output: "required", protectedActions: "required" },
+        limits: { clarificationRounds: 3, planRevisions: 2, outputRevisions: 2 },
+        fallback: { insufficientPlanners: "single_planner" },
+      },
+    };
+
+    expect(() => parseWorkflowDefinition({
+      ...policyDefinition,
+      policy: { ...policyDefinition.policy, surprise: true },
+    })).toThrow();
+    expect(() => parseWorkflowDefinition({
+      ...policyDefinition,
+      policy: {
+        ...policyDefinition.policy,
+        planning: { count: 1 },
+      },
+    })).toThrow();
+    expect(() => parseWorkflowDefinition({
+      ...policyDefinition,
+      policy: {
+        ...policyDefinition.policy,
+        roles: { executor: {} },
+      },
+    })).toThrow();
+    expect(() => parseWorkflowDefinition({
+      ...policyDefinition,
+      policy: {
+        ...policyDefinition.policy,
+        limits: { clarificationRounds: 0, planRevisions: 2, outputRevisions: 2 },
+      },
+    })).toThrow();
+    expect(() => parseWorkflowDefinition({
+      ...policyDefinition,
+      stages: policyDefinition.stages.filter((stage) => stage.key !== "plan"),
+    })).toThrow();
   });
 });
