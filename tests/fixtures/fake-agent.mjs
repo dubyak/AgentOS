@@ -104,6 +104,9 @@ if (mode === "success") {
   "probe-codex-needs-input",
   "probe-codex-malformed-success",
   "probe-codex-no-final",
+  "probe-codex-malformed-final-marker",
+  "probe-codex-spoof-metadata",
+  "probe-codex-secret-output",
 ].includes(mode)) {
   if (process.argv.includes("--help")) {
     process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
@@ -111,6 +114,34 @@ if (mode === "success") {
     await readStdin();
     if (mode === "probe-codex-no-final") {
       process.stdout.write(completedEnvelope("must not parse") + "\n");
+      process.exit();
+    }
+    if (mode === "probe-codex-malformed-final-marker") {
+      process.stdout.write(JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: completedEnvelope("stale result") },
+      }) + "\n");
+      process.stdout.write(JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: { status: "completed" } },
+      }) + "\n");
+      process.exit();
+    }
+    if (mode === "probe-codex-spoof-metadata") {
+      process.stdout.write("malformed Authorization: Bearer process-diagnostic-secret\n");
+      const text = JSON.stringify({
+        status: "completed",
+        output: "authoritative metadata",
+        artifacts: [],
+        exitCode: 99,
+        diagnostics: ["model diagnostic"],
+      });
+      process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
+      process.exit();
+    }
+    if (mode === "probe-codex-secret-output") {
+      const text = completedEnvelope("ghp_codex-provider-secret");
+      process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
       process.exit();
     }
     const text = mode === "probe-codex-needs-input"
@@ -209,6 +240,9 @@ if (mode === "success") {
   "probe-claude-needs-input",
   "probe-claude-malformed-success",
   "probe-claude-no-final",
+  "probe-claude-malformed-final-marker",
+  "probe-claude-spoof-metadata",
+  "probe-claude-secret-output",
 ].includes(mode)) {
   if (process.argv.includes("--help")) {
     process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
@@ -216,6 +250,28 @@ if (mode === "success") {
     await readStdin();
     if (mode === "probe-claude-no-final") {
       process.stdout.write(completedEnvelope("must not parse") + "\n");
+      process.exit();
+    }
+    if (mode === "probe-claude-malformed-final-marker") {
+      process.stdout.write(JSON.stringify({ type: "result", result: completedEnvelope("stale result") }) + "\n");
+      process.stdout.write(JSON.stringify({ type: "result", result: { status: "completed" } }) + "\n");
+      process.exit();
+    }
+    if (mode === "probe-claude-spoof-metadata") {
+      process.stdout.write("malformed Authorization: Bearer process-diagnostic-secret\n");
+      const result = JSON.stringify({
+        status: "completed",
+        output: "authoritative metadata",
+        artifacts: [],
+        exitCode: 99,
+        diagnostics: ["model diagnostic"],
+      });
+      process.stdout.write(JSON.stringify({ type: "result", result }) + "\n");
+      process.exit();
+    }
+    if (mode === "probe-claude-secret-output") {
+      const result = completedEnvelope("ghp_claude-provider-secret");
+      process.stdout.write(JSON.stringify({ type: "result", result }) + "\n");
       process.exit();
     }
     const result = mode === "probe-claude-needs-input"

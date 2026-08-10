@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { redactForPersistence } from "../core/redaction.js";
 import type {
   AgentCompletedResult,
   AgentFailedResult,
@@ -94,4 +95,12 @@ export function parseAgentResultEnvelope(
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Agent result protocol error: ${message}`);
   }
+}
+
+export function redactAgentResult(
+  result: AgentCompletedResult | AgentNeedsInputResult | AgentFailedResult,
+  sensitiveValues: readonly string[],
+): AgentCompletedResult | AgentNeedsInputResult | AgentFailedResult {
+  return redactForPersistence(result, sensitiveValues) as
+    AgentCompletedResult | AgentNeedsInputResult | AgentFailedResult;
 }

@@ -4,8 +4,8 @@ import { join } from "node:path";
 
 import { redactForPersistence } from "../core/redaction.js";
 import type { AgentAdapter, AgentRequest, AgentResult } from "./adapter.js";
-import { runProcess, type ProcessResult } from "./process.js";
-import { parseAgentResultEnvelope } from "./result-contract.js";
+import { rawProcessLineValue, runProcess, type ProcessResult } from "./process.js";
+import { parseAgentResultEnvelope, redactAgentResult } from "./result-contract.js";
 
 export interface CodexAdapterOptions {
   command?: string;
@@ -118,22 +118,42 @@ function processFailure(
 
 function finalCodexText(result: ProcessResult): string | undefined {
   for (let index = result.lines.length - 1; index >= 0; index -= 1) {
-    const value = result.lines[index]?.value;
+    const line = result.lines[index];
+    if (line === undefined) continue;
+    const value = rawProcessLineValue(line);
     if (value === null || typeof value !== "object") continue;
     const record = value as Record<string, unknown>;
     if (record.type === "item.completed" && record.item && typeof record.item === "object") {
       const item = record.item as Record<string, unknown>;
-      if (item.type === "agent_message" && typeof item.text === "string") return item.text;
+      if (item.type === "agent_message") {
+        return typeof item.text === "string" ? item.text : undefined;
+      }
     }
   }
   return undefined;
 }
 
-function parseFinalCodexResult(result: ProcessResult): AgentResult {
+function successfulProcessDiagnostics(result: ProcessResult): string[] {
+  return result.lines
+    .filter((line) => line.malformed)
+    .map((line) => String(redactForPersistence(line.text)));
+}
+
+function parseFinalCodexResult(
+  result: ProcessResult,
+  sensitiveValues: readonly string[],
+): AgentResult {
+  const processDiagnostics = successfulProcessDiagnostics(result);
   try {
     const text = finalCodexText(result);
     if (text === undefined) throw new Error("Agent result protocol error: final agent text is missing");
-    return parseAgentResultEnvelope(text);
+    const parsed = redactAgentResult(parseAgentResultEnvelope(text), sensitiveValues);
+    if (parsed.status === "needs_input") return parsed;
+    return {
+      ...parsed,
+      exitCode: result.exitCode,
+      diagnostics: processDiagnostics,
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
@@ -141,7 +161,8 @@ function parseFinalCodexResult(result: ProcessResult): AgentResult {
       output: "",
       error: "Agent result protocol error",
       transient: false,
-      diagnostics: [String(redactForPersistence(message))],
+      exitCode: result.exitCode,
+      diagnostics: [...processDiagnostics, String(redactForPersistence(message, sensitiveValues))],
     };
   }
 }
@@ -328,6 +349,8 @@ export class CodexAdapter implements AgentAdapter {
         if (processIdentity !== undefined) request.onProcessFinished(processIdentity);
       }
       if (result.status !== "completed") return processFailure(result, selectedAuthMode);
-      return parseFinalCodexResult(result);
+      const sensitiveValues = Object.values(environment)
+        .filter((value): value is string => value !== undefined && value.length > 0);
+      return parseFinalCodexResult(result, sensitiveValues);
   }
 }

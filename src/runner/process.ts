@@ -14,6 +14,12 @@ export interface ProcessLine {
   malformed?: boolean;
 }
 
+const rawProcessLineValues = new WeakMap<ProcessLine, unknown>();
+
+export function rawProcessLineValue(line: ProcessLine): unknown {
+  return rawProcessLineValues.get(line);
+}
+
 export interface ProcessRequest {
   command: string;
   args: readonly string[];
@@ -337,7 +343,10 @@ function lineCollector(
     const record: ProcessLine = { stream, text: bounded };
     if (request.parseJsonLines && stream === "stdout") {
       if (rawValue === undefined) record.malformed = true;
-      else record.value = redactForPersistence(rawValue, sensitiveValues);
+      else {
+        rawProcessLineValues.set(record, rawValue);
+        record.value = redactForPersistence(rawValue, sensitiveValues);
+      }
     }
     lines.push(record);
     request.onLine?.(record);

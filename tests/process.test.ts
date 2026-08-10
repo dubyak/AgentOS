@@ -464,7 +464,7 @@ describe("CLI adapters", () => {
       finished.push(identity.ownershipToken);
     };
     const result = await adapter.start(request, new AbortController().signal);
-    expect(result).toMatchObject({ status: "completed", output: "codex complete" });
+    expect(result).toMatchObject({ status: "completed", output: "codex complete", exitCode: 0 });
     expect(started).toHaveLength(2);
     expect(finished).toEqual(started);
   });
@@ -518,6 +518,56 @@ describe("CLI adapters", () => {
       error: "Agent result protocol error",
       transient: false,
     });
+  });
+
+  it("rejects a malformed final Codex marker instead of using an earlier valid result", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-malformed-final-marker"],
+      apiKey: "test-openai-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      output: "",
+      error: "Agent result protocol error",
+      transient: false,
+      exitCode: 0,
+    });
+  });
+
+  it("overwrites Codex model metadata with authoritative process metadata", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-spoof-metadata"],
+      apiKey: "test-openai-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "completed",
+      output: "authoritative metadata",
+      exitCode: 0,
+      diagnostics: [expect.stringContaining("[REDACTED]")],
+    });
+    expect(JSON.stringify(result)).not.toContain("model diagnostic");
+    expect(JSON.stringify(result)).not.toContain("process-diagnostic-secret");
+  });
+
+  it("parses Codex envelopes before redacting normalized output", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-secret-output"],
+      apiKey: "test-openai-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({ status: "completed", output: "[REDACTED]", exitCode: 0 });
+    expect(JSON.stringify(result)).not.toContain("ghp_codex-provider-secret");
   });
 
   it("does not mistake another Codex flag for approval configuration support", async () => {
@@ -868,6 +918,56 @@ describe("CLI adapters", () => {
       error: "Agent result protocol error",
       transient: false,
     });
+  });
+
+  it("rejects a malformed final Claude marker instead of using an earlier valid result", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-malformed-final-marker"],
+      apiKey: "test-anthropic-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      output: "",
+      error: "Agent result protocol error",
+      transient: false,
+      exitCode: 0,
+    });
+  });
+
+  it("overwrites Claude model metadata with authoritative process metadata", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-spoof-metadata"],
+      apiKey: "test-anthropic-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "completed",
+      output: "authoritative metadata",
+      exitCode: 0,
+      diagnostics: [expect.stringContaining("[REDACTED]")],
+    });
+    expect(JSON.stringify(result)).not.toContain("model diagnostic");
+    expect(JSON.stringify(result)).not.toContain("process-diagnostic-secret");
+  });
+
+  it("parses Claude envelopes before redacting normalized output", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-secret-output"],
+      apiKey: "test-anthropic-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({ status: "completed", output: "[REDACTED]", exitCode: 0 });
+    expect(JSON.stringify(result)).not.toContain("ghp_claude-provider-secret");
   });
 
   it("uses a saved Claude subscription with isolated tools and configuration", async () => {
