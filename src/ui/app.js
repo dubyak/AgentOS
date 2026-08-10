@@ -36,6 +36,40 @@ const sourceFilter = document.querySelector("#source-filter");
 const queueList = document.querySelector("#queue-list");
 const historyGroups = document.querySelector("#history-groups");
 
+function injectPlanningControls() {
+  const notes = document.querySelector("#work-notes");
+  if (!notes || document.querySelector("#work-mode")) return;
+  const controls = document.createElement("fieldset");
+  const legend = textElement("legend", "", "Planning");
+  const modeLabel = textElement("label", "", "Planning mode");
+  modeLabel.htmlFor = "work-mode";
+  const mode = document.createElement("select");
+  mode.id = "work-mode";
+  mode.name = "mode";
+  mode.append(
+    new Option("Workflow default", "workflow_default"),
+    new Option("Direct", "direct"),
+    new Option("Plan", "plan"),
+    new Option("Deliberate", "deliberate"),
+  );
+  const yoloLabel = textElement("label", "", "YOLO");
+  const yolo = document.createElement("input");
+  yolo.id = "work-yolo";
+  yolo.name = "yolo";
+  yolo.type = "checkbox";
+  yoloLabel.prepend(yolo);
+  controls.append(
+    legend,
+    modeLabel,
+    mode,
+    yoloLabel,
+    textElement("p", "record-meta", "YOLO skips planning and output review; protected actions still require approval."),
+  );
+  notes.before(controls);
+}
+
+injectPlanningControls();
+
 function formatTime(value) {
   const date = new Date(value);
   return Number.isNaN(date.valueOf())
@@ -320,6 +354,16 @@ function renderDetail(detail, events) {
     selectionStart: currentTextarea.selectionStart,
     selectionEnd: currentTextarea.selectionEnd,
   } : undefined;
+  const currentPlanForm = detailContent.querySelector("[data-plan-review]");
+  const currentPlanNotes = currentPlanForm?.querySelector("textarea");
+  const preservedPlan = currentPlanForm && currentPlanNotes ? {
+    reviewId: currentPlanForm.dataset.planReview,
+    value: currentPlanNotes.value,
+    error: currentPlanForm.querySelector(".form-error")?.textContent ?? "",
+    focused: document.activeElement === currentPlanNotes,
+    selectionStart: currentPlanNotes.selectionStart,
+    selectionEnd: currentPlanNotes.selectionEnd,
+  } : undefined;
   const view = detailViewModel(detail);
   detailTitle.textContent = detail.title;
   detailState.textContent = STATE_LABELS[detail.state];
@@ -334,6 +378,14 @@ function renderDetail(detail, events) {
     detailFact("Engine", detail.requested_engine || latestEngine),
     detailFact("Updated", formatTime(detail.updated_at)),
   );
+  if (view.planning) {
+    facts.append(
+      detailFact("Selected mode", view.planning.selectedMode),
+      detailFact("Resolved mode", view.planning.resolvedMode),
+      detailFact("YOLO", view.planning.yolo ? "Enabled" : "Off"),
+    );
+    if (view.planning.policy?.workflow) facts.append(detailFact("Policy", view.planning.policy.workflow));
+  }
   if (detail.source_url) {
     const sourceLink = document.createElement("a");
     sourceLink.href = detail.source_url;
@@ -399,6 +451,33 @@ function renderDetail(detail, events) {
       if (preservedInput.focused) {
         textarea.focus();
         textarea.setSelectionRange(preservedInput.selectionStart, preservedInput.selectionEnd);
+      }
+    }
+  }
+
+  if (view.pendingPlanAction) {
+    const planSection = detailSection("Plan review");
+    const planForm = document.createElement("form");
+    planForm.className = "detail-record";
+    planForm.dataset.planReview = view.pendingPlanAction.reviewId;
+    const notesId = `revision-notes-${view.pendingPlanAction.reviewId}`;
+    const label = textElement("label", "", "Revision notes");
+    label.htmlFor = notesId;
+    const textarea = document.createElement("textarea");
+    textarea.id = notesId;
+    textarea.name = "revisionNotes";
+    textarea.rows = 4;
+    const error = textElement("p", "form-error", "");
+    error.setAttribute("role", "alert");
+    planForm.append(label, textarea, error);
+    planSection.append(planForm);
+    detailContent.append(planSection);
+    if (preservedPlan?.reviewId === view.pendingPlanAction.reviewId) {
+      textarea.value = preservedPlan.value;
+      error.textContent = preservedPlan.error;
+      if (preservedPlan.focused) {
+        textarea.focus();
+        textarea.setSelectionRange(preservedPlan.selectionStart, preservedPlan.selectionEnd);
       }
     }
   }
@@ -497,6 +576,28 @@ function renderDetail(detail, events) {
   }
   if (view.empty.artifacts) artifactList.append(textElement("li", "empty-lane", view.empty.artifacts));
   artifactsSection.append(artifactList);
+  if (view.planning?.planArtifacts?.length) {
+    const plansSection = detailSection("Plan artifacts");
+    const plans = document.createElement("ul");
+    plans.className = "artifact-list";
+    for (const artifact of view.planning.planArtifacts) {
+      const entry = document.createElement("li");
+      const label = `${artifact.label} · ${artifact.kind}`;
+      if (artifact.href) {
+        const link = document.createElement("a");
+        link.href = artifact.href;
+        link.textContent = label;
+        link.target = "_blank";
+        link.rel = "noopener";
+        entry.append(link);
+      } else {
+        entry.append(textElement("span", "", label));
+      }
+      plans.append(entry);
+    }
+    plansSection.append(plans);
+    detailContent.append(plansSection);
+  }
   detailContent.append(outputSection, artifactsSection, payloadSection, runsSection, reviewsSection);
 
   const timelineSection = detailSection("Event timeline");
@@ -573,6 +674,8 @@ document.querySelector("#new-work-form").addEventListener("submit", async (event
       source_event_id: `manual-${Date.now()}-${crypto.randomUUID()}`,
       title: String(data.get("title")),
       workflow: String(data.get("workflow")),
+      mode: String(data.get("mode")),
+      yolo: data.get("yolo") === "on",
       payload: { instructions: String(data.get("notes")) },
     });
     form.reset();
@@ -607,9 +710,14 @@ detailContent.addEventListener("click", async (event) => {
     } else if (button.dataset.state) {
       await mutation(`/api/work-items/${encodeURIComponent(state.selectedId)}/transition`, { state: button.dataset.state });
     } else if (button.dataset.decision && button.dataset.reviewId && button.dataset.payloadHash) {
+      const planForm = button.dataset.decision === "request-changes"
+        ? detailContent.querySelector(`[data-plan-review="${CSS.escape(button.dataset.reviewId)}"]`)
+        : undefined;
+      const revisionNotes = planForm?.querySelector("textarea")?.value;
       await mutation(`/api/reviews/${encodeURIComponent(button.dataset.reviewId)}/${button.dataset.decision}`, {
         decidedBy: "local-user",
         payloadHash: button.dataset.payloadHash,
+        ...(button.dataset.decision === "request-changes" ? { revisionNotes } : {}),
       });
     }
     await loadBoard();
@@ -622,6 +730,12 @@ detailContent.addEventListener("click", async (event) => {
         `[data-input-gate="${CSS.escape(button.dataset.gateId)}"]`,
       );
       const errorMessage = inputForm?.querySelector(".form-error");
+      if (errorMessage) errorMessage.textContent = message;
+    } else if (button.dataset.reviewId && button.dataset.decision === "request-changes") {
+      const planForm = detailContent.querySelector(
+        `[data-plan-review="${CSS.escape(button.dataset.reviewId)}"]`,
+      );
+      const errorMessage = planForm?.querySelector(".form-error");
       if (errorMessage) errorMessage.textContent = message;
     } else {
       boardStatus.textContent = message;

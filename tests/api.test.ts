@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +45,38 @@ function createApi(options: { now?: () => number } = {}) {
     rmSync(directory, { recursive: true, force: true });
   });
   return { database, repository, server, directory };
+}
+
+function createPendingPlanReview(repository: AgentRepository, sourceEventId: string) {
+  const item = repository.ingest({
+    ...envelope,
+    source_event_id: sourceEventId,
+    workflow: "general",
+    mode: "plan",
+    yolo: false,
+  });
+  repository.transition(item.id, "ready");
+  const claim = repository.claimNext({ engine: "codex" })!;
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+  const content = "# Launch plan\n\n1. Add rollback steps.";
+  const artifactHash = createHash("sha256").update(content, "utf8").digest("hex");
+  const artifact = repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+    kind: "agent.plan",
+    path: "/tmp/api-plan.md",
+    metadata: {
+      label: "Launch plan",
+      media_type: "text/markdown",
+      sha256: artifactHash,
+      bytes: Buffer.byteLength(content, "utf8"),
+    },
+  });
+  const { review } = repository.pauseRunForPlanReview(claim.run.id, claim.run.attemptToken, {
+    artifactId: artifact.id,
+    artifactHash,
+  });
+  return { item, claim, artifact, review };
 }
 
 async function login(server: ReturnType<typeof buildServer>): Promise<string> {
@@ -399,6 +431,106 @@ describe("local API", () => {
     expect(approved.statusCode).toBe(200);
     expect(approved.json().status).toBe("approved");
     expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+  });
+
+  it("dispatches exact plan approvals and revisions through the specialized review API", async () => {
+    const { repository, server } = createApi();
+    const created = await server.inject({
+      method: "POST",
+      url: "/api/work-items",
+      headers: mutationHeaders,
+      payload: {
+        ...envelope,
+        source_event_id: "api-planning-intake",
+        workflow: "general",
+        mode: "plan",
+        yolo: false,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    expect(created.json()).toMatchObject({ mode: "plan", yolo: false });
+
+    const approvedPlan = createPendingPlanReview(repository, "api-plan-approve");
+    const approved = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${approvedPlan.review.id}/approve`,
+      headers: mutationHeaders,
+      payload: { payloadHash: approvedPlan.review.payloadHash, decidedBy: "local-user" },
+    });
+    expect(approved.statusCode).toBe(200);
+    expect(approved.json()).toMatchObject({ id: approvedPlan.review.id, status: "approved" });
+    expect(repository.getWorkItem(approvedPlan.item.id)?.state).toBe("ready");
+
+    const changedPlan = createPendingPlanReview(repository, "api-plan-revise");
+    const malformed = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${changedPlan.review.id}/request-changes`,
+      headers: mutationHeaders,
+      payload: {
+        payloadHash: changedPlan.review.payloadHash,
+        revisionNotes: "Add rollback steps.",
+        decidedBy: "local-user",
+        unexpected: true,
+      },
+    });
+    expect(malformed.statusCode).toBe(400);
+    const wrongHash = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${changedPlan.review.id}/request-changes`,
+      headers: mutationHeaders,
+      payload: {
+        payloadHash: `sha256:${"0".repeat(64)}`,
+        revisionNotes: "Add rollback steps.",
+        decidedBy: "local-user",
+      },
+    });
+    expect(wrongHash.statusCode).toBe(409);
+    const missingNotes = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${changedPlan.review.id}/request-changes`,
+      headers: mutationHeaders,
+      payload: { payloadHash: changedPlan.review.payloadHash, decidedBy: "local-user" },
+    });
+    expect(missingNotes.statusCode).toBe(400);
+    const requested = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${changedPlan.review.id}/request-changes`,
+      headers: mutationHeaders,
+      payload: {
+        payloadHash: changedPlan.review.payloadHash,
+        revisionNotes: "Add rollback steps.",
+        decidedBy: "local-user",
+      },
+    });
+    expect(requested.statusCode).toBe(200);
+    expect(requested.json()).toMatchObject({ status: "rejected", decisionNote: "Add rollback steps." });
+    expect(repository.getWorkItem(changedPlan.item.id)?.state).toBe("ready");
+    const duplicate = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${changedPlan.review.id}/request-changes`,
+      headers: mutationHeaders,
+      payload: {
+        payloadHash: changedPlan.review.payloadHash,
+        revisionNotes: "Add more rollback steps.",
+        decidedBy: "local-user",
+      },
+    });
+    expect(duplicate.statusCode).toBe(409);
+
+    const detail = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${approvedPlan.item.id}`,
+      headers: readHeaders,
+    });
+    expect(detail.json()).toMatchObject({
+      planning: {
+        selectedMode: "plan",
+        resolvedMode: "plan",
+        yolo: false,
+        policy: { workflow: "general@2.0.0", planGate: "required" },
+        planArtifacts: [{ id: approvedPlan.artifact.id, kind: "agent.plan" }],
+      },
+    });
   });
 
   it("returns a conflict instead of completing an undispatched external action", async () => {

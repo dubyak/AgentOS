@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,6 +31,7 @@ describe("operational Kanban browser", () => {
   let completedItemId: string;
   let articleItemId: string;
   let inputItemId: string;
+  let planItemId: string;
   let server: ReturnType<typeof buildServer>;
   let database: ReturnType<typeof openDatabase>;
   let repository: AgentRepository;
@@ -239,6 +241,38 @@ describe("operational Kanban browser", () => {
     });
     if (paused.kind !== "waiting") throw new Error("Expected browser input gate");
 
+    const planItem = repository.ingest({
+      source: "manual",
+      source_event_id: "browser-plan-review",
+      title: "Review the persisted plan",
+      workflow: "general",
+      mode: "plan",
+      yolo: false,
+      payload: { instructions: "Add release safeguards" },
+    });
+    planItemId = planItem.id;
+    repository.transition(planItem.id, "ready");
+    const planRun = repository.claimNext({ engine: "codex" })!;
+    repository.transitionRunStage(planRun.run.id, planRun.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(planRun.run.id, planRun.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(planRun.run.id, planRun.run.attemptToken, "plan", "running");
+    const planContent = "# Release plan\n\n1. Add rollback steps.";
+    const planHash = createHash("sha256").update(planContent, "utf8").digest("hex");
+    const planArtifact = repository.recordRunArtifact(planRun.run.id, planRun.run.attemptToken, {
+      kind: "agent.plan",
+      path: "/tmp/browser-plan.md",
+      metadata: {
+        label: "Release plan",
+        media_type: "text/markdown",
+        sha256: planHash,
+        bytes: Buffer.byteLength(planContent, "utf8"),
+      },
+    });
+    repository.pauseRunForPlanReview(planRun.run.id, planRun.run.attemptToken, {
+      artifactId: planArtifact.id,
+      artifactHash: planHash,
+    });
+
     const port = await reservePort();
     origin = `http://127.0.0.1:${port}`;
     server = buildServer({
@@ -286,9 +320,9 @@ describe("operational Kanban browser", () => {
     await expect(page.locator(`.queue-item[data-id="${completedItemId}"]`).count()).resolves.toBe(0);
     await expect(page.locator(`.history-item[data-id="${completedItemId}"]`).count()).resolves.toBe(1);
     await expect(page.locator(`.history-item[data-id="${articleItemId}"]`).count()).resolves.toBe(1);
-    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "1", "1"]);
-    await expect(page.locator("#attention-count").textContent()).resolves.toBe("2");
-    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("2");
+    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "1", "2"]);
+    await expect(page.locator("#attention-count").textContent()).resolves.toBe("3");
+    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("3");
     await expect(page.getByRole("button", { name: "Attention" }).getAttribute("aria-pressed")).resolves.toBe("true");
 
     const reviewCard = page.locator(`.run-card[data-id="${reviewItemId}"]`);
@@ -374,9 +408,9 @@ describe("operational Kanban browser", () => {
     await expect(page.locator('.artifact-list a').getAttribute("href")).resolves.toBe(
       "/api/artifacts/artifact-article-snapshot",
     );
-    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "1", "1"]);
-    await expect(page.locator("#attention-count").textContent()).resolves.toBe("2");
-    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("2");
+    expect(await page.locator(".lane-count").allTextContents()).toEqual(["0", "0", "1", "2"]);
+    await expect(page.locator("#attention-count").textContent()).resolves.toBe("3");
+    await expect(page.locator("[data-queue-count=attention]").textContent()).resolves.toBe("3");
     await page.close();
   }, 20_000);
 
@@ -573,6 +607,88 @@ describe("operational Kanban browser", () => {
     await page.waitForFunction(() => document.querySelector("#detail-state")?.textContent === "Ready");
     await expect(page.locator(`.run-card[data-id="${inputItemId}"]`).getAttribute("data-state")).resolves.toBe("ready");
     expect(await page.evaluate(() => document.querySelector("#detail-drawer")?.contains(document.activeElement))).toBe(true);
+    await page.close();
+  }, 20_000);
+
+  it("injects planning controls and retains failed plan revision input across refresh", async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await page.goto(origin);
+    await page.fill("#session-secret", "browser-install-secret");
+    await page.press("#session-secret", "Enter");
+    await page.waitForSelector(`.run-card[data-id="${planItemId}"]`);
+
+    await page.locator("#open-new-work").click();
+    const mode = page.getByLabel("Planning mode");
+    const yolo = page.getByLabel("YOLO");
+    await expect(mode.isVisible()).resolves.toBe(true);
+    await expect(yolo.isVisible()).resolves.toBe(true);
+    expect(await mode.locator("option").allTextContents()).toEqual([
+      "Workflow default",
+      "Direct",
+      "Plan",
+      "Deliberate",
+    ]);
+    await mode.selectOption("plan");
+    await yolo.check();
+    await page.keyboard.press("Escape");
+
+    await page.locator(`.run-card[data-id="${planItemId}"]`).click();
+    await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Review the persisted plan");
+    await expect(page.getByText("general@2.0.0", { exact: true }).count()).resolves.toBe(1);
+    await page.waitForFunction(() => [...document.querySelectorAll("#detail-content h3")]
+      .some((heading) => heading.textContent === "Plan artifacts"));
+    await expect(page.getByRole("heading", { name: "Plan artifacts" }).count()).resolves.toBe(1);
+    await expect(page.locator(".review-payload").textContent()).resolves.toContain('"artifact_id"');
+    expect(await page.locator(".detail-actions button").allTextContents()).toEqual([
+      "Approve plan",
+      "Request changes",
+    ]);
+    await expect(page.getByRole("button", { name: "Accept output" }).count()).resolves.toBe(0);
+
+    const notes = page.getByLabel("Revision notes");
+    await notes.fill("Add a tested rollback path.");
+    await page.route("**/api/reviews/*/request-changes", async (route) => {
+      await route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Plan review is no longer pending" }),
+      });
+    }, { times: 1 });
+    const rejectedRevision = page.waitForResponse((response) => (
+      response.status() === 409 && /\/api\/reviews\/[^/]+\/request-changes$/.test(response.url())
+    ));
+    await page.getByRole("button", { name: "Request changes" }).click();
+    await rejectedRevision;
+    await expect(page.locator("[data-plan-review] .form-error").textContent()).resolves.toContain("Plan review is no longer pending");
+    await expect(notes.inputValue()).resolves.toBe("Add a tested rollback path.");
+
+    await notes.focus();
+    await notes.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(4, 4));
+    const previousNotes = await notes.elementHandle();
+    const refreshedDetail = page.waitForResponse((response) => (
+      response.request().method() === "GET" && response.url() === `${origin}/api/work-items/${planItemId}`
+    ));
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await refreshedDetail;
+    await page.waitForFunction((field) => !field?.isConnected, previousNotes);
+    await expect(notes.inputValue()).resolves.toBe("Add a tested rollback path.");
+    await expect(notes.evaluate((field: HTMLTextAreaElement) => ({
+      focused: document.activeElement === field,
+      selectionStart: field.selectionStart,
+      selectionEnd: field.selectionEnd,
+    }))).resolves.toEqual({ focused: true, selectionStart: 4, selectionEnd: 4 });
+
+    const revisionRequest = page.waitForRequest((request) => (
+      request.method() === "POST" && /\/api\/reviews\/[^/]+\/request-changes$/.test(request.url())
+    ));
+    await page.getByRole("button", { name: "Request changes" }).click();
+    const request = await revisionRequest;
+    expect(request.postDataJSON()).toEqual({
+      payloadHash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+      revisionNotes: "Add a tested rollback path.",
+      decidedBy: "local-user",
+    });
+    await page.waitForFunction(() => document.querySelector("#detail-state")?.textContent === "Ready");
     await page.close();
   }, 20_000);
 

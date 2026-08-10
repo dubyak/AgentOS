@@ -6,7 +6,8 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import { workStateSchema } from "../core/schema.js";
-import type { AgentRepository } from "../db/repository.js";
+import type { AgentRepository, ArtifactRecord, ReviewRecord, RunRecord } from "../db/repository.js";
+import type { WorkItem } from "../core/schema.js";
 import {
   BrowserSessionRegistry,
   expireSessionCookie,
@@ -41,7 +42,12 @@ const decisionSchema = z.object({
   payloadHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   decidedBy: z.string().trim().min(1).optional(),
   decisionNote: z.string().trim().min(1).optional(),
-});
+}).strict();
+const planRevisionSchema = z.object({
+  payloadHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  revisionNotes: z.string().trim().min(1),
+  decidedBy: z.string().trim().min(1),
+}).strict();
 const inputResponseSchema = z.object({
   requestHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   response: z.string().trim().min(1),
@@ -84,6 +90,62 @@ function browserBootstrapAllowed(
   } catch {
     return false;
   }
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function planningDetail(
+  item: Pick<WorkItem, "mode" | "yolo">,
+  runs: Array<Pick<RunRecord, "selectedMode" | "resolvedMode" | "yolo" | "policySnapshot">>,
+  reviews: ReviewRecord[],
+  artifacts: ArtifactRecord[],
+) {
+  const run = [...runs].reverse().find((entry) => typeof entry.selectedMode === "string");
+  let snapshot: Record<string, unknown> | undefined;
+  if (typeof run?.policySnapshot === "string") {
+    try {
+      const parsed = JSON.parse(run.policySnapshot);
+      snapshot = record(parsed);
+    } catch {
+      snapshot = undefined;
+    }
+  }
+  const definition = record(snapshot?.definition);
+  const policy = record(snapshot?.policy);
+  const gates = record(policy?.gates);
+  const limits = record(policy?.limits);
+  const summary = definition && policy
+    ? {
+      workflow: typeof definition.id === "string" && typeof definition.version === "string"
+        ? `${definition.id}@${definition.version}`
+        : undefined,
+      planGate: typeof gates?.plan === "string"
+        ? gates.plan
+        : undefined,
+      outputGate: typeof gates?.output === "string"
+        ? gates.output
+        : undefined,
+      planRevisions: typeof limits?.planRevisions === "number"
+        ? limits.planRevisions
+        : undefined,
+    }
+    : undefined;
+  const pending = reviews.find((review) => review.status === "pending" && review.action === "agent.plan");
+  return {
+    selectedMode: typeof run?.selectedMode === "string" ? run.selectedMode : item.mode ?? "workflow_default",
+    resolvedMode: typeof run?.resolvedMode === "string" ? run.resolvedMode : undefined,
+    yolo: typeof run?.yolo === "boolean" ? run.yolo : item.yolo === true,
+    policy: summary,
+    planArtifacts: artifacts.filter((artifact) => artifact.kind === "agent.plan"),
+    pendingPlanAction: pending ? {
+      reviewId: pending.id,
+      payloadHash: pending.payloadHash,
+    } : undefined,
+  };
 }
 
 export async function registerApiRoutes(
@@ -255,12 +317,15 @@ export async function registerApiRoutes(
       ...run,
       stages: options.repository.listRunStages(run.id),
     }));
+    const reviews = options.repository.listReviews(item.id);
+    const artifacts = options.repository.listArtifacts(item.id);
     return {
       ...item,
       runs,
-      reviews: options.repository.listReviews(item.id),
-      artifacts: options.repository.listArtifacts(item.id),
+      reviews,
+      artifacts,
       humanGates: options.repository.listHumanGates(item.id),
+      planning: planningDetail(item, runs, reviews, artifacts),
     };
   });
 
@@ -342,12 +407,15 @@ export async function registerApiRoutes(
 
   server.post<{ Params: { id: string } }>("/api/reviews/:id/approve", async (request) => {
     const body = decisionSchema.parse(request.body ?? {});
-    return options.repository.approveReview(
-      request.params.id,
-      body.payloadHash,
-      body.decidedBy,
-      body.decisionNote,
-    );
+    const review = options.repository.getReview(request.params.id);
+    return review?.action === "agent.plan"
+      ? options.repository.approvePlanReview(request.params.id, body.payloadHash, body.decidedBy)
+      : options.repository.approveReview(
+        request.params.id,
+        body.payloadHash,
+        body.decidedBy,
+        body.decisionNote,
+      );
   });
 
   server.post<{ Params: { id: string } }>("/api/reviews/:id/reject", async (request) => {
@@ -357,6 +425,16 @@ export async function registerApiRoutes(
       body.payloadHash,
       body.decidedBy,
       body.decisionNote,
+    );
+  });
+
+  server.post<{ Params: { id: string } }>("/api/reviews/:id/request-changes", async (request) => {
+    const body = planRevisionSchema.parse(request.body ?? {});
+    return options.repository.requestPlanRevision(
+      request.params.id,
+      body.payloadHash,
+      body.revisionNotes,
+      body.decidedBy,
     );
   });
 

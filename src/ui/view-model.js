@@ -82,6 +82,19 @@ function artifactHref(id) {
   return typeof id === "string" && id ? `/api/artifacts/${encodeURIComponent(id)}` : undefined;
 }
 
+function artifactViewModel(artifact) {
+  return {
+    ...artifact,
+    label: artifact.kind === "obsidian.markdown"
+      && typeof artifact.metadata?.vault_relative_path === "string"
+      ? artifact.metadata.vault_relative_path
+      : typeof artifact.metadata?.label === "string"
+        ? artifact.metadata.label
+        : artifact.path,
+    href: artifactHref(artifact.id),
+  };
+}
+
 function eventLabel(type) {
   if (EVENT_LABELS[type]) return EVENT_LABELS[type];
   const label = String(type ?? "Activity").replaceAll(".", " ").replaceAll("_", " ");
@@ -192,16 +205,22 @@ export function detailViewModel(detail) {
   const humanGates = Array.isArray(detail.humanGates) ? detail.humanGates : [];
   const pendingInput = [...humanGates].reverse().find((gate) => gate.status === "pending");
   const runs = Array.isArray(detail.runs) ? detail.runs : [];
-  const artifacts = (Array.isArray(detail.artifacts) ? detail.artifacts : []).map((artifact) => ({
-    ...artifact,
-    label: artifact.kind === "obsidian.markdown"
-      && typeof artifact.metadata?.vault_relative_path === "string"
-      ? artifact.metadata.vault_relative_path
-      : typeof artifact.metadata?.label === "string"
-        ? artifact.metadata.label
-        : artifact.path,
-    href: artifactHref(artifact.id),
-  }));
+  const artifacts = (Array.isArray(detail.artifacts) ? detail.artifacts : []).map(artifactViewModel);
+  const pendingPlanReview = reviews.find((review) => review.status === "pending" && review.action === "agent.plan");
+  const pendingPlanAction = pendingPlanReview && {
+    reviewId: pendingPlanReview.id,
+    payloadHash: pendingPlanReview.payloadHash,
+  };
+  const planning = detail.planning && typeof detail.planning === "object"
+    ? {
+      ...detail.planning,
+      planArtifacts: (Array.isArray(detail.planning.planArtifacts)
+        ? detail.planning.planArtifacts
+        : artifacts.filter((artifact) => artifact.kind === "agent.plan")
+      ).map(artifactViewModel),
+      pendingPlanAction,
+    }
+    : undefined;
   const actions = [...(STATE_ACTIONS[detail.state] ?? [])];
   if (pendingInput) {
     actions.push(
@@ -223,22 +242,42 @@ export function detailViewModel(detail) {
   }
   for (const review of pendingInput ? [] : reviews) {
     if (review.status !== "pending") continue;
-    actions.push(
-      {
-        kind: "review",
-        decision: "approve",
-        reviewId: review.id,
-        payloadHash: review.payloadHash,
-        label: `Approve ${review.action}`,
-      },
-      {
-        kind: "review",
-        decision: "reject",
-        reviewId: review.id,
-        payloadHash: review.payloadHash,
-        label: "Reject",
-      },
-    );
+    if (review.action === "agent.plan") {
+      actions.push(
+        {
+          kind: "review",
+          decision: "approve",
+          reviewId: review.id,
+          payloadHash: review.payloadHash,
+          label: "Approve plan",
+        },
+        {
+          kind: "review",
+          decision: "request-changes",
+          reviewId: review.id,
+          payloadHash: review.payloadHash,
+          label: "Request changes",
+          requiresRevisionNotes: true,
+        },
+      );
+    } else {
+      actions.push(
+        {
+          kind: "review",
+          decision: "approve",
+          reviewId: review.id,
+          payloadHash: review.payloadHash,
+          label: `Approve ${review.action}`,
+        },
+        {
+          kind: "review",
+          decision: "reject",
+          reviewId: review.id,
+          payloadHash: review.payloadHash,
+          label: "Reject",
+        },
+      );
+    }
   }
   const outputs = runs
     .filter((run) => run.output !== undefined)
@@ -259,6 +298,8 @@ export function detailViewModel(detail) {
     outputs,
     reviews,
     artifacts,
+    planning,
+    pendingPlanAction,
     actions,
     pendingInput,
     empty: {

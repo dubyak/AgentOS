@@ -270,6 +270,53 @@ describe("Kanban UI view models", () => {
     ]);
   });
 
+  it("projects a pending plan as one intermediate approval with revision controls", () => {
+    const plan = detailViewModel({
+      ...detail,
+      reviews: [{
+        ...detail.reviews[0],
+        action: "agent.plan",
+        payload: { artifact_id: "artifact-1", artifact_sha256: "a".repeat(64) },
+      }],
+      planning: {
+        selectedMode: "plan",
+        resolvedMode: "plan",
+        yolo: false,
+        policy: { workflow: "general@2.0.0", planGate: "required" },
+        planArtifacts: [{ ...detail.artifacts[0], kind: "agent.plan" }],
+        pendingPlanAction: {
+          reviewId: "review-1",
+          payloadHash: "sha256:review",
+        },
+      },
+    });
+
+    expect(plan.planning).toMatchObject({
+      selectedMode: "plan",
+      resolvedMode: "plan",
+      yolo: false,
+      policy: { workflow: "general@2.0.0", planGate: "required" },
+      planArtifacts: [{ id: "artifact-1", label: "Launch draft" }],
+    });
+    expect(plan.actions).toEqual([
+      {
+        kind: "review",
+        decision: "approve",
+        reviewId: "review-1",
+        payloadHash: "sha256:review",
+        label: "Approve plan",
+      },
+      {
+        kind: "review",
+        decision: "request-changes",
+        reviewId: "review-1",
+        payloadHash: "sha256:review",
+        label: "Request changes",
+        requiresRevisionNotes: true,
+      },
+    ]);
+  });
+
   it("projects one pending input response action and no output approval", () => {
     const requestHash = `sha256:${"a".repeat(64)}`;
     const view = detailViewModel({
