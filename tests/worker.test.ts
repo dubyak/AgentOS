@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -511,6 +520,107 @@ describe("Worker", () => {
     ))).toHaveLength(1);
   });
 
+  it("settles recovery without starting an adapter when the persisted home directory is missing", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date(Date.now() - 2_000);
+    const claim = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    mkdirSync(join(directory, "runs", claim.run.id), { recursive: true, mode: 0o700 });
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "must not run",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    await expect(worker.tick()).resolves.toBe(false);
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: claim.run.id, status: "failed" }),
+    ]);
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovery_blocked");
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
+  });
+
+  it("removes a regular orphan final artifact before retrying execute", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date(Date.now() - 2_000);
+    const claim = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running", {}, claimedAt);
+    createExistingRunDirectories(directory, claim.run.id);
+    const artifactPath = join(directory, "runs", claim.run.id, "final.txt");
+    writeFileSync(artifactPath, "orphaned output", { encoding: "utf8", flag: "wx", mode: 0o600 });
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "recovered output",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    await expect(worker.tick()).resolves.toBe(true);
+
+    expect(adapter.calls).toBe(1);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(readFileSync(artifactPath, "utf8")).toBe("recovered output");
+    expect(repo.listArtifacts(item.id)).toEqual([
+      expect.objectContaining({ runId: claim.run.id, path: artifactPath }),
+    ]);
+    expect(repo.listRunStages(claim.run.id).map(({ stageKey, status, attemptCount }) => ({
+      stageKey,
+      status,
+      attemptCount,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "execute", status: "passed", attemptCount: 2 },
+      { stageKey: "review", status: "waiting_for_human", attemptCount: 0 },
+    ]);
+  });
+
+  it("blocks recovery before adapter start when an orphan final artifact is a symlink", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date(Date.now() - 2_000);
+    const claim = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running", {}, claimedAt);
+    createExistingRunDirectories(directory, claim.run.id);
+    const externalPath = join(directory, "external.txt");
+    writeFileSync(externalPath, "external content", { encoding: "utf8", flag: "wx", mode: 0o600 });
+    symlinkSync(externalPath, join(directory, "runs", claim.run.id, "final.txt"));
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "must not run",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    await expect(worker.tick()).resolves.toBe(false);
+
+    expect(adapter.calls).toBe(0);
+    expect(readFileSync(externalPath, "utf8")).toBe("external content");
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovery_blocked");
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
+  });
+
   it("does not retry a stale run when persisted process ownership cannot be proven", async () => {
     const { repo, directory } = createStore();
     const item = enqueue(repo);
@@ -632,6 +742,7 @@ describe("Worker", () => {
       leaseMs: 1,
       now: new Date("2026-01-01T00:00:00.000Z"),
     })!;
+    createExistingRunDirectories(directory, stale.run.id);
     repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, {
       pid: 6124,
       processGroupId: 6124,

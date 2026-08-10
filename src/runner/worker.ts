@@ -180,6 +180,19 @@ function reuseRunDirectory(runtimeDirectory: string, runId: string): {
   return { runDirectory, homeDirectory };
 }
 
+function prepareRecoveredRunDirectory(runtimeDirectory: string, runId: string): void {
+  const { runDirectory } = reuseRunDirectory(runtimeDirectory, runId);
+  const artifactPath = join(runDirectory, "final.txt");
+  try {
+    if (!lstatSync(artifactPath).isFile()) {
+      throw new Error(`Recovered final artifact is not a physical file: ${artifactPath}`);
+    }
+    unlinkSync(artifactPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 export class Worker {
   private readonly adapters: Map<string, AgentAdapter>;
   private readonly pollMs: number;
@@ -368,6 +381,7 @@ export class Worker {
           && outcome !== "unverified"
         ) {
           try {
+            prepareRecoveredRunDirectory(this.runtimeDirectory, claimedRun.id);
             const recovered = this.repository.resumeRecoveredStagedRun(
               claimedRun.id,
               recoveryClaim.recoveryToken,
