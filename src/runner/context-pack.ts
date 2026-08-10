@@ -8,6 +8,7 @@ export interface InvocationContextInput {
   readonly workItem: WorkItem;
   readonly humanGates: readonly HumanGateRecord[];
   readonly currentObjective: string;
+  readonly includeResultEnvelope?: boolean;
 }
 
 function originalInstructions(workItem: WorkItem): string {
@@ -49,12 +50,10 @@ export function buildInvocationContext(input: InvocationContextInput): string {
     lines.push(`Response: ${gate.response!.response}`);
   }
 
-  lines.push(
-    "## Current objective",
-    input.currentObjective,
-    "## Required result envelope",
-    RESULT_ENVELOPE_INSTRUCTION,
-  );
+  lines.push("## Current objective", input.currentObjective);
+  if (input.includeResultEnvelope !== false) {
+    lines.push("## Required result envelope", RESULT_ENVELOPE_INSTRUCTION);
+  }
   const context = lines.join("\n");
   if (Buffer.byteLength(context, "utf8") > MAX_INVOCATION_CONTEXT_BYTES) {
     throw new Error(`Invocation context exceeds ${MAX_INVOCATION_CONTEXT_BYTES} bytes`);

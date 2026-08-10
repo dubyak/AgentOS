@@ -189,6 +189,9 @@ describe("article workflow orchestration", () => {
     expect(adapter.requests[1]?.prompt).toContain("### Clarification 1");
     expect(adapter.requests[1]?.prompt).toContain("Response: captured article");
     expect(adapter.requests[1]?.prompt).toContain("Continue the interrupted execution stage.");
+    expect(adapter.requests[1]?.prompt).not.toContain(
+      "Return exactly one JSON object and no surrounding prose.",
+    );
     expect(readFileSync(manifestPath, "utf8")).toBe(manifestBefore);
     expect(readFileSync(join(runDirectory, "article-context", "raw.md"), "utf8")).toBe(
       rawSnapshotBefore,

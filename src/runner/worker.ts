@@ -531,6 +531,7 @@ export class Worker {
                 humanGates: this.repository.listHumanGates(claim.workItem.id)
                   .filter((gate) => gate.runId === claim.run.id),
                 currentObjective: "Continue the interrupted execution stage.",
+                includeResultEnvelope: false,
               });
             } catch (error) {
               throw new ArticleWorkflowBlockedError(
