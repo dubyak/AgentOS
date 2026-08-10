@@ -1032,6 +1032,7 @@ export class AgentRepository {
         userCancelled ? "cancelled" : "failed",
         timestamp,
         { errorSummary },
+        ownershipBlocked,
       );
       this.database
         .prepare(`
@@ -1100,7 +1101,7 @@ export class AgentRepository {
       const firstUnfinished = stages[firstUnfinishedIndex];
       const prefixIsComplete = firstUnfinishedIndex >= 0
         && stages.slice(0, firstUnfinishedIndex).every((stage) => (
-          stage.status === "passed" || stage.status === "skipped"
+          stage.status === "passed"
         ));
       const suffixIsRecoverable = firstUnfinished !== undefined
         && stages.slice(firstUnfinishedIndex + 1).every((stage) => (
@@ -1119,7 +1120,7 @@ export class AgentRepository {
 
       const stageDefinition = definition.stages[firstUnfinishedIndex]!;
       if (
-        firstUnfinished.status === "running"
+        (firstUnfinished.status === "running" || firstUnfinished.status === "retrying")
         && firstUnfinished.attemptCount >= stageDefinition.maxAttempts
       ) {
         const errorSummary = `Stage attempt limit reached: ${firstUnfinished.stageKey}`;
@@ -1493,6 +1494,7 @@ export class AgentRepository {
     outcome: "review" | "failed" | "cancelled",
     timestamp: string,
     result: RunStageResult = {},
+    allowSkippedPrefix = false,
   ): void {
     const stages = this.listRunStages(run.id);
     if (stages.length === 0) return;
@@ -1535,7 +1537,9 @@ export class AgentRepository {
       : stages.findIndex(isNonterminal);
     if (terminalIndex < 0) throw new Error("Run outcome contradicts terminal stage history");
     const terminalStage = stages[terminalIndex]!;
-    if (stages.slice(0, terminalIndex).some((stage) => stage.status !== "passed")) {
+    if (stages.slice(0, terminalIndex).some((stage) => (
+      stage.status !== "passed" && (!allowSkippedPrefix || stage.status !== "skipped")
+    ))) {
       throw new Error("Run outcome contradicts terminal stage history");
     }
     if (existingTerminal >= 0 && terminalStage.status !== outcome) {

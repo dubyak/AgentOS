@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -18,6 +19,7 @@ import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.
 import { Worker } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
+import { GENERAL_WORKFLOW_V1 } from "../src/workflows/definition.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -794,6 +796,183 @@ describe("Worker", () => {
     expect(adapterCalls).toBe(0);
     expect(repo.listRuns(item.id)).toHaveLength(1);
     expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+  });
+
+  it("settles cancellation requested while process recovery is awaiting", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date(Date.now() - 2_000);
+    const stale = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    createExistingRunDirectories(directory, stale.run.id);
+    repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, {
+      pid: 6130,
+      processGroupId: 6130,
+      startedAt: claimedAt.toISOString(),
+      ownershipToken: "88888888-8888-4888-8888-888888888888",
+    }, claimedAt);
+    let beginRecovery!: () => void;
+    const recoveryStarted = new Promise<void>((resolve) => {
+      beginRecovery = resolve;
+    });
+    let finishRecovery!: () => void;
+    const recoveryGate = new Promise<void>((resolve) => {
+      finishRecovery = resolve;
+    });
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "must not run",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => {
+        beginRecovery();
+        await recoveryGate;
+        return "terminated";
+      },
+    });
+
+    const tick = worker.tick();
+    await recoveryStarted;
+    expect(repo.requestCancellation(item.id)).toBe(true);
+    finishRecovery();
+    await expect(tick).resolves.toBe(false);
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: stale.run.id, status: "cancelled" }),
+    ]);
+    expect(repo.listRunStages(stale.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "cancelled" },
+      { stageKey: "execute", status: "skipped" },
+      { stageKey: "review", status: "skipped" },
+    ]);
+  });
+
+  it("settles a migrated general 1.0 retrying stage already at its attempt budget", async () => {
+    const { repo, database, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date(Date.now() - 2_000);
+    const stale = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repo.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repo.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    const definitionJson = JSON.stringify(GENERAL_WORKFLOW_V1);
+    const definitionHash = `sha256:${createHash("sha256").update(definitionJson).digest("hex")}`;
+    database.prepare(`
+      UPDATE workflow_versions
+      SET version = '1.0.0', definition_json = ?, definition_hash = ?
+      WHERE workflow_id = 'general' AND version = '1.1.0'
+    `).run(definitionJson, definitionHash);
+    database.prepare("UPDATE runs SET workflow_version = '1.0.0' WHERE id = ?").run(stale.run.id);
+    database.prepare(`
+      UPDATE run_stages SET status = 'retrying', attempt_count = 1
+      WHERE run_id = ? AND stage_key = 'execute'
+    `).run(stale.run.id);
+    createExistingRunDirectories(directory, stale.run.id);
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "must not run",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    await expect(worker.tick()).resolves.toBe(false);
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({
+        id: stale.run.id,
+        attemptNumber: 1,
+        workflowVersion: "1.0.0",
+        status: "failed",
+      }),
+    ]);
+    expect(repo.listRunStages(stale.run.id).map(({ stageKey, status, attemptCount }) => ({
+      stageKey,
+      status,
+      attemptCount,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "execute", status: "failed", attemptCount: 1 },
+      { stageKey: "review", status: "skipped", attemptCount: 0 },
+    ]);
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.requeued");
+  });
+
+  it("does not requeue a general run when stored definition validation fails after claim", async () => {
+    const { repo, database, directory } = createStore();
+    const item = enqueue(repo);
+    const originalClaimNext = repo.claimNext.bind(repo);
+    repo.claimNext = (options) => {
+      const claim = originalClaimNext(options);
+      if (claim) {
+        database.prepare("UPDATE runs SET workflow_version = '9.9.9' WHERE id = ?")
+          .run(claim.run.id);
+      }
+      return claim;
+    };
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "must not run",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+    });
+
+    await expect(worker.tick()).resolves.toBe(true);
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ workflowVersion: "9.9.9", status: "failed" }),
+    ]);
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.requeued");
+  });
+
+  it("blocks a recovered general run with a skipped predecessor before unfinished work", async () => {
+    const { repo, database, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date(Date.now() - 2_000);
+    const stale = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    database.prepare(`
+      UPDATE run_stages SET status = 'skipped'
+      WHERE run_id = ? AND stage_key = 'prepare'
+    `).run(stale.run.id);
+    createExistingRunDirectories(directory, stale.run.id);
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "must not run",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    await expect(worker.tick()).resolves.toBe(false);
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ id: stale.run.id, status: "failed" }),
+    ]);
+    expect(repo.events(item.id).map((event) => event.type)).toContain("run.recovery_blocked");
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.requeued");
   });
 
   it("terminates a proven-owned stale process group before resuming its run", async () => {

@@ -148,6 +148,16 @@ function articleFinishInput(
   };
 }
 
+function failedAgentResult(error: unknown, transient: boolean): AgentResult {
+  const unsupported = error instanceof UnsupportedAdapterError;
+  return {
+    status: unsupported ? "unsupported" : "failed",
+    output: "",
+    error: error instanceof Error ? error.message : String(error),
+    transient: !unsupported && transient,
+  };
+}
+
 function createRunDirectory(runtimeDirectory: string, runId: string): {
   runDirectory: string;
   homeDirectory: string;
@@ -394,11 +404,10 @@ export class Worker {
               break;
             }
           } catch (error) {
-            if (error instanceof RunAttemptNotActiveError) throw error;
             this.repository.recoverStaleRun(
               claimedRun.id,
               recoveryClaim.recoveryToken,
-              "unverified",
+              error instanceof RunAttemptNotActiveError ? outcome : "unverified",
               new Date(),
               recoveryIdentity,
             );
@@ -484,6 +493,9 @@ export class Worker {
       }
 
       if (!fenced && preparationInput === undefined) {
+        const versionedGeneral = claim.workItem.workflow === "general"
+          && claim.run.workflowId === "general"
+          && claim.run.workflowVersion !== undefined;
         try {
           const startAdapter = async (prompt: string): Promise<AgentResult> => {
             const request: AgentRequest = {
@@ -510,22 +522,20 @@ export class Worker {
             const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
             return adapter.start(request, controller.signal);
           };
-          const versionedGeneral = claim.workItem.workflow === "general"
-            && claim.run.workflowId === "general"
-            && claim.run.workflowVersion !== undefined;
           result = versionedGeneral
             ? await executeGeneralStages(this.repository, claim, {
                 prepare: () => { promptFor(claim.workItem); },
-                execute: () => startAdapter(promptFor(claim.workItem)),
+                execute: async () => {
+                  try {
+                    return await startAdapter(promptFor(claim.workItem));
+                  } catch (error) {
+                    return failedAgentResult(error, true);
+                  }
+                },
               })
             : await startAdapter(prepared?.prompt ?? promptFor(claim.workItem));
         } catch (error) {
-          result = {
-            status: error instanceof UnsupportedAdapterError ? "unsupported" : "failed",
-            output: "",
-            error: error instanceof Error ? error.message : String(error),
-            transient: !(error instanceof UnsupportedAdapterError),
-          };
+          result = failedAgentResult(error, !versionedGeneral);
         }
 
         if (prepared !== undefined) {
