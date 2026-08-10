@@ -458,6 +458,104 @@ describe("AgentRepository", () => {
       .toThrow(RunAttemptNotActiveError);
   });
 
+  it("continues only the newest responded gate on the current fenced attempt", () => {
+    const { repository } = createRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "continue-stage-after-input");
+    const firstPause = repository.pauseRunForInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      inputGateRequest,
+    );
+    if (firstPause.kind !== "waiting") throw new Error("Expected a waiting gate");
+    repository.respondToInputGate(firstPause.gate.id, firstPause.gate.requestHash, "AgentOS");
+    const firstContinuation = repository.claimInputContinuation()!;
+
+    expect(() => repository.continueRunStageAfterInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      "execute",
+      firstPause.gate.id,
+    )).toThrow(RunAttemptNotActiveError);
+
+    const firstStage = repository.continueRunStageAfterInput(
+      firstContinuation.run.id,
+      firstContinuation.run.attemptToken,
+      "execute",
+      firstPause.gate.id,
+    );
+    expect(firstStage).toMatchObject({ status: "running", attemptCount: 1 });
+
+    const secondPause = repository.pauseRunForInput(
+      firstContinuation.run.id,
+      firstContinuation.run.attemptToken,
+      { ...inputGateRequest, reason: "A second clarification is required." },
+    );
+    if (secondPause.kind !== "waiting") throw new Error("Expected a second waiting gate");
+    repository.respondToInputGate(secondPause.gate.id, secondPause.gate.requestHash, "AgentOS v2");
+    const secondContinuation = repository.claimInputContinuation()!;
+
+    expect(() => repository.continueRunStageAfterInput(
+      secondContinuation.run.id,
+      secondContinuation.run.attemptToken,
+      "execute",
+      firstPause.gate.id,
+    )).toThrow("Input gate is not the newest gate for this run");
+
+    const continuedStage = repository.continueRunStageAfterInput(
+      secondContinuation.run.id,
+      secondContinuation.run.attemptToken,
+      "execute",
+      secondPause.gate.id,
+    );
+    expect(continuedStage).toMatchObject({ status: "running", attemptCount: 1 });
+    expect(repository.events(item.id).at(-1)).toMatchObject({
+      type: "stage.transitioned",
+      data: {
+        stage_key: "execute",
+        from: "waiting_for_human",
+        to: "running",
+        attempt_count: 1,
+      },
+    });
+  });
+
+  it("rejects a continuation gate from another run or without a response", () => {
+    const { database, repository } = createRepositoryFixture();
+    const first = claimExecutingGeneralRun(repository, "gate-fence-first");
+    const firstPause = repository.pauseRunForInput(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      inputGateRequest,
+    );
+    if (firstPause.kind !== "waiting") throw new Error("Expected a waiting gate");
+    repository.respondToInputGate(firstPause.gate.id, firstPause.gate.requestHash, "AgentOS");
+    const firstContinuation = repository.claimInputContinuation()!;
+
+    const second = claimExecutingGeneralRun(repository, "gate-fence-second");
+    const secondPause = repository.pauseRunForInput(
+      second.claim.run.id,
+      second.claim.run.attemptToken,
+      inputGateRequest,
+    );
+    if (secondPause.kind !== "waiting") throw new Error("Expected another waiting gate");
+
+    expect(() => repository.continueRunStageAfterInput(
+      firstContinuation.run.id,
+      firstContinuation.run.attemptToken,
+      "execute",
+      secondPause.gate.id,
+    )).toThrow("Input gate does not belong to this run stage");
+
+    database.prepare("UPDATE human_gates SET status = 'pending', response_json = NULL WHERE id = ?")
+      .run(firstPause.gate.id);
+    expect(() => repository.continueRunStageAfterInput(
+      firstContinuation.run.id,
+      firstContinuation.run.attemptToken,
+      "execute",
+      firstPause.gate.id,
+    )).toThrow("Input gate has not been responded to");
+  });
+
   it("redacts and validates input gate requests and responses before persistence", () => {
     const { database, repository } = createSensitiveRepositoryFixture();
     const { item, claim } = claimExecutingGeneralRun(repository, "redacted-input-gate");

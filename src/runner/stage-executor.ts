@@ -35,6 +35,7 @@ function validateGeneralStages(
     && (
       (prepareCanRun && execute?.status === "pending")
       || (prepare?.status === "passed" && executeCanRun)
+      || (prepare?.status === "passed" && execute?.status === "waiting_for_human")
     );
   if (!validOrdering) throw new Error("General workflow stages are out of order");
 }
@@ -43,6 +44,7 @@ export async function executeGeneralStages(
   repository: AgentRepository,
   claim: ClaimedRun,
   handlers: GeneralStageHandlers,
+  continuationGateId?: string,
 ): Promise<AgentResult> {
   const definition = repository.getRunWorkflowDefinition(claim.run.id);
   const stages = repository.listRunStages(claim.run.id);
@@ -80,11 +82,24 @@ export async function executeGeneralStages(
   }
 
   const execute = stages[1]!;
-  repository.transitionRunStage(
-    claim.run.id,
-    claim.run.attemptToken,
-    execute.stageKey,
-    "running",
-  );
+  if (execute.status === "waiting_for_human") {
+    if (continuationGateId === undefined) throw new Error("Continuation gate is required");
+    repository.continueRunStageAfterInput(
+      claim.run.id,
+      claim.run.attemptToken,
+      execute.stageKey,
+      continuationGateId,
+    );
+  } else {
+    if (continuationGateId !== undefined) {
+      throw new Error("Continuation gate requires a waiting execute stage");
+    }
+    repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      execute.stageKey,
+      "running",
+    );
+  }
   return handlers.execute();
 }

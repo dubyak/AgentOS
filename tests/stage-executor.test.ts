@@ -40,6 +40,22 @@ function createClaim(sensitiveValues: readonly string[] = []): {
   return { repository, claim, database };
 }
 
+function pauseAndClaimContinuation(repository: AgentRepository, claim: ClaimedRun) {
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+  const paused = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {
+    questions: [{ id: "project", prompt: "Which harness?" }],
+    reason: "The target changes the comparison.",
+    suggestedAssumptions: [],
+  });
+  if (paused.kind !== "waiting") throw new Error("Expected a waiting input gate");
+  repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, "AgentOS");
+  const continued = repository.claimInputContinuation();
+  if (!continued) throw new Error("Expected a continuation claim");
+  return { continued, gate: paused.gate };
+}
+
 describe("executeGeneralStages", () => {
   it("runs prepare before starting execute", async () => {
     const { repository, claim } = createClaim();
@@ -112,6 +128,56 @@ describe("executeGeneralStages", () => {
       { status: "running", attemptCount: 2 },
       { status: "pending", attemptCount: 0 },
     ]);
+  });
+
+  it("resumes the responded waiting execute stage without consuming a retry", async () => {
+    const { repository, claim } = createClaim();
+    const { continued, gate } = pauseAndClaimContinuation(repository, claim);
+    const calls: string[] = [];
+
+    const result = await executeGeneralStages(repository, continued, {
+      prepare: () => { calls.push("prepare"); },
+      execute: async () => {
+        calls.push("execute");
+        return { status: "completed", artifacts: [], output: "continued", exitCode: 0 };
+      },
+    }, gate.id);
+
+    expect(calls).toEqual(["execute"]);
+    expect(result).toMatchObject({ status: "completed", output: "continued" });
+    expect(repository.listRunStages(claim.run.id).map(({ status, attemptCount }) => ({
+      status,
+      attemptCount,
+    }))).toEqual([
+      { status: "passed", attemptCount: 1 },
+      { status: "running", attemptCount: 1 },
+      { status: "pending", attemptCount: 0 },
+    ]);
+  });
+
+  it("rejects every other waiting-stage ordering before invoking a handler", async () => {
+    for (const statuses of [
+      ["pending", "waiting_for_human", "pending"],
+      ["passed", "waiting_for_human", "waiting_for_human"],
+      ["passed", "passed", "waiting_for_human"],
+    ] as const) {
+      const { repository, claim, database } = createClaim();
+      statuses.forEach((status, position) => {
+        database.prepare("UPDATE run_stages SET status = ? WHERE run_id = ? AND position = ?")
+          .run(status, claim.run.id, position);
+      });
+      const calls: string[] = [];
+
+      await expect(executeGeneralStages(repository, claim, {
+        prepare: () => { calls.push("prepare"); },
+        execute: async () => {
+          calls.push("execute");
+          return { status: "completed", artifacts: [], output: "must not run" };
+        },
+      }, "gate-id")).rejects.toThrow("General workflow stages are out of order");
+
+      expect(calls).toEqual([]);
+    }
   });
 
   it("fails prepare without invoking execute and redacts the error", async () => {

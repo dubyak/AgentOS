@@ -634,6 +634,61 @@ export class AgentRepository {
     });
   }
 
+  continueRunStageAfterInput(
+    runId: string,
+    attemptToken: string,
+    stageKey: string,
+    gateId: string,
+    now = new Date(),
+  ): RunStageRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (run.status === "cancelling") throw new RunAttemptNotActiveError();
+
+      const gateRow = this.database
+        .prepare("SELECT * FROM human_gates WHERE id = ?")
+        .get(gateId);
+      if (!gateRow) throw new Error(`Input gate not found: ${gateId}`);
+      const gate = mapHumanGate(gateRow);
+      if (gate.runId !== run.id || gate.stageKey !== stageKey) {
+        throw new Error("Input gate does not belong to this run stage");
+      }
+      if (gate.status !== "responded") {
+        throw new Error("Input gate has not been responded to");
+      }
+      const newestGate = this.database.prepare(`
+        SELECT id FROM human_gates
+        WHERE run_id = ? AND kind = 'input'
+        ORDER BY round DESC
+        LIMIT 1
+      `).get(run.id);
+      if (!newestGate || value(newestGate, "id") !== gate.id) {
+        throw new Error("Input gate is not the newest gate for this run");
+      }
+
+      const stageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = ?")
+        .get(run.id, stageKey);
+      if (!stageRow) throw new Error(`Run stage not found: ${stageKey}`);
+      const stage = mapRunStage(stageRow);
+      if (stage.status !== "waiting_for_human") {
+        throw new Error(`Invalid stage transition: ${stage.status} -> running`);
+      }
+      const updated = this.database
+        .prepare("UPDATE run_stages SET status = 'running' WHERE id = ? AND status = 'waiting_for_human'")
+        .run(stage.id);
+      if (updated.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(run.workItemId, run.id, "stage.transitioned", {
+        stage_key: stage.stageKey,
+        from: "waiting_for_human",
+        to: "running",
+        attempt_count: stage.attemptCount,
+      }, timestamp);
+      return mapRunStage(this.database.prepare("SELECT * FROM run_stages WHERE id = ?").get(stage.id)!);
+    });
+  }
+
   retryFailureCount(workItemId: string): number {
     const row = this.database
       .prepare(`
