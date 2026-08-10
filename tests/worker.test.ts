@@ -634,6 +634,52 @@ describe("Worker", () => {
     expect(adapter.prompts[0]).toContain("Continue the interrupted execution stage.");
   });
 
+  it("recovers a stale continuation claim before the waiting stage advances", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const firstWorker = new Worker(repo, {
+      adapters: [new FakeAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      }])],
+      runtimeDirectory: directory,
+    });
+    await firstWorker.tick();
+    const gate = repo.listHumanGates(item.id)[0]!;
+    repo.respondToInputGate(gate.id, gate.requestHash, "all projects");
+    const stale = repo.claimInputContinuation({
+      leaseMs: 1,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    })!;
+    const adapter = new RecordingFakeAdapter([
+      { status: "completed", artifacts: [], output: "recovered waiting continuation", exitCode: 0 },
+    ]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    expect(await worker.tick()).toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRuns(item.id)).toHaveLength(1);
+    expect(repo.listRuns(item.id)[0]).toMatchObject({ id: stale.run.id, attemptNumber: 1 });
+    expect(repo.listRunStages(stale.run.id).map(({ stageKey, status, attemptCount }) => ({
+      stageKey,
+      status,
+      attemptCount,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "execute", status: "passed", attemptCount: 1 },
+      { stageKey: "review", status: "waiting_for_human", attemptCount: 0 },
+    ]);
+    expect(adapter.prompts[0]).toContain("Response: all projects");
+    expect(adapter.prompts[0]).toContain("Continue the interrupted execution stage.");
+  });
+
   it("redacts exact runtime secrets before writing the final artifact", async () => {
     const { repo, directory } = createStore(["exact-install-secret"]);
     const item = enqueue(repo);

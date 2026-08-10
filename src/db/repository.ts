@@ -1478,7 +1478,10 @@ export class AgentRepository {
       }
 
       const firstUnfinishedIndex = stages.findIndex((stage) => (
-        stage.status === "pending" || stage.status === "running" || stage.status === "retrying"
+        stage.status === "pending"
+        || stage.status === "running"
+        || stage.status === "waiting_for_human"
+        || stage.status === "retrying"
       ));
       const firstUnfinished = stages[firstUnfinishedIndex];
       const prefixIsComplete = firstUnfinishedIndex >= 0
@@ -1491,6 +1494,21 @@ export class AgentRepository {
         ));
       if (!firstUnfinished || !prefixIsComplete || !suffixIsRecoverable) {
         throw new Error(`Recovered staged run has inconsistent stage state: ${run.id}`);
+      }
+      if (firstUnfinished.status === "waiting_for_human") {
+        const newestInput = this.database.prepare(`
+          SELECT stage_key, status FROM human_gates
+          WHERE run_id = ? AND kind = 'input'
+          ORDER BY round DESC
+          LIMIT 1
+        `).get(run.id);
+        if (
+          newestInput === undefined
+          || optionalString(newestInput, "stage_key") !== firstUnfinished.stageKey
+          || value(newestInput, "status") !== "responded"
+        ) {
+          throw new Error(`Recovered staged run has inconsistent input gate state: ${run.id}`);
+        }
       }
 
       this.database.prepare(`

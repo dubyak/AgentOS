@@ -446,10 +446,18 @@ export class Worker {
     if (continuedClaim !== undefined && interactionGate === undefined) {
       throw new Error("Continued run has no responded input gate");
     }
+    const recoveredWaitingForInput = resumedClaim !== undefined
+      && this.repository.listRunStages(claim.run.id)
+        .some((stage) => stage.stageKey === "execute" && stage.status === "waiting_for_human");
+    if (recoveredWaitingForInput && interactionGate === undefined) {
+      throw new Error("Recovered continuation has no responded input gate");
+    }
     return this.processClaim(claim, {
       reuseDirectory: resumedClaim !== undefined || continuedClaim !== undefined,
       interactionGateId: interactionGate?.id,
-      continuationGateId: continuedClaim === undefined ? undefined : interactionGate?.id,
+      continuationGateId: continuedClaim !== undefined || recoveredWaitingForInput
+        ? interactionGate?.id
+        : undefined,
     });
   }
 
