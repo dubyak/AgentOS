@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -86,6 +87,7 @@ describe("AgentRepository", () => {
       { version: 1 },
       { version: 2 },
       { version: 3 },
+      { version: 4 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -93,25 +95,76 @@ describe("AgentRepository", () => {
     expect(database.prepare("PRAGMA table_info(runs)").all()).toEqual(
       expect.arrayContaining([expect.objectContaining({ name: "retry_consumed", dflt_value: "1" })]),
     );
+    expect(database.prepare("PRAGMA table_info(run_stages)").all()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: "attempt_count", dflt_value: "0" })]),
+    );
   });
 
-  it("snapshots general@1.0.0 and creates its exact pending stage sequence when claimed", () => {
+  it("upgrades version-3 stage rows with attempt counts matching their status", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-migration-upgrade-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    const legacyDatabase = new DatabaseSync(databasePath);
+    legacyDatabase.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      INSERT INTO schema_migrations VALUES (1, '2026-08-09T00:00:00.000Z');
+      INSERT INTO schema_migrations VALUES (2, '2026-08-09T00:00:00.000Z');
+      INSERT INTO schema_migrations VALUES (3, '2026-08-09T00:00:00.000Z');
+      CREATE TABLE run_stages (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        stage_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT,
+        ended_at TEXT,
+        output_text TEXT,
+        error_summary TEXT
+      );
+    `);
+    const insert = legacyDatabase.prepare(`
+      INSERT INTO run_stages (id, run_id, stage_key, kind, position, status)
+      VALUES (?, 'run', ?, 'agent', ?, ?)
+    `);
+    ["pending", "running", "waiting_for_human", "retrying", "passed", "failed", "skipped", "cancelled"]
+      .forEach((status, position) => insert.run(status, status, position, status));
+    legacyDatabase.close();
+
+    const database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+
+    expect(database.prepare("SELECT status, attempt_count FROM run_stages ORDER BY position").all()).toEqual([
+      { status: "pending", attempt_count: 0 },
+      { status: "running", attempt_count: 1 },
+      { status: "waiting_for_human", attempt_count: 0 },
+      { status: "retrying", attempt_count: 1 },
+      { status: "passed", attempt_count: 1 },
+      { status: "failed", attempt_count: 1 },
+      { status: "skipped", attempt_count: 0 },
+      { status: "cancelled", attempt_count: 1 },
+    ]);
+  });
+
+  it("snapshots general@1.1.0 and creates its exact pending stage sequence when claimed", () => {
     const { database, repository } = createRepositoryFixture();
     const item = repository.ingest(generalEnvelope);
     repository.transition(item.id, "ready");
 
     const claim = repository.claimNext({ engine: "fake" })!;
 
-    expect(claim.run).toMatchObject({ workflowId: "general", workflowVersion: "1.0.0" });
+    expect(claim.run).toMatchObject({ workflowId: "general", workflowVersion: "1.1.0" });
     expect(repository.listRunStages(claim.run.id)).toEqual([
-      expect.objectContaining({ runId: claim.run.id, stageKey: "prepare", kind: "deterministic", position: 0, status: "pending" }),
-      expect.objectContaining({ runId: claim.run.id, stageKey: "execute", kind: "agent", position: 1, status: "pending" }),
-      expect.objectContaining({ runId: claim.run.id, stageKey: "review", kind: "human_gate", position: 2, status: "pending" }),
+      expect.objectContaining({ runId: claim.run.id, stageKey: "prepare", kind: "deterministic", position: 0, status: "pending", attemptCount: 0 }),
+      expect.objectContaining({ runId: claim.run.id, stageKey: "execute", kind: "agent", position: 1, status: "pending", attemptCount: 0 }),
+      expect.objectContaining({ runId: claim.run.id, stageKey: "review", kind: "human_gate", position: 2, status: "pending", attemptCount: 0 }),
     ]);
     expect(database.prepare("SELECT workflow_id, version, definition_hash FROM workflow_versions").all()).toEqual([{
       workflow_id: "general",
-      version: "1.0.0",
-      definition_hash: "sha256:5e38d612e3ef1d498d509a31af0b5cd31ae8172329476e60c4160ff4fc97184b",
+      version: "1.1.0",
+      definition_hash: "sha256:1c6364c644cd419b093611ba177731e3b00b381241406f76830e13058d4f6041",
     }]);
   });
 
@@ -120,13 +173,13 @@ describe("AgentRepository", () => {
     database.prepare(`
       INSERT INTO workflow_versions (
         workflow_id, version, definition_json, definition_hash, created_at
-      ) VALUES ('general', '1.0.0', '{}', ?, '2026-08-06T12:00:00.000Z')
+      ) VALUES ('general', '1.1.0', '{}', ?, '2026-08-06T12:00:00.000Z')
     `).run(`sha256:${"0".repeat(64)}`);
     const item = repository.ingest({ ...generalEnvelope, source_event_id: "hash-mismatch" });
     repository.transition(item.id, "ready");
 
     expect(() => repository.claimNext({ engine: "fake" })).toThrow(
-      "Workflow definition hash mismatch: general@1.0.0",
+      "Workflow definition hash mismatch: general@1.1.0",
     );
 
     expect(repository.getWorkItem(item.id)?.state).toBe("ready");
@@ -180,11 +233,31 @@ describe("AgentRepository", () => {
       "prepare",
       "running",
     )).toThrow(RunAttemptNotActiveError);
-    expect(repository.listRunStages(claim.run.id).map((stage) => stage.status)).toEqual([
-      "pending",
-      "pending",
-      "pending",
+    expect(repository.listRunStages(claim.run.id).map((stage) => ({
+      status: stage.status,
+      attemptCount: stage.attemptCount,
+    }))).toEqual([
+      { status: "pending", attemptCount: 0 },
+      { status: "pending", attemptCount: 0 },
+      { status: "pending", attemptCount: 0 },
     ]);
+  });
+
+  it("rejects starts after a stage exhausts its attempt budget", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "stage-attempt-budget" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "failed");
+    database.prepare("UPDATE run_stages SET status = 'retrying' WHERE run_id = ? AND stage_key = 'prepare'").run(claim.run.id);
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    expect(repository.listRunStages(claim.run.id)[0]?.attemptCount).toBe(2);
+    database.prepare("UPDATE run_stages SET status = 'retrying' WHERE run_id = ? AND stage_key = 'prepare'").run(claim.run.id);
+
+    expect(() => repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running"))
+      .toThrow("Stage attempt limit reached: prepare");
   });
 
   it("rejects worker stage writes after cancellation begins", () => {

@@ -476,7 +476,7 @@ describe("local API", () => {
         engine: "codex",
         attemptNumber: 1,
         workflowId: "general",
-        workflowVersion: "1.0.0",
+        workflowVersion: "1.1.0",
         output: "Persisted launch draft",
         stages: [
           { stageKey: "prepare", kind: "deterministic", position: 0, status: "passed" },

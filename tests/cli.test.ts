@@ -331,7 +331,7 @@ describe("CLI", () => {
         id: claim.run.id,
         status: "completed",
         workflowId: "general",
-        workflowVersion: "1.0.0",
+        workflowVersion: "1.1.0",
         output: "Persisted CLI output",
         stages: [
           { stageKey: "prepare", kind: "deterministic", position: 0, status: "passed" },
