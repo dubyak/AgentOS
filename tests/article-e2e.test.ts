@@ -41,6 +41,7 @@ function manifestAdapter(): AgentAdapter {
     async start() {
       return {
         status: "completed",
+        artifacts: [],
         exitCode: 0,
         output: [
           "Published test article knowledge.",

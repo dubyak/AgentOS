@@ -81,7 +81,7 @@ describe("Worker", () => {
     const item = enqueue(repo);
     const worker = new Worker(repo, {
       adapters: [new StubAdapter([{
-        status: "completed",
+        status: "completed", artifacts: [],
         output: "token ghp_secret",
         exitCode: 0,
         diagnostics: ["malformed ghp_diagnostic"],
@@ -156,7 +156,7 @@ describe("Worker", () => {
     const repo = createRepository();
     const item = enqueue(repo, { delivery_policy: "automatic" });
     const worker = new Worker(repo, {
-      adapters: [new StubAdapter([{ status: "completed", output: "done", exitCode: 0 }])],
+      adapters: [new StubAdapter([{ status: "completed", artifacts: [], output: "done", exitCode: 0 }])],
     });
 
     await worker.tick();
@@ -170,7 +170,7 @@ describe("Worker", () => {
     const { repo, directory } = createStore();
     const item = enqueue(repo);
     const worker = new Worker(repo, {
-      adapters: [new StubAdapter([{ status: "completed", output: "general result", exitCode: 0 }])],
+      adapters: [new StubAdapter([{ status: "completed", artifacts: [], output: "general result", exitCode: 0 }])],
       runtimeDirectory: directory,
       article: { vaultRoot: join(directory, "vault") },
     });
@@ -191,7 +191,7 @@ describe("Worker", () => {
       name: "fake",
       async start(actualRequest) {
         request = actualRequest;
-        return { status: "completed", output: "isolated result", exitCode: 0 };
+        return { status: "completed", artifacts: [], output: "isolated result", exitCode: 0 };
       },
     };
     const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
@@ -225,7 +225,7 @@ describe("Worker", () => {
     const item = enqueue(repo);
     const worker = new Worker(repo, {
       adapters: [new StubAdapter([{
-        status: "completed",
+        status: "completed", artifacts: [],
         output: "safe prefix exact-install-secret safe suffix",
         exitCode: 0,
       }])],
@@ -296,7 +296,7 @@ describe("Worker", () => {
     const restarted = new Worker(repo, {
       adapters: [new StubAdapter([
         { status: "failed", output: "", error: "transient after restart", transient: true },
-        { status: "completed", output: "recovered after retry", exitCode: 0 },
+        { status: "completed", artifacts: [], output: "recovered after retry", exitCode: 0 },
       ])],
       runtimeDirectory: directory,
     });
@@ -357,7 +357,7 @@ describe("Worker", () => {
       start: (_request, signal) => new Promise((resolve) => {
         signal.addEventListener(
           "abort",
-          () => resolve({ status: "completed", output: "late success", exitCode: 0 }),
+          () => resolve({ status: "completed", artifacts: [], output: "late success", exitCode: 0 }),
           { once: true },
         );
       }),
@@ -387,7 +387,7 @@ describe("Worker", () => {
     };
     const worker = new Worker(repo, {
       adapters: [new StubAdapter([{
-        status: "completed",
+        status: "completed", artifacts: [],
         output: "completion that lost the cancellation race",
         exitCode: 0,
       }])],
@@ -418,7 +418,7 @@ describe("Worker", () => {
           startedAt: "2026-08-05T05:00:00.000Z",
           ownershipToken: "22222222-2222-4222-8222-222222222222",
         });
-        return { status: "completed", output: "owned", exitCode: 0 };
+        return { status: "completed", artifacts: [], output: "owned", exitCode: 0 };
       },
     };
     const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
@@ -469,7 +469,7 @@ describe("Worker", () => {
     database = openDatabase(databasePath);
     repository = new AgentRepository(database);
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "resumed draft",
       exitCode: 0,
     }]);
@@ -529,7 +529,7 @@ describe("Worker", () => {
     const claim = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
     mkdirSync(join(directory, "runs", claim.run.id), { recursive: true, mode: 0o700 });
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "must not run",
       exitCode: 0,
     }]);
@@ -562,7 +562,7 @@ describe("Worker", () => {
     const artifactPath = join(directory, "runs", claim.run.id, "final.txt");
     writeFileSync(artifactPath, "orphaned output", { encoding: "utf8", flag: "wx", mode: 0o600 });
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "recovered output",
       exitCode: 0,
     }]);
@@ -604,7 +604,7 @@ describe("Worker", () => {
     writeFileSync(externalPath, "external content", { encoding: "utf8", flag: "wx", mode: 0o600 });
     symlinkSync(externalPath, join(directory, "runs", claim.run.id, "final.txt"));
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "must not run",
       exitCode: 0,
     }]);
@@ -643,7 +643,7 @@ describe("Worker", () => {
         name: "fake",
         async start() {
           adapterCalls += 1;
-          return { status: "completed", output: "must not run" };
+          return { status: "completed", artifacts: [], output: "must not run" };
         },
       }],
       runtimeDirectory: directory,
@@ -673,7 +673,7 @@ describe("Worker", () => {
         name: "fake",
         async start() {
           adapterCalls += 1;
-          return { status: "completed", output: "must not run" };
+          return { status: "completed", artifacts: [], output: "must not run" };
         },
       }],
       runtimeDirectory: directory,
@@ -719,7 +719,7 @@ describe("Worker", () => {
     });
     let processSignalled = false;
     const worker = new Worker(repo, {
-      adapters: [new StubAdapter([{ status: "completed", output: "must not run" }])],
+      adapters: [new StubAdapter([{ status: "completed", artifacts: [], output: "must not run" }])],
       runtimeDirectory: directory,
       recoverProcess: async () => {
         processSignalled = true;
@@ -769,7 +769,7 @@ describe("Worker", () => {
           await new Promise<void>((resolve) => {
             finishAdapter = resolve;
           });
-          return { status: "completed", output: "must not run" };
+          return { status: "completed", artifacts: [], output: "must not run" };
         },
       }],
       runtimeDirectory: directory,
@@ -819,7 +819,7 @@ describe("Worker", () => {
       finishRecovery = resolve;
     });
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "must not run",
       exitCode: 0,
     }]);
@@ -880,7 +880,7 @@ describe("Worker", () => {
       finishRecovery = resolve;
     });
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "must not run",
       exitCode: 0,
     }]);
@@ -946,7 +946,7 @@ describe("Worker", () => {
     `).run(stale.run.id);
     createExistingRunDirectories(directory, stale.run.id);
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "must not run",
       exitCode: 0,
     }]);
@@ -994,7 +994,7 @@ describe("Worker", () => {
       return claim;
     };
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "must not run",
       exitCode: 0,
     }]);
@@ -1024,7 +1024,7 @@ describe("Worker", () => {
     `).run(stale.run.id);
     createExistingRunDirectories(directory, stale.run.id);
     const adapter = new StubAdapter([{
-      status: "completed",
+      status: "completed", artifacts: [],
       output: "must not run",
       exitCode: 0,
     }]);
@@ -1081,7 +1081,7 @@ describe("Worker", () => {
         name: "fake",
         async start() {
           expect(() => process.kill(-processHandle.pid, 0)).toThrow();
-          return { status: "completed" as const, output: "retry", exitCode: 0 };
+          return { status: "completed" as const, output: "retry", artifacts: [], exitCode: 0 };
         },
       }],
       runtimeDirectory: directory,
@@ -1123,7 +1123,7 @@ describe("Worker", () => {
     });
     expect(() => process.kill(-processHandle.pid, 0)).toThrow();
     const worker = new Worker(repo, {
-      adapters: [new StubAdapter([{ status: "completed", output: "retried", exitCode: 0 }])],
+      adapters: [new StubAdapter([{ status: "completed", artifacts: [], output: "retried", exitCode: 0 }])],
       runtimeDirectory: directory,
       recoverProcess: (identity) => terminateOwnedProcessGroup(identity, { killGraceMs: 20 }),
     });
@@ -1174,7 +1174,7 @@ describe("Worker", () => {
         name: "fake",
         async start() {
           adapterCalls += 1;
-          return { status: "completed", output: "must not launch" };
+          return { status: "completed", artifacts: [], output: "must not launch" };
         },
       }],
       runtimeDirectory: directory,
@@ -1270,7 +1270,7 @@ describe("Worker", () => {
     })!;
     createExistingRunDirectories(directory, stale.run.id);
     const worker = new Worker(repo, {
-      adapters: [new StubAdapter([{ status: "completed", output: "recovered", exitCode: 0 }])],
+      adapters: [new StubAdapter([{ status: "completed", artifacts: [], output: "recovered", exitCode: 0 }])],
       runtimeDirectory: directory,
     });
 
@@ -1291,7 +1291,7 @@ describe("Worker", () => {
         new Promise((resolve) => {
           signal.addEventListener(
             "abort",
-            () => resolve({ status: "completed", output: "late result", exitCode: 0 }),
+            () => resolve({ status: "completed", artifacts: [], output: "late result", exitCode: 0 }),
             { once: true },
           );
         }),
@@ -1368,9 +1368,9 @@ describe("Worker", () => {
         calls += 1;
         if (calls === 1) {
           repo.recoverStaleRuns(new Date(Date.now() + 61_000));
-          return { status: "completed", output: "late", exitCode: 0 };
+          return { status: "completed", artifacts: [], output: "late", exitCode: 0 };
         }
-        return { status: "completed", output: "current", exitCode: 0 };
+        return { status: "completed", artifacts: [], output: "current", exitCode: 0 };
       },
     };
     const worker = new Worker(repo, { adapters: [adapter] });

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { redactForPersistence } from "../core/redaction.js";
 import type { AgentAdapter, AgentRequest, AgentResult } from "./adapter.js";
 import { runProcess, type ProcessResult } from "./process.js";
+import { parseAgentResultEnvelope } from "./result-contract.js";
 
 export interface CodexAdapterOptions {
   command?: string;
@@ -79,28 +80,43 @@ function processFailure(
   const diagnostics = result.lines
     .filter((line) => line.malformed)
     .map((line) => String(redactForPersistence(line.text)));
+  const output = result.lines
+    .filter((line) => line.stream === "stdout" && !line.malformed)
+    .map((line) => line.text)
+    .join("\n");
+  const error = authenticationFailure
+    ? [
+        result.error.trim(),
+        authMode === "api_key"
+          ? "Codex API-key authentication was rejected; update OPENAI_API_KEY"
+          : "Codex subscription authentication expired; run codex login",
+      ].filter(Boolean).join("\n")
+    : result.error || undefined;
+  const status = blocked
+    ? "unsupported"
+    : result.status === "completed" ? "failed" : result.status;
+  if (status === "failed") {
+    return {
+      status,
+      output,
+      error: error ?? "Codex process failed",
+      transient: true,
+      exitCode: result.exitCode,
+      diagnostics,
+    };
+  }
   return {
-    status: blocked ? "unsupported" : result.status,
-    output: result.lines
-      .filter((line) => line.stream === "stdout" && !line.malformed)
-      .map((line) => line.text)
-      .join("\n"),
-    error: authenticationFailure
-      ? [
-          result.error.trim(),
-          authMode === "api_key"
-            ? "Codex API-key authentication was rejected; update OPENAI_API_KEY"
-            : "Codex subscription authentication expired; run codex login",
-        ].filter(Boolean).join("\n")
-      : result.error || undefined,
+    status,
+    output,
+    error,
     exitCode: result.exitCode,
-    transient: blocked ? false : result.status === "failed" || result.status === "timed_out",
+    transient: blocked ? false : status === "timed_out",
     truncated: result.truncated,
     diagnostics,
   };
 }
 
-function finalCodexText(result: ProcessResult): string {
+function finalCodexText(result: ProcessResult): string | undefined {
   for (let index = result.lines.length - 1; index >= 0; index -= 1) {
     const value = result.lines[index]?.value;
     if (value === null || typeof value !== "object") continue;
@@ -110,7 +126,24 @@ function finalCodexText(result: ProcessResult): string {
       if (item.type === "agent_message" && typeof item.text === "string") return item.text;
     }
   }
-  return result.output;
+  return undefined;
+}
+
+function parseFinalCodexResult(result: ProcessResult): AgentResult {
+  try {
+    const text = finalCodexText(result);
+    if (text === undefined) throw new Error("Agent result protocol error: final agent text is missing");
+    return parseAgentResultEnvelope(text);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      status: "failed",
+      output: "",
+      error: "Agent result protocol error",
+      transient: false,
+      diagnostics: [String(redactForPersistence(message))],
+    };
+  }
 }
 
 export class CodexAdapter implements AgentAdapter {
@@ -295,15 +328,6 @@ export class CodexAdapter implements AgentAdapter {
         if (processIdentity !== undefined) request.onProcessFinished(processIdentity);
       }
       if (result.status !== "completed") return processFailure(result, selectedAuthMode);
-      const diagnostics = result.lines
-        .filter((line) => line.malformed)
-        .map((line) => String(redactForPersistence(line.text)));
-      return {
-        status: "completed",
-        output: finalCodexText(result),
-        exitCode: result.exitCode,
-        truncated: result.truncated,
-        diagnostics,
-      };
+      return parseFinalCodexResult(result);
   }
 }

@@ -69,7 +69,7 @@ export async function executeGeneralStages(
         "failed",
         { errorSummary },
       );
-      return { status: "failed", output: "", error: errorSummary };
+      return { status: "failed", output: "", error: errorSummary, transient: false };
     }
     repository.transitionRunStage(
       claim.run.id,

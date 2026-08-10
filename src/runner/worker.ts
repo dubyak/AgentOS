@@ -90,11 +90,18 @@ function finishInput(
   result: AgentResult,
   maxOutputBytes: number,
 ): FinishRunInput {
+  if (result.status === "needs_input") {
+    return {
+      state: "blocked",
+      errorSummary: redactedText(repository, result.reason, maxOutputBytes),
+    };
+  }
   const output = redactedText(repository, result.output, maxOutputBytes);
-  const diagnostics = result.diagnostics?.join("\n");
+  const diagnostics = "diagnostics" in result ? result.diagnostics?.join("\n") : undefined;
+  const error = "error" in result ? result.error : undefined;
   const errorSummary = redactedText(
     repository,
-    [result.error, diagnostics].filter(Boolean).join("\n") || undefined,
+    [error, diagnostics].filter(Boolean).join("\n") || undefined,
     maxOutputBytes,
   );
   switch (result.status) {
@@ -582,6 +589,7 @@ export class Worker {
       const retry =
         result !== undefined &&
         result.status !== "completed" &&
+        result.status !== "needs_input" &&
         result.status !== "cancelled" &&
         result.status !== "unsupported" &&
         result.transient === true &&

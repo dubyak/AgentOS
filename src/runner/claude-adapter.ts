@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { redactForPersistence } from "../core/redaction.js";
 import type { AgentAdapter, AgentRequest, AgentResult } from "./adapter.js";
 import { runProcess, type ProcessResult } from "./process.js";
+import { parseAgentResultEnvelope } from "./result-contract.js";
 
 export interface ClaudeAdapterOptions {
   command?: string;
@@ -49,35 +50,67 @@ function processFailure(
   const diagnostics = result.lines
     .filter((line) => line.malformed)
     .map((line) => String(redactForPersistence(line.text)));
+  const output = result.lines
+    .filter((line) => line.stream === "stdout" && !line.malformed)
+    .map((line) => line.text)
+    .join("\n");
+  const error = authenticationFailure
+    ? [
+        result.error.trim(),
+        authMode === "api_key"
+          ? "Claude API-key authentication was rejected; update ANTHROPIC_API_KEY"
+          : "Claude subscription authentication expired; run claude and use /login",
+      ].filter(Boolean).join("\n")
+    : result.error || undefined;
+  const status = blocked
+    ? "unsupported"
+    : result.status === "completed" ? "failed" : result.status;
+  if (status === "failed") {
+    return {
+      status,
+      output,
+      error: error ?? "Claude process failed",
+      transient: true,
+      exitCode: result.exitCode,
+      diagnostics,
+    };
+  }
   return {
-    status: blocked ? "unsupported" : result.status,
-    output: result.lines
-      .filter((line) => line.stream === "stdout" && !line.malformed)
-      .map((line) => line.text)
-      .join("\n"),
-    error: authenticationFailure
-      ? [
-          result.error.trim(),
-          authMode === "api_key"
-            ? "Claude API-key authentication was rejected; update ANTHROPIC_API_KEY"
-            : "Claude subscription authentication expired; run claude and use /login",
-        ].filter(Boolean).join("\n")
-      : result.error || undefined,
+    status,
+    output,
+    error,
     exitCode: result.exitCode,
-    transient: blocked ? false : result.status === "failed" || result.status === "timed_out",
+    transient: blocked ? false : status === "timed_out",
     truncated: result.truncated,
     diagnostics,
   };
 }
 
-function finalClaudeText(result: ProcessResult): string {
+function finalClaudeText(result: ProcessResult): string | undefined {
   for (let index = result.lines.length - 1; index >= 0; index -= 1) {
     const value = result.lines[index]?.value;
     if (value === null || typeof value !== "object") continue;
     const record = value as Record<string, unknown>;
     if (record.type === "result" && typeof record.result === "string") return record.result;
   }
-  return result.output;
+  return undefined;
+}
+
+function parseFinalClaudeResult(result: ProcessResult): AgentResult {
+  try {
+    const text = finalClaudeText(result);
+    if (text === undefined) throw new Error("Agent result protocol error: final agent text is missing");
+    return parseAgentResultEnvelope(text);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      status: "failed",
+      output: "",
+      error: "Agent result protocol error",
+      transient: false,
+      diagnostics: [String(redactForPersistence(message))],
+    };
+  }
 }
 
 export class ClaudeAdapter implements AgentAdapter {
@@ -230,15 +263,6 @@ export class ClaudeAdapter implements AgentAdapter {
       if (processIdentity !== undefined) request.onProcessFinished(processIdentity);
     }
     if (result.status !== "completed") return processFailure(result, selectedAuthMode);
-    const diagnostics = result.lines
-      .filter((line) => line.malformed)
-      .map((line) => String(redactForPersistence(line.text)));
-    return {
-      status: "completed",
-      output: finalClaudeText(result),
-      exitCode: result.exitCode,
-      truncated: result.truncated,
-      diagnostics,
-    };
+    return parseFinalClaudeResult(result);
   }
 }

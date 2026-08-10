@@ -2,9 +2,22 @@ import type { AgentAdapter, AgentRequest, AgentResult } from "./adapter.js";
 
 export class FakeAdapter implements AgentAdapter {
   readonly name = "fake";
+  private nextScriptedResult = 0;
+
+  constructor(private readonly scriptedResults: readonly AgentResult[] = []) {}
 
   async start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult> {
     if (signal.aborted) return { status: "cancelled", output: "" };
-    return { status: "completed", output: `Fake agent completed: ${request.prompt}`, exitCode: 0 };
+    const scripted = this.scriptedResults[this.nextScriptedResult];
+    if (scripted !== undefined) {
+      this.nextScriptedResult += 1;
+      return scripted;
+    }
+    return {
+      status: "completed",
+      output: `Fake agent completed: ${request.prompt}`,
+      artifacts: [],
+      exitCode: 0,
+    };
   }
 }

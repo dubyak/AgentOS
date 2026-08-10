@@ -52,7 +52,9 @@ function errorMessage(error: unknown): string {
 }
 
 function providerError(result: AgentResult): string | undefined {
-  const message = [result.error, ...(result.diagnostics ?? [])].filter(Boolean).join("\n");
+  const error = "error" in result ? result.error : undefined;
+  const diagnostics = "diagnostics" in result ? result.diagnostics : undefined;
+  const message = [error, ...(diagnostics ?? [])].filter(Boolean).join("\n");
   return message || undefined;
 }
 
@@ -129,6 +131,13 @@ export class ArticleWorkflow {
     signal: AbortSignal,
     recorder: ArticleWorkflowRecorder,
   ): CompletedArticleWorkflow {
+    if (result.status === "needs_input") {
+      return {
+        state: "blocked",
+        output: "",
+        errorSummary: result.reason,
+      };
+    }
     if (result.status === "cancelled" || signal.aborted) {
       return {
         state: "cancelled",

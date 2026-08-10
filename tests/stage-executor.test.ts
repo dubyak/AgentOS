@@ -49,12 +49,12 @@ describe("executeGeneralStages", () => {
       prepare: () => { calls.push("prepare"); },
       execute: async () => {
         calls.push("execute");
-        return { status: "completed", output: "draft", exitCode: 0 };
+        return { status: "completed", artifacts: [], output: "draft", exitCode: 0 };
       },
     });
 
     expect(calls).toEqual(["prepare", "execute"]);
-    expect(result).toMatchObject({ status: "completed", output: "draft" });
+    expect(result).toMatchObject({ status: "completed", artifacts: [], output: "draft" });
     expect(repository.listRunStages(claim.run.id).map(({ status }) => status)).toEqual([
       "passed",
       "running",
@@ -72,12 +72,12 @@ describe("executeGeneralStages", () => {
       prepare: () => { throw new Error("prepare must not repeat"); },
       execute: async () => {
         calls.push("execute");
-        return { status: "completed", output: "resumed", exitCode: 0 };
+        return { status: "completed", artifacts: [], output: "resumed", exitCode: 0 };
       },
     });
 
     expect(calls).toEqual(["execute"]);
-    expect(result).toMatchObject({ status: "completed", output: "resumed" });
+    expect(result).toMatchObject({ status: "completed", artifacts: [], output: "resumed" });
     expect(repository.listRunStages(claim.run.id).map(({ status }) => status)).toEqual([
       "passed",
       "running",
@@ -99,7 +99,7 @@ describe("executeGeneralStages", () => {
       prepare: () => { throw new Error("prepare must not repeat"); },
       execute: async () => {
         calls.push("execute");
-        return { status: "completed", output: "retried", exitCode: 0 };
+        return { status: "completed", artifacts: [], output: "retried", exitCode: 0 };
       },
     });
 
@@ -125,7 +125,7 @@ describe("executeGeneralStages", () => {
       },
       execute: async () => {
         calls.push("execute");
-        return { status: "completed", output: "must not run" };
+        return { status: "completed", artifacts: [], output: "must not run" };
       },
     });
 
@@ -151,7 +151,7 @@ describe("executeGeneralStages", () => {
       prepare: () => { calls.push("prepare"); },
       execute: async () => {
         calls.push("execute");
-        return { status: "completed", output: "must not run" };
+        return { status: "completed", artifacts: [], output: "must not run" };
       },
     })).rejects.toThrow("General workflow stages are out of order");
 
@@ -172,7 +172,7 @@ describe("executeGeneralStages", () => {
       prepare: () => { calls.push("prepare"); },
       execute: async () => {
         calls.push("execute");
-        return { status: "completed", output: "must not run" };
+        return { status: "completed", artifacts: [], output: "must not run" };
       },
     })).rejects.toThrow("Stage attempt limit reached: execute");
 

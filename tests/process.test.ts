@@ -469,6 +469,57 @@ describe("CLI adapters", () => {
     expect(finished).toEqual(started);
   });
 
+  it("returns Codex needs-input envelopes from final agent text", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-needs-input"],
+      apiKey: "test-openai-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toEqual({
+      status: "needs_input",
+      questions: [{ id: "project", prompt: "Which harness do you mean?" }],
+      reason: "The target project changes the research scope.",
+      suggestedAssumptions: ["Assume AgentOS"],
+    });
+  });
+
+  it("fails closed when Codex final agent text is malformed", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-malformed-success"],
+      apiKey: "test-openai-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      output: "",
+      error: "Agent result protocol error",
+      transient: false,
+      diagnostics: [expect.stringContaining("Agent result protocol error")],
+    });
+  });
+
+  it("does not parse non-final Codex events as model envelopes", async () => {
+    const adapter = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-no-final"],
+      apiKey: "test-openai-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      error: "Agent result protocol error",
+      transient: false,
+    });
+  });
+
   it("does not mistake another Codex flag for approval configuration support", async () => {
     const adapter = new CodexAdapter({
       command: process.execPath,
@@ -480,6 +531,7 @@ describe("CLI adapters", () => {
       new AbortController().signal,
     );
     expect(result.status).toBe("unsupported");
+    if (result.status !== "unsupported") throw new Error("Expected unsupported result");
     expect(result.error).toContain("--ask-for-approval or --config");
   });
 
@@ -509,6 +561,7 @@ describe("CLI adapters", () => {
     const visible = JSON.stringify(result);
 
     expect(result.status).toBe("failed");
+    if (result.status !== "failed") throw new Error("Expected failed result");
     expect(result.diagnostics).toEqual(expect.arrayContaining([expect.stringContaining("malformed")]));
     expect(result.output).not.toContain("malformed");
     expect(visible).not.toContain("diagnostic-secret");
@@ -526,6 +579,7 @@ describe("CLI adapters", () => {
       new AbortController().signal,
     );
     expect(result.status).toBe("unsupported");
+    if (result.status !== "unsupported") throw new Error("Expected unsupported result");
     expect(result.error).toContain("--print");
   });
 
@@ -548,6 +602,7 @@ describe("CLI adapters", () => {
       onProcessStarted: () => {},
       onProcessFinished: () => {},
     }, new AbortController().signal);
+    if (result.status !== "completed") throw new Error("Expected completed result");
     const invocation = JSON.parse(result.output);
 
     expect(result.status).toBe("completed");
@@ -635,6 +690,7 @@ describe("CLI adapters", () => {
       onProcessStarted: (identity) => started.push(identity.ownershipToken),
       onProcessFinished: (identity) => finished.push(identity.ownershipToken),
     }, new AbortController().signal);
+    if (result.status !== "completed") throw new Error("Expected completed result");
     const invocation = JSON.parse(result.output);
 
     expect(result.status).toBe("completed");
@@ -739,6 +795,7 @@ describe("CLI adapters", () => {
     const result = await adapter.start(adapterRequest(), new AbortController().signal);
 
     expect(result).toMatchObject({ status: "failed", transient: true });
+    if (result.status !== "failed") throw new Error("Expected failed result");
     expect(result.error).toContain("429 rate limit");
   });
 
@@ -759,6 +816,57 @@ describe("CLI adapters", () => {
     expect(result).toMatchObject({
       status: "unsupported",
       error: expect.stringContaining("authentication"),
+    });
+  });
+
+  it("returns Claude needs-input envelopes from final agent text", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-needs-input"],
+      apiKey: "test-anthropic-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toEqual({
+      status: "needs_input",
+      questions: [{ id: "project", prompt: "Which harness do you mean?" }],
+      reason: "The target project changes the research scope.",
+      suggestedAssumptions: ["Assume AgentOS"],
+    });
+  });
+
+  it("fails closed when Claude final agent text is malformed", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-malformed-success"],
+      apiKey: "test-anthropic-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      output: "",
+      error: "Agent result protocol error",
+      transient: false,
+      diagnostics: [expect.stringContaining("Agent result protocol error")],
+    });
+  });
+
+  it("does not parse non-final Claude events as model envelopes", async () => {
+    const adapter = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-no-final"],
+      apiKey: "test-anthropic-key",
+    });
+
+    const result = await adapter.start(adapterRequest(), new AbortController().signal);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      error: "Agent result protocol error",
+      transient: false,
     });
   });
 
@@ -784,6 +892,7 @@ describe("CLI adapters", () => {
       onProcessStarted: (identity) => started.push(identity.ownershipToken),
       onProcessFinished: (identity) => finished.push(identity.ownershipToken),
     }, new AbortController().signal);
+    if (result.status !== "completed") throw new Error("Expected completed result");
     const invocation = JSON.parse(result.output);
 
     expect(result.status).toBe("completed");
@@ -820,6 +929,7 @@ describe("CLI adapters", () => {
       transient: false,
       error: expect.stringContaining("claude"),
     });
+    if (result.status !== "unsupported") throw new Error("Expected unsupported result");
     expect(result.error).toContain("/login");
   });
 
@@ -868,6 +978,7 @@ describe("CLI adapters", () => {
     const result = await adapter.start(adapterRequest(), new AbortController().signal);
 
     expect(result).toMatchObject({ status: "failed", transient: true });
+    if (result.status !== "failed") throw new Error("Expected failed result");
     expect(result.error).toContain("not your usage limit");
   });
 
@@ -892,6 +1003,7 @@ describe("CLI adapters", () => {
       onProcessStarted: (identity) => started.push(identity.ownershipToken),
       onProcessFinished: (identity) => finished.push(identity.ownershipToken),
     }, new AbortController().signal);
+    if (result.status !== "completed") throw new Error("Expected completed result");
     const invocation = JSON.parse(result.output);
 
     expect(result.status).toBe("completed");

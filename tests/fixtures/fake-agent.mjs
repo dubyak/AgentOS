@@ -9,6 +9,10 @@ async function readStdin() {
   return input;
 }
 
+function completedEnvelope(output) {
+  return JSON.stringify({ status: "completed", output, artifacts: [] });
+}
+
 if (mode === "success") {
   const input = await readStdin();
   process.stdout.write(`fixture complete: ${input}`);
@@ -91,7 +95,33 @@ if (mode === "success") {
     process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
   } else {
     await readStdin();
-    process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"codex complete"}}\n');
+    process.stdout.write(JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", text: completedEnvelope("codex complete") },
+    }) + "\n");
+  }
+} else if ([
+  "probe-codex-needs-input",
+  "probe-codex-malformed-success",
+  "probe-codex-no-final",
+].includes(mode)) {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
+  } else {
+    await readStdin();
+    if (mode === "probe-codex-no-final") {
+      process.stdout.write(completedEnvelope("must not parse") + "\n");
+      process.exit();
+    }
+    const text = mode === "probe-codex-needs-input"
+      ? JSON.stringify({
+          status: "needs_input",
+          questions: [{ id: "project", prompt: "Which harness do you mean?" }],
+          reason: "The target project changes the research scope.",
+          suggested_assumptions: ["Assume AgentOS"],
+        })
+      : "not an agent result envelope";
+    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
   }
 } else if ([
   "probe-codex-subscription",
@@ -134,7 +164,7 @@ if (mode === "success") {
       SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
     }, authPresent: existsSync(`${process.env.CODEX_HOME}/auth.json`),
     codexHomeInsideIsolatedHome: process.env.CODEX_HOME === `${process.env.HOME}/.codex` });
-    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: completedEnvelope(text) } }) + "\n");
   }
 } else if (mode === "probe-codex-api-throttle") {
   if (process.argv.includes("--help")) {
@@ -148,14 +178,14 @@ if (mode === "success") {
     process.stdout.write("--json --ephemeral -C --sandbox --color --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
   } else {
     await readStdin();
-    process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"unsafe"}}\n');
+    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: completedEnvelope("unsafe") } }) + "\n");
   }
 } else if (mode === "probe-codex-long-config") {
   if (process.argv.includes("--help")) {
     process.stdout.write("--json --ephemeral -C --sandbox --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
   } else if (process.argv.includes("--config")) {
     await readStdin();
-    process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"long config used"}}\n');
+    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: completedEnvelope("long config used") } }) + "\n");
   } else {
     process.stderr.write("wrong config flag\n");
     process.exitCode = 9;
@@ -173,7 +203,30 @@ if (mode === "success") {
     process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
   } else {
     await readStdin();
-    process.stdout.write('{"type":"result","result":"claude complete"}\n');
+    process.stdout.write(JSON.stringify({ type: "result", result: completedEnvelope("claude complete") }) + "\n");
+  }
+} else if ([
+  "probe-claude-needs-input",
+  "probe-claude-malformed-success",
+  "probe-claude-no-final",
+].includes(mode)) {
+  if (process.argv.includes("--help")) {
+    process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
+  } else {
+    await readStdin();
+    if (mode === "probe-claude-no-final") {
+      process.stdout.write(completedEnvelope("must not parse") + "\n");
+      process.exit();
+    }
+    const result = mode === "probe-claude-needs-input"
+      ? JSON.stringify({
+          status: "needs_input",
+          questions: [{ id: "project", prompt: "Which harness do you mean?" }],
+          reason: "The target project changes the research scope.",
+          suggested_assumptions: ["Assume AgentOS"],
+        })
+      : "not an agent result envelope";
+    process.stdout.write(JSON.stringify({ type: "result", result }) + "\n");
   }
 } else if ([
   "probe-claude-subscription",
@@ -205,7 +258,7 @@ if (mode === "success") {
       ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
       SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
     }});
-    process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "result", result: completedEnvelope(text) }) + "\n");
   }
 } else if (mode === "probe-claude-api-throttle") {
   if (process.argv.includes("--help")) {
@@ -228,7 +281,7 @@ if (mode === "success") {
     }, authPresent: existsSync(`${process.env.CODEX_HOME}/auth.json`),
     configPresent: existsSync(`${process.env.CODEX_HOME}/config.toml`),
     codexHomeInsideIsolatedHome: process.env.CODEX_HOME === `${process.env.HOME}/.codex` });
-    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: completedEnvelope(text) } }) + "\n");
   }
 } else if (mode === "probe-claude-isolated") {
   if (process.argv.includes("--help")) {
@@ -241,6 +294,6 @@ if (mode === "success") {
       SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     }});
-    process.stdout.write(JSON.stringify({ type: "result", result: text }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "result", result: completedEnvelope(text) }) + "\n");
   }
 }

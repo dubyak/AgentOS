@@ -134,7 +134,7 @@ describe("article workflow orchestration", () => {
   it("publishes a validated article with ordered durable artifacts and events", async () => {
     expect(ArticleWorkflow).toBeTypeOf("function");
     const fixture = createFixture();
-    const adapter = new StubAdapter([{ status: "completed", output: manifestOutput(), exitCode: 0 }]);
+    const adapter = new StubAdapter([{ status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 }]);
 
     await workerFor(fixture, adapter).tick();
 
@@ -173,7 +173,7 @@ describe("article workflow orchestration", () => {
     for (const failure of ["missing", "oversized"] as const) {
       const fixture = createFixture();
       if (failure === "missing") rmSync(join(fixture.wikiRoot, "raw", RAW_BASENAME));
-      const adapter = new StubAdapter([{ status: "completed", output: manifestOutput() }]);
+      const adapter = new StubAdapter([{ status: "completed", artifacts: [], output: manifestOutput() }]);
 
       await workerFor(fixture, adapter, failure === "oversized" ? 1 : 160_000).tick();
 
@@ -189,7 +189,9 @@ describe("article workflow orchestration", () => {
       manifestOutput({ sourceEventId: `content:${"c".repeat(64)}` }),
     ]) {
       const fixture = createFixture();
-      await workerFor(fixture, new StubAdapter([{ status: "completed", output, exitCode: 0 }])).tick();
+      await workerFor(fixture, new StubAdapter([{
+        status: "completed", artifacts: [], output, exitCode: 0,
+      }])).tick();
 
       expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
       expect(fixture.repository.listArtifacts(fixture.item.id).map(({ kind }) => kind)).toEqual([
@@ -204,7 +206,7 @@ describe("article workflow orchestration", () => {
     const fixture = createFixture();
     const output = manifestOutput({ indexExpectedHash: "c".repeat(64), writesOrder: "index_first" });
 
-    await workerFor(fixture, new StubAdapter([{ status: "completed", output }])).tick();
+    await workerFor(fixture, new StubAdapter([{ status: "completed", artifacts: [], output }])).tick();
 
     expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
     expect(readFileSync(join(fixture.wikiRoot, "index.md"), "utf8")).toBe(ORIGINAL_INDEX);
@@ -220,7 +222,7 @@ describe("article workflow orchestration", () => {
     const fixture = createFixture();
     const output = manifestOutput({ indexExpectedHash: null });
 
-    await workerFor(fixture, new StubAdapter([{ status: "completed", output }])).tick();
+    await workerFor(fixture, new StubAdapter([{ status: "completed", artifacts: [], output }])).tick();
 
     expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
     expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
@@ -236,7 +238,7 @@ describe("article workflow orchestration", () => {
       name: "fake",
       async start(request) {
         mkdirSync(join(request.cwd, "published", SOURCE_PATH), { recursive: true });
-        return { status: "completed", output: manifestOutput(), exitCode: 0 };
+        return { status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 };
       },
     };
 
@@ -303,8 +305,8 @@ describe("article workflow orchestration", () => {
   it("retries from fresh context and treats the committed prefix as already current", async () => {
     const fixture = createFixture();
     const adapter = new StubAdapter([
-      { status: "completed", output: manifestOutput({ indexExpectedHash: null }) },
-      { status: "completed", output: manifestOutput() },
+      { status: "completed", artifacts: [], output: manifestOutput({ indexExpectedHash: null }) },
+      { status: "completed", artifacts: [], output: manifestOutput() },
     ]);
     const worker = workerFor(fixture, adapter);
 
