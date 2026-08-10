@@ -368,6 +368,7 @@ export function publishArticleManifest(
     wikiRoot: string;
     runDirectory: string;
     signal: AbortSignal;
+    assertActive(): void;
     onEvent(type: string, data: unknown): void;
     onPublished(file: PublishedArticleFile): void;
   },
@@ -434,9 +435,11 @@ export function publishArticleManifest(
 
     for (const write of writes) {
       if (options.signal.aborted) throw blocked("Article publication was aborted");
+      options.assertActive();
       record(write.path, publishWrite(write, context, wikiRoot));
     }
     if (options.signal.aborted) throw blocked("Article publication was aborted");
+    options.assertActive();
     record("log.md", publishLog(manifest, wikiRoot));
     return published;
   } catch (error) {

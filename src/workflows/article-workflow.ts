@@ -50,6 +50,7 @@ export interface CompletedArticleWorkflow {
 }
 
 export interface ArticleWorkflowRecorder {
+  assertActive(): void;
   event(type: string, data: unknown): void;
   artifact(input: CreateArtifactInput): ArtifactRecord;
 }
@@ -220,6 +221,8 @@ export class ArticleWorkflow {
           media_type: "text/plain",
           result_status: result.status,
           exit_code: result.exitCode ?? null,
+          sha256: createHash("sha256").update(result.output, "utf8").digest("hex"),
+          bytes: Buffer.byteLength(result.output, "utf8"),
         },
       });
 
@@ -291,6 +294,7 @@ export class ArticleWorkflow {
             wikiRoot: this.options.wikiRoot,
             runDirectory,
             signal,
+            assertActive: () => recorder.assertActive(),
             onEvent: (type, data) => recorder.event(type, data),
             onPublished: (file: PublishedArticleFile) => {
               requireVerifiedSnapshot(file);

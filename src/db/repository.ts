@@ -1016,6 +1016,10 @@ export class AgentRepository {
     });
   }
 
+  assertRunAttemptActive(runId: string, attemptToken: string, now = new Date()): RunRecord {
+    return this.requireActiveRunAttempt(runId, attemptToken, now.toISOString());
+  }
+
   recordRunEvent(
     runId: string,
     attemptToken: string,

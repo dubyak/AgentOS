@@ -96,6 +96,7 @@ function invokePublisher(
       wikiRoot: fixture.wikiRoot,
       runDirectory: overrides.runDirectory ?? fixture.runDirectory,
       signal: overrides.signal ?? new AbortController().signal,
+      assertActive: () => undefined,
       onEvent: overrides.onEvent ?? (() => undefined),
       onPublished: overrides.onPublished ?? (() => undefined),
     },

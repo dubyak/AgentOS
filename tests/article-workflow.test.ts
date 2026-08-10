@@ -479,6 +479,186 @@ describe("article workflow orchestration", () => {
     expect(logBefore.match(new RegExp(`agentos-source:${SOURCE_EVENT_ID}`, "g"))).toHaveLength(1);
   });
 
+  it("rejects a recovered Article output whose bytes changed after checkpointing", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "The target scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 },
+    ]);
+    await workerFor(fixture, adapter).tick();
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "captured article");
+    const originalRecordRunEvent = fixture.repository.recordRunEvent.bind(fixture.repository);
+    const originalFinishRun = fixture.repository.finishRun.bind(fixture.repository);
+    fixture.repository.recordRunEvent = (runId, attemptToken, type, data, now) => {
+      if (type === "article.manifest_validated") throw new Error("simulated manifest crash");
+      return originalRecordRunEvent(runId, attemptToken, type, data, now);
+    };
+    fixture.repository.finishRun = () => {
+      throw new Error("simulated worker exit");
+    };
+    await expect(workerFor(fixture, adapter).tick()).rejects.toThrow("simulated worker exit");
+    fixture.repository.recordRunEvent = originalRecordRunEvent;
+    fixture.repository.finishRun = originalFinishRun;
+    const staleRun = fixture.repository.listRuns(fixture.item.id)[0]!;
+    const finalPath = join(fixture.runtimeDirectory, "runs", staleRun.id, "final.txt");
+    chmodSync(finalPath, 0o600);
+    writeFileSync(finalPath, "tampered completed output");
+    chmodSync(finalPath, 0o400);
+    fixture.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", staleRun.id);
+
+    await new Worker(fixture.repository, {
+      adapters: [adapter],
+      runtimeDirectory: fixture.runtimeDirectory,
+      article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes: 160_000 },
+      recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("failed");
+    expect(fixture.repository.listRuns(fixture.item.id)[0]?.errorSummary).toBe(
+      "Recovered Article output checkpoint bytes or hash do not match",
+    );
+    expect(adapter.calls).toBe(2);
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+  });
+
+  it("fails closed for a legacy Article output checkpoint without byte and hash metadata", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "The target scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 },
+    ]);
+    await workerFor(fixture, adapter).tick();
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "captured article");
+    const originalRecordRunEvent = fixture.repository.recordRunEvent.bind(fixture.repository);
+    const originalFinishRun = fixture.repository.finishRun.bind(fixture.repository);
+    fixture.repository.recordRunEvent = (runId, attemptToken, type, data, now) => {
+      if (type === "article.manifest_validated") throw new Error("simulated manifest crash");
+      return originalRecordRunEvent(runId, attemptToken, type, data, now);
+    };
+    fixture.repository.finishRun = () => {
+      throw new Error("simulated worker exit");
+    };
+    await expect(workerFor(fixture, adapter).tick()).rejects.toThrow("simulated worker exit");
+    fixture.repository.recordRunEvent = originalRecordRunEvent;
+    fixture.repository.finishRun = originalFinishRun;
+    const staleRun = fixture.repository.listRuns(fixture.item.id)[0]!;
+    const rawArtifact = fixture.repository.listArtifacts(fixture.item.id)
+      .find(({ kind }) => kind === "agent.final_text")!;
+    fixture.database.prepare("UPDATE artifacts SET metadata_json = ? WHERE id = ?").run(
+      JSON.stringify({ label: "Raw provider output", media_type: "text/plain" }),
+      rawArtifact.id,
+    );
+    fixture.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", staleRun.id);
+
+    await new Worker(fixture.repository, {
+      adapters: [adapter],
+      runtimeDirectory: fixture.runtimeDirectory,
+      article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes: 160_000 },
+      recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("failed");
+    expect(fixture.repository.listRuns(fixture.item.id)[0]?.errorSummary).toBe(
+      "Recovered Article output checkpoint metadata is invalid",
+    );
+    expect(adapter.calls).toBe(2);
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+  });
+
+  it("fences recovered Article publication when its attempt token changes at a reused checkpoint", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "The target scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0 },
+    ]);
+    await workerFor(fixture, adapter).tick();
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "captured article");
+    const originalFinishRun = fixture.repository.finishRun.bind(fixture.repository);
+    fixture.repository.finishRun = () => {
+      throw new Error("simulated post-publication exit");
+    };
+    await expect(workerFor(fixture, adapter).tick()).rejects.toThrow(
+      "simulated post-publication exit",
+    );
+    fixture.repository.finishRun = originalFinishRun;
+    const staleRun = fixture.repository.listRuns(fixture.item.id)[0]!;
+    rmSync(join(fixture.wikiRoot, SOURCE_PATH));
+    writeFileSync(join(fixture.wikiRoot, "index.md"), ORIGINAL_INDEX);
+    rmSync(join(fixture.wikiRoot, "log.md"));
+    fixture.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", staleRun.id);
+    const originalAssertRunAttemptActive = fixture.repository.assertRunAttemptActive
+      .bind(fixture.repository);
+    let activeChecks = 0;
+    let tokenTakenOver = false;
+    fixture.repository.assertRunAttemptActive = (runId, attemptToken, now) => {
+      activeChecks += 1;
+      const run = originalAssertRunAttemptActive(runId, attemptToken, now);
+      if (activeChecks === 4) {
+        tokenTakenOver = true;
+        fixture.database.prepare(`
+          UPDATE runs SET attempt_token = ?, lease_expires_at = ? WHERE id = ?
+        `).run(crypto.randomUUID(), "2099-01-01T00:00:00.000Z", staleRun.id);
+      }
+      return run;
+    };
+
+    await new Worker(fixture.repository, {
+      adapters: [adapter],
+      runtimeDirectory: fixture.runtimeDirectory,
+      article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes: 160_000 },
+      recoverProcess: async () => "not_running",
+    }).tick();
+    fixture.repository.assertRunAttemptActive = originalAssertRunAttemptActive;
+
+    expect(tokenTakenOver).toBe(true);
+    expect(activeChecks).toBe(5);
+    expect(adapter.calls).toBe(2);
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+    expect(readFileSync(join(fixture.wikiRoot, "index.md"), "utf8")).toBe(ORIGINAL_INDEX);
+    expect(existsSync(join(fixture.wikiRoot, "log.md"))).toBe(false);
+
+    fixture.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", staleRun.id);
+    await new Worker(fixture.repository, {
+      adapters: [adapter],
+      runtimeDirectory: fixture.runtimeDirectory,
+      article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes: 160_000 },
+      recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.listRuns(fixture.item.id)).toEqual([
+      expect.objectContaining({ id: staleRun.id, attemptNumber: 1, status: "completed" }),
+    ]);
+    expect(adapter.calls).toBe(2);
+    expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
+    expect(readFileSync(join(fixture.wikiRoot, "index.md"), "utf8")).toBe(UPDATED_INDEX);
+    expect(readFileSync(join(fixture.wikiRoot, "log.md"), "utf8")).toContain(
+      `agentos-source:${SOURCE_EVENT_ID}`,
+    );
+  });
+
   it("cancels an Article run while it is parked for input", async () => {
     const fixture = createFixture();
     const worker = workerFor(fixture, new StubAdapter([{
@@ -592,6 +772,12 @@ describe("article workflow orchestration", () => {
     ]);
     for (const artifact of artifacts) expect(statSync(artifact.path).mode & 0o777).toBe(0o400);
     expect(readFileSync(artifacts[1]!.path, "utf8")).toContain(ARTICLE_MANIFEST_START);
+    expect(artifacts[1]!.metadata).toMatchObject({
+      result_status: "completed",
+      exit_code: 0,
+      sha256: sha256(manifestOutput()),
+      bytes: Buffer.byteLength(manifestOutput(), "utf8"),
+    });
     expect(JSON.parse(readFileSync(artifacts[2]!.path, "utf8"))).toMatchObject({
       source_event_id: SOURCE_EVENT_ID,
       summary: "Agent harnesses at Anthropic",

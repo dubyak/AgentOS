@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -264,9 +265,27 @@ function recoveredArticleResult(
     }
     const metadata = jsonRecord(artifacts[0]!.metadata);
     const exitCode = metadata?.exit_code;
+    const expectedBytes = metadata?.bytes;
+    const expectedHash = metadata?.sha256;
+    if (
+      typeof expectedBytes !== "number"
+      || !Number.isSafeInteger(expectedBytes)
+      || expectedBytes < 0
+      || typeof expectedHash !== "string"
+      || !/^[0-9a-f]{64}$/.test(expectedHash)
+    ) {
+      throw new Error("Recovered Article output checkpoint metadata is invalid");
+    }
+    const content = readFileSync(descriptor);
+    if (
+      content.byteLength !== expectedBytes
+      || createHash("sha256").update(content).digest("hex") !== expectedHash
+    ) {
+      throw new Error("Recovered Article output checkpoint bytes or hash do not match");
+    }
     return {
       status: "completed",
-      output: readFileSync(descriptor, "utf8"),
+      output: content.toString("utf8"),
       artifacts: [],
       ...(typeof exitCode === "number" && Number.isInteger(exitCode) ? { exitCode } : {}),
     };
@@ -615,6 +634,9 @@ export class Worker {
     const idempotentArticleRecovery = options.recovered
       && claim.workItem.workflow === "article";
     const recorder = {
+      assertActive: () => {
+        this.repository.assertRunAttemptActive(claim.run.id, claim.run.attemptToken);
+      },
       event: (type: string, data: unknown) => {
         if (idempotentArticleRecovery) {
           const sanitized = this.repository.sanitizeForPersistence(data);
@@ -628,7 +650,10 @@ export class Worker {
               ? withoutOutcome(event.data)
               : event.data) === JSON.stringify(candidate)
           ));
-          if (existing) return;
+          if (existing) {
+            this.repository.assertRunAttemptActive(claim.run.id, claim.run.attemptToken);
+            return;
+          }
         }
         this.repository.recordRunEvent(claim.run.id, claim.run.attemptToken, type, data);
       },
@@ -656,6 +681,7 @@ export class Worker {
             if (JSON.stringify(actualMetadata) !== JSON.stringify(expectedMetadata)) {
               throw new Error("Recovered Article artifact checkpoint metadata does not match");
             }
+            this.repository.assertRunAttemptActive(claim.run.id, claim.run.attemptToken);
             return existing;
           }
         }
