@@ -316,6 +316,12 @@ describe("operational Kanban browser", () => {
 
     await page.locator(`.history-item[data-id="${completedItemId}"]`).click();
     await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Completed browser work");
+    expect(await page.locator(".execution-stage").allTextContents()).toEqual([
+      "Prepare",
+      "Execute",
+      "Review",
+    ]);
+    expect(await page.locator('.execution-stage[data-status="complete"]').count()).toBe(3);
     await expect(page.locator(".detail-actions button").count()).resolves.toBe(0);
     await expect(page.locator(".detail-actions").textContent()).resolves.toContain("No actions are valid in this state.");
 

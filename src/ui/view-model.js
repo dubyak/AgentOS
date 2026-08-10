@@ -113,7 +113,47 @@ export function queueItems(items, eventsByItem, filter = "attention", nowMs = Da
     .map((item) => cardViewModel(item, eventsByItem.get(item.id) ?? [], nowMs));
 }
 
+const PERSISTED_RAIL_STATUS = {
+  passed: "complete",
+  skipped: "complete",
+  running: "current",
+  retrying: "current",
+  waiting_for_human: "current",
+  failed: "failed",
+  cancelled: "failed",
+  pending: "upcoming",
+};
+
+function stageLabel(stageKey) {
+  const words = stageKey.replaceAll("_", " ");
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
+
+function persistedExecutionRail(detail) {
+  const runs = Array.isArray(detail.runs) ? detail.runs : [];
+  const run = [...runs].reverse().find((entry) => Array.isArray(entry.stages) && entry.stages.length > 0);
+  if (!run) return undefined;
+  const stages = run.stages
+    .filter((stage) => (
+      stage
+      && typeof stage.stageKey === "string"
+      && stage.stageKey.trim() !== ""
+      && Number.isInteger(stage.position)
+      && stage.position >= 0
+      && Object.hasOwn(PERSISTED_RAIL_STATUS, stage.status)
+    ))
+    .sort((left, right) => left.position - right.position)
+    .map((stage) => ({
+      id: stage.stageKey,
+      label: stageLabel(stage.stageKey),
+      status: PERSISTED_RAIL_STATUS[stage.status],
+    }));
+  return stages.length > 0 ? stages : undefined;
+}
+
 export function executionRailViewModel(detail, events) {
+  const persisted = persistedExecutionRail(detail);
+  if (persisted) return persisted;
   const eventTypes = new Set(events.map((event) => event.type));
   const ran = eventTypes.has("run.claimed") || detail.state === "running";
   const reviewRequested = eventTypes.has("review.requested") || detail.state === "needs_review";

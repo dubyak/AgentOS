@@ -118,6 +118,54 @@ describe("Kanban UI view models", () => {
     ]);
   });
 
+  it("renders the latest persisted run stages in position order", () => {
+    expect(viewModels.executionRailViewModel({
+      ...detail,
+      runs: [
+        detail.runs[0],
+        {
+          ...detail.runs[0],
+          id: "run-2",
+          attemptNumber: 2,
+          stages: [
+            { stageKey: "review", position: 2, status: "pending" },
+            { stageKey: "prepare", position: 0, status: "passed" },
+            { stageKey: "execute", position: 1, status: "retrying" },
+          ],
+        },
+      ],
+    }, [])).toEqual([
+      { id: "prepare", label: "Prepare", status: "complete" },
+      { id: "execute", label: "Execute", status: "current" },
+      { id: "review", label: "Review", status: "upcoming" },
+    ]);
+  });
+
+  it.each([
+    ["passed", "complete"],
+    ["skipped", "complete"],
+    ["running", "current"],
+    ["retrying", "current"],
+    ["waiting_for_human", "current"],
+    ["failed", "failed"],
+    ["cancelled", "failed"],
+    ["pending", "upcoming"],
+  ] as const)("maps persisted %s stages to %s", (persistedStatus, railStatus) => {
+    const stagedDetail = {
+      ...detail,
+      runs: [{
+        ...detail.runs[0],
+        stages: [{ stageKey: "meeting_followup", position: 0, status: persistedStatus }],
+      }],
+    };
+
+    expect(viewModels.executionRailViewModel(stagedDetail, [])).toEqual([{
+      id: "meeting_followup",
+      label: "Meeting followup",
+      status: railStatus,
+    }]);
+  });
+
   it("renders persisted output, review payload/status, and artifact data", () => {
     const view = detailViewModel(detail);
 
