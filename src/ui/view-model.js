@@ -222,6 +222,16 @@ export function detailViewModel(detail) {
     }
     : undefined;
   const actions = [...(STATE_ACTIONS[detail.state] ?? [])];
+  if (
+    !pendingInput
+    && detail.state === "needs_review"
+    && reviews.some((review) => (
+      review.status === "pending"
+      && (review.action === "agent.plan" || review.action === "agent.output")
+    ))
+  ) {
+    actions.push({ kind: "cancel", state: "cancelled", label: "Cancel run" });
+  }
   if (pendingInput) {
     actions.push(
       {

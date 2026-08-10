@@ -333,6 +333,7 @@ export async function registerApiRoutes(
     const artifact = options.repository.getArtifact(request.params.id);
     if (!artifact?.runId) return reply.code(404).send({ error: "Artifact not found" });
     try {
+      if (artifact.kind === "agent.plan") options.repository.verifyPlanArtifact(artifact.id);
       const runsRoot = resolve(options.runtimeDirectory, "runs");
       const runDirectory = resolve(runsRoot, artifact.runId);
       if (dirname(runDirectory) !== runsRoot) throw new Error("Invalid run directory");
@@ -395,13 +396,13 @@ export async function registerApiRoutes(
     async (request) => {
       const item = options.repository.getWorkItem(request.params.id);
       if (!item) throw new Error(`Work item not found: ${request.params.id}`);
-      if (item.state !== "running") {
-        return options.repository.transition(item.id, "cancelled");
+      if (await options.worker?.cancel(item.id)) {
+        return options.repository.getWorkItem(item.id);
       }
-      if (!(await options.worker?.cancel(item.id))) {
+      if (item.state === "running") {
         throw new Error("Running work item is not owned by this worker");
       }
-      return options.repository.getWorkItem(item.id);
+      return options.repository.transition(item.id, "cancelled");
     },
   );
 

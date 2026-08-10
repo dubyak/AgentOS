@@ -157,4 +157,13 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`);
       approvedPlan: "🧪".repeat(40_000),
     })).toThrow("Execution context exceeds 160000 bytes");
   });
+
+  it("enforces the execution limit after adding planned input continuation context", () => {
+    expect(() => buildExecutionPrompt({
+      workItem: workItem(),
+      role: "executor",
+      approvedPlan: "p".repeat(70_000),
+      continuationContext: "c".repeat(100_000),
+    })).toThrow("Execution context exceeds 160000 bytes");
+  });
 });

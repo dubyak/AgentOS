@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,10 +134,15 @@ function recordPlanArtifact(
   round: number,
   plan = `# Plan ${round}\n\nExecute safely.`,
 ) {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-plan-artifact-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, `plan-${round}.md`);
+  writeFileSync(path, plan, { encoding: "utf8", mode: 0o600 });
+  chmodSync(path, 0o400);
   const artifactHash = createHash("sha256").update(plan, "utf8").digest("hex");
   const artifact = repository.recordRunArtifact(runId, attemptToken, {
     kind: "agent.plan",
-    path: `/tmp/plan-${round}.md`,
+    path,
     metadata: {
       label: `Plan ${round}`,
       media_type: "text/markdown",
@@ -1478,6 +1483,85 @@ describe("AgentRepository", () => {
     ]);
     expect(repository.claimPlanContinuation()).toBeUndefined();
   });
+
+  it("rejects plan-only approval when the reviewed physical plan bytes changed", () => {
+    const repository = createRepository();
+    const { item, claim } = claimPlanningRun(repository, "plan-only-tampered", "plan_only");
+    const { artifact, artifactHash } = recordPlanArtifact(
+      repository,
+      claim.run.id,
+      claim.run.attemptToken,
+      1,
+    );
+    const { review } = repository.pauseRunForPlanReview(
+      claim.run.id,
+      claim.run.attemptToken,
+      { artifactId: artifact.id, artifactHash },
+    );
+    chmodSync(artifact.path, 0o600);
+    writeFileSync(artifact.path, "# Replaced plan\n\nUnsafe bytes.", "utf8");
+    chmodSync(artifact.path, 0o400);
+
+    expect(() => repository.approvePlanReview(review.id, review.payloadHash, "will"))
+      .toThrow("Plan artifact bytes do not match metadata");
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repository.getReview(review.id)?.status).toBe("pending");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      status: "running",
+      leaseExpiresAt: undefined,
+    });
+  });
+
+  it.each(["approval", "revision"] as const)(
+    "cancels a lease-free plan continuation after %s without orphaning its run",
+    (decision) => {
+      const repository = createRepository();
+      const { item, claim } = claimPlanningRun(repository, `cancel-plan-${decision}`);
+      const { artifact, artifactHash } = recordPlanArtifact(
+        repository,
+        claim.run.id,
+        claim.run.attemptToken,
+        1,
+      );
+      const { review } = repository.pauseRunForPlanReview(
+        claim.run.id,
+        claim.run.attemptToken,
+        { artifactId: artifact.id, artifactHash },
+      );
+      if (decision === "approval") {
+        repository.approvePlanReview(review.id, review.payloadHash);
+      } else {
+        repository.requestPlanRevision(review.id, review.payloadHash, "Add rollback steps.");
+      }
+
+      expect(() => repository.transition(item.id, "cancelled"))
+        .toThrow("Active run must be cancelled through requestCancellation");
+      expect(repository.requestCancellation(item.id)).toBe(true);
+      expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
+      expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({
+        id: claim.run.id,
+        status: "cancelled",
+        leaseExpiresAt: undefined,
+        errorSummary: "Cancellation requested",
+      })]);
+      expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+        stageKey,
+        status,
+      }))).toEqual(decision === "approval" ? [
+        { stageKey: "prepare", status: "passed" },
+        { stageKey: "plan", status: "passed" },
+        { stageKey: "plan_review", status: "passed" },
+        { stageKey: "execute", status: "cancelled" },
+        { stageKey: "review", status: "skipped" },
+      ] : [
+        { stageKey: "prepare", status: "passed" },
+        { stageKey: "plan", status: "cancelled" },
+        { stageKey: "plan_review", status: "skipped" },
+        { stageKey: "execute", status: "skipped" },
+        { stageKey: "review", status: "skipped" },
+      ]);
+    },
+  );
 
   it("records notes on immutable plan revisions and makes the same attempt claimable", () => {
     const repository = createRepository();

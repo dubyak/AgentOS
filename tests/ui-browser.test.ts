@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -257,10 +257,15 @@ describe("operational Kanban browser", () => {
     repository.transitionRunStage(planRun.run.id, planRun.run.attemptToken, "prepare", "passed");
     repository.transitionRunStage(planRun.run.id, planRun.run.attemptToken, "plan", "running");
     const planContent = "# Release plan\n\n1. Add rollback steps.";
+    const planDirectory = join(directory, "runs", planRun.run.id, "plans", "round-1");
+    mkdirSync(planDirectory, { recursive: true, mode: 0o700 });
+    const planPath = join(planDirectory, "plan.md");
+    writeFileSync(planPath, planContent, { encoding: "utf8", mode: 0o600 });
+    chmodSync(planPath, 0o400);
     const planHash = createHash("sha256").update(planContent, "utf8").digest("hex");
     const planArtifact = repository.recordRunArtifact(planRun.run.id, planRun.run.attemptToken, {
       kind: "agent.plan",
-      path: "/tmp/browser-plan.md",
+      path: planPath,
       metadata: {
         label: "Release plan",
         media_type: "text/markdown",
@@ -370,6 +375,7 @@ describe("operational Kanban browser", () => {
     await popup.waitForFunction(() => document.body.textContent?.includes("# Browser artifact opened"));
     await popup.close();
     expect(await page.locator(".detail-actions button").allTextContents()).toEqual([
+      "Cancel run",
       "Approve agent.output",
       "Reject",
     ]);
@@ -640,6 +646,7 @@ describe("operational Kanban browser", () => {
     await expect(page.getByRole("heading", { name: "Plan artifacts" }).count()).resolves.toBe(1);
     await expect(page.locator(".review-payload").textContent()).resolves.toContain('"artifact_id"');
     expect(await page.locator(".detail-actions button").allTextContents()).toEqual([
+      "Cancel run",
       "Approve plan",
       "Request changes",
     ]);

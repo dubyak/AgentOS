@@ -21,6 +21,7 @@ import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.
 import { Worker } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
+import { decideSideEffect } from "../src/core/side-effect-policy.js";
 import { GENERAL_WORKFLOW_V1, GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
 const cleanups: Array<() => void> = [];
@@ -263,12 +264,14 @@ describe("Worker", () => {
     expect(adapter.prompts[1]).toContain("## Approved plan\n# Approved worker plan");
   });
 
-  it("uses YOLO for direct execution and completion without planning or output review", async () => {
+  it("uses YOLO for direct execution without bypassing a protected-action review", async () => {
     const { repo, directory } = createStore();
     const item = enqueueMode(repo, "plan", true);
-    const protectedPayload = { project: "WKBRD", summary: "Protected action" };
+    const protectedAction = { kind: "github.push", project: "AgentOS", workflow: "general" as const };
+    const protectedPayload = { repository: "AgentOS", branch: "main", commit: "abc123" };
+    expect(decideSideEffect(protectedAction)).toEqual({ approval: "review" });
     const protectedReview = repo.createReview(item.id, {
-      action: "jira.create",
+      action: protectedAction.kind,
       payload: protectedPayload,
       payloadHash: repo.reviewPayloadHash(protectedPayload),
     });
@@ -281,7 +284,7 @@ describe("Worker", () => {
 
     expect(adapter.prompts).toHaveLength(1);
     expect(adapter.prompts[0]).not.toContain("planning invocation");
-    expect(repo.getWorkItem(item.id)?.state).toBe("completed");
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
     expect(repo.listReviews(item.id)).toEqual([protectedReview]);
     expect(repo.getReview(protectedReview.id)?.status).toBe("pending");
     expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).toEqual(["agent.final_text"]);

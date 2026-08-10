@@ -299,6 +299,7 @@ describe("Kanban UI view models", () => {
       planArtifacts: [{ id: "artifact-1", label: "Launch draft" }],
     });
     expect(plan.actions).toEqual([
+      { kind: "cancel", state: "cancelled", label: "Cancel run" },
       {
         kind: "review",
         decision: "approve",

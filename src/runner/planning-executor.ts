@@ -1,18 +1,15 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
-  closeSync,
-  constants,
-  fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
-  readFileSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import {
+  readPhysicalPlanFile,
+  readVerifiedPlanFile,
   RunAttemptNotActiveError,
   type AgentRepository,
   type ArtifactRecord,
@@ -220,36 +217,8 @@ function readVerifiedPlan(
   const expectedPath = planPath(runDirectory, round);
   if (resolve(artifact.path) !== expectedPath) throw new Error("Plan artifact path is invalid");
   const metadata = parsePlanMetadata(artifact, claim, round);
-  const content = readPhysicalPlan(expectedPath);
-  if (content.byteLength !== metadata.bytes) {
-    throw new Error("Plan artifact bytes do not match metadata");
-  }
-  if (createHash("sha256").update(content).digest("hex") !== metadata.sha256) {
-    throw new Error("Plan artifact hash does not match metadata");
-  }
+  const content = readVerifiedPlanFile(expectedPath, metadata.bytes, metadata.sha256);
   return content.toString("utf8");
-}
-
-function readPhysicalPlan(path: string): Buffer {
-  let descriptor: number | undefined;
-  try {
-    const pathStatus = lstatSync(path);
-    if (
-      pathStatus.isSymbolicLink()
-      || !pathStatus.isFile()
-      || (pathStatus.mode & 0o777) !== 0o400
-    ) {
-      throw new Error("Plan artifact is not a read-only physical file");
-    }
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const status = fstatSync(descriptor);
-    if (!status.isFile() || (status.mode & 0o777) !== 0o400) {
-      throw new Error("Plan artifact is not a read-only physical file");
-    }
-    return readFileSync(descriptor);
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-  }
 }
 
 function persistPlan(
@@ -324,10 +293,10 @@ function plannedExecutionPrompt(
     workItem: safeWorkItem(repository, claim.workItem),
     role: role(policy.policy.roles.executor.selectors),
     approvedPlan: plan,
+    continuationContext: continuation?.inputGateId === undefined
+      ? undefined
+      : directPrompt(repository, claim, continuation),
   });
-  if (continuation?.inputGateId !== undefined) {
-    prompt += `\n## Continuation context\n${directPrompt(repository, claim, continuation)}`;
-  }
   return prompt;
 }
 
@@ -376,7 +345,7 @@ export function recoverPlanningCheckpoint(
     const path = planPath(runDirectory, round);
     let content: Buffer;
     try {
-      content = readPhysicalPlan(path);
+      content = readPhysicalPlanFile(path);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw error;

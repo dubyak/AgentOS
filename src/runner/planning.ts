@@ -35,6 +35,7 @@ export interface ExecutionPromptInput {
   readonly workItem: WorkItem;
   readonly role: string;
   readonly approvedPlan: string;
+  readonly continuationContext?: string;
   readonly sensitiveValues?: readonly string[];
 }
 
@@ -152,5 +153,8 @@ export function buildExecutionPrompt(input: ExecutionPromptInput): string {
     "## Required result envelope",
     STANDARD_RESULT_ENVELOPE,
   ];
+  if (redactedInput.continuationContext !== undefined) {
+    lines.push("## Continuation context", redactedInput.continuationContext);
+  }
   return assertContextSize(lines.join("\n"), "Execution");
 }

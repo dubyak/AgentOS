@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,6 +25,7 @@ function createClaim(
   repository: AgentRepository;
   claim: ClaimedRun;
   database: ReturnType<typeof openDatabase>;
+  directory: string;
 } {
   const directory = mkdtempSync(join(tmpdir(), "agentos-stage-executor-"));
   const database = openDatabase(join(directory, "agentos.sqlite"));
@@ -46,7 +47,7 @@ function createClaim(
   repository.transition(item.id, "ready");
   const claim = repository.claimNext({ engine: "fake" });
   if (!claim) throw new Error("Expected a claimed run");
-  return { repository, claim, database };
+  return { repository, claim, database, directory };
 }
 
 function pauseAndClaimContinuation(repository: AgentRepository, claim: ClaimedRun) {
@@ -147,15 +148,18 @@ describe("executeGeneralStages", () => {
   });
 
   it("starts execution after an approved plan without repeating passed stages", async () => {
-    const { repository, claim } = createClaim([], "general", "plan");
+    const { repository, claim, directory } = createClaim([], "general", "plan");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
     const plan = "# Approved plan";
     const hash = createHash("sha256").update(plan).digest("hex");
+    const path = join(directory, "approved-plan.md");
+    writeFileSync(path, plan, { encoding: "utf8", mode: 0o600 });
+    chmodSync(path, 0o400);
     const artifact = repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
       kind: "agent.plan",
-      path: "/tmp/approved-plan.md",
+      path,
       metadata: { sha256: hash, bytes: Buffer.byteLength(plan) },
     });
     const paused = repository.pauseRunForPlanReview(claim.run.id, claim.run.attemptToken, {

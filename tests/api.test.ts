@@ -1,5 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,27 +27,36 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-function createApi(options: { now?: () => number } = {}) {
+function createApi(options: { now?: () => number; worker?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "agentos-api-"));
   const database = openDatabase(join(directory, "agentos.sqlite"));
   const repository = new AgentRepository(database);
+  const worker = options.worker
+    ? new Worker(repository, { runtimeDirectory: directory })
+    : undefined;
   const server = buildServer({
     repository,
     runtimeDirectory: directory,
     secret: "install-secret",
     csrfToken: "csrf-token",
     now: options.now,
+    worker,
     allowedOrigins: ["http://127.0.0.1:4310"],
   });
   cleanups.push(async () => {
+    await worker?.stop();
     await server.close();
     database.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  return { database, repository, server, directory };
+  return { database, repository, server, directory, worker };
 }
 
-function createPendingPlanReview(repository: AgentRepository, sourceEventId: string) {
+function createPendingPlanReview(
+  repository: AgentRepository,
+  runtimeDirectory: string,
+  sourceEventId: string,
+) {
   const item = repository.ingest({
     ...envelope,
     source_event_id: sourceEventId,
@@ -61,10 +70,15 @@ function createPendingPlanReview(repository: AgentRepository, sourceEventId: str
   repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
   repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
   const content = "# Launch plan\n\n1. Add rollback steps.";
+  const planDirectory = join(runtimeDirectory, "runs", claim.run.id, "plans", "round-1");
+  mkdirSync(planDirectory, { recursive: true, mode: 0o700 });
+  const path = join(planDirectory, "plan.md");
+  writeFileSync(path, content, { encoding: "utf8", mode: 0o600 });
+  chmodSync(path, 0o400);
   const artifactHash = createHash("sha256").update(content, "utf8").digest("hex");
   const artifact = repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
     kind: "agent.plan",
-    path: "/tmp/api-plan.md",
+    path,
     metadata: {
       label: "Launch plan",
       media_type: "text/markdown",
@@ -434,7 +448,7 @@ describe("local API", () => {
   });
 
   it("dispatches exact plan approvals and revisions through the specialized review API", async () => {
-    const { repository, server } = createApi();
+    const { repository, server, directory } = createApi();
     const created = await server.inject({
       method: "POST",
       url: "/api/work-items",
@@ -450,7 +464,7 @@ describe("local API", () => {
     expect(created.statusCode).toBe(201);
     expect(created.json()).toMatchObject({ mode: "plan", yolo: false });
 
-    const approvedPlan = createPendingPlanReview(repository, "api-plan-approve");
+    const approvedPlan = createPendingPlanReview(repository, directory, "api-plan-approve");
     const approved = await server.inject({
       method: "POST",
       url: `/api/reviews/${approvedPlan.review.id}/approve`,
@@ -461,7 +475,7 @@ describe("local API", () => {
     expect(approved.json()).toMatchObject({ id: approvedPlan.review.id, status: "approved" });
     expect(repository.getWorkItem(approvedPlan.item.id)?.state).toBe("ready");
 
-    const changedPlan = createPendingPlanReview(repository, "api-plan-revise");
+    const changedPlan = createPendingPlanReview(repository, directory, "api-plan-revise");
     const malformed = await server.inject({
       method: "POST",
       url: `/api/reviews/${changedPlan.review.id}/request-changes`,
@@ -531,6 +545,51 @@ describe("local API", () => {
         planArtifacts: [{ id: approvedPlan.artifact.id, kind: "agent.plan" }],
       },
     });
+  });
+
+  it.each(["pending", "approved"] as const)(
+    "cancels a %s plan gate through the workflow-aware API path",
+    async (phase) => {
+      const { repository, server, directory } = createApi({ worker: true });
+      const plan = createPendingPlanReview(repository, directory, `api-cancel-plan-${phase}`);
+      if (phase === "approved") {
+        repository.approvePlanReview(plan.review.id, plan.review.payloadHash);
+      }
+
+      const response = await server.inject({
+        method: "POST",
+        url: `/api/work-items/${plan.item.id}/cancel`,
+        headers: mutationHeaders,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json().state).toBe("cancelled");
+      expect(repository.getWorkItem(plan.item.id)?.state).toBe("cancelled");
+      expect(repository.listRuns(plan.item.id)[0]).toMatchObject({
+        id: plan.claim.run.id,
+        status: "cancelled",
+        leaseExpiresAt: undefined,
+      });
+      expect(repository.getReview(plan.review.id)?.status)
+        .toBe(phase === "pending" ? "rejected" : "approved");
+    },
+  );
+
+  it("refuses to serve plan bytes that no longer match reviewed metadata", async () => {
+    const { repository, server, directory } = createApi();
+    const plan = createPendingPlanReview(repository, directory, "api-tampered-plan");
+    chmodSync(plan.artifact.path, 0o600);
+    writeFileSync(plan.artifact.path, "# Replaced plan\n\nUnsafe bytes.", "utf8");
+    chmodSync(plan.artifact.path, 0o400);
+
+    const response = await server.inject({
+      method: "GET",
+      url: `/api/artifacts/${plan.artifact.id}`,
+      headers: readHeaders,
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({ error: "Artifact not found" });
   });
 
   it("returns a conflict instead of completing an undispatched external action", async () => {

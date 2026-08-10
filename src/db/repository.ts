@@ -1,4 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+} from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 
 import { z } from "zod";
@@ -51,6 +59,7 @@ const inputGateResponseSchema = z.strictObject({ response: z.string() });
 const artifactSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
 
 const planArtifactMetadataSchema = z.object({
+  bytes: z.number().int().nonnegative(),
   sha256: artifactSha256Schema,
 }).passthrough();
 
@@ -66,6 +75,43 @@ const frozenPlanLimitSchema = z.object({
     }).passthrough(),
   }).passthrough(),
 }).passthrough();
+
+export function readPhysicalPlanFile(path: string): Buffer {
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (
+      pathStatus.isSymbolicLink()
+      || !pathStatus.isFile()
+      || (pathStatus.mode & 0o777) !== 0o400
+    ) {
+      throw new Error("Plan artifact is not a read-only physical file");
+    }
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (!status.isFile() || (status.mode & 0o777) !== 0o400) {
+      throw new Error("Plan artifact is not a read-only physical file");
+    }
+    return readFileSync(descriptor);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+export function readVerifiedPlanFile(
+  path: string,
+  expectedBytes: number,
+  expectedHash: string,
+): Buffer {
+  const content = readPhysicalPlanFile(path);
+  if (content.byteLength !== expectedBytes) {
+    throw new Error("Plan artifact bytes do not match metadata");
+  }
+  if (createHash("sha256").update(content).digest("hex") !== expectedHash) {
+    throw new Error("Plan artifact hash does not match metadata");
+  }
+  return content;
+}
 
 export interface EventRecord {
   id: number;
@@ -1106,6 +1152,14 @@ export class AgentRepository {
       if (item.state === "needs_input" && this.hasPendingInputGate(id)) {
         throw new Error("Pending input gate must be resolved through an input decision");
       }
+      const activeRun = this.database.prepare(`
+        SELECT 1 AS present FROM runs
+        WHERE work_item_id = ? AND status IN ('claimed', 'running', 'cancelling')
+        LIMIT 1
+      `).get(id);
+      if (activeRun !== undefined) {
+        throw new Error("Active run must be cancelled through requestCancellation");
+      }
       assertTransition(item.state, to);
       const now = new Date().toISOString();
       this.database.prepare("UPDATE work_items SET state = ?, updated_at = ? WHERE id = ?").run(to, now, id);
@@ -1520,10 +1574,18 @@ export class AgentRepository {
           ORDER BY round DESC
           LIMIT 1
         `).get(run.id);
+        const stages = this.listRunStages(run.id);
+        const plan = stages.find(({ stageKey }) => stageKey === "plan");
+        const planReview = stages.find(({ stageKey }) => stageKey === "plan_review");
+        const awaitingPlanContinuation = run.resolvedMode !== undefined && (
+          (plan?.status === "retrying" && planReview?.status === "pending")
+          || (plan?.status === "passed" && planReview?.status === "passed")
+        );
+        const awaitingInputContinuation = newestInput !== undefined
+          && value(newestInput, "status") === "responded";
         if (
           item.state !== "ready"
-          || newestInput === undefined
-          || value(newestInput, "status") !== "responded"
+          || (!awaitingInputContinuation && !awaitingPlanContinuation)
         ) {
           return false;
         }
@@ -1543,7 +1605,9 @@ export class AgentRepository {
           .prepare("UPDATE work_items SET state = 'cancelled', updated_at = ? WHERE id = ?")
           .run(now, item.id);
         this.appendEvent(workItemId, run.id, "run.cancelled", {
-          reason: "input_continuation_cancelled",
+          reason: awaitingPlanContinuation
+            ? "plan_continuation_cancelled"
+            : "input_continuation_cancelled",
         }, now);
         this.appendEvent(workItemId, run.id, "work.transitioned", {
           from: item.state,
@@ -1591,7 +1655,7 @@ export class AgentRepository {
 
       const run = mapRun(row);
       const item = this.requireWorkItem(run.workItemId);
-      const effectiveResult: FinishRunInput = run.status === "cancelling"
+      let effectiveResult: FinishRunInput = run.status === "cancelling"
         ? {
             state: "cancelled",
             output: result.output,
@@ -1600,15 +1664,29 @@ export class AgentRepository {
           }
         : result;
       const staged = this.listRunStages(run.id).length > 0;
-      const yoloCompletion = staged
+      const pendingProtectedReview = this.database.prepare(`
+        SELECT 1 AS present FROM reviews
+        WHERE work_item_id = ? AND status = 'pending'
+          AND action NOT IN ('agent.plan', 'agent.output')
+        LIMIT 1
+      `).get(run.workItemId) !== undefined;
+      const protectedYoloReview = staged
         && run.yolo
         && (run.workflowId === "general" || run.workflowId === "coding")
-        && effectiveResult.state === "completed";
+        && effectiveResult.state === "completed"
+        && pendingProtectedReview;
+      if (protectedYoloReview) {
+        effectiveResult = { ...effectiveResult, state: "needs_review" };
+      }
+      const yoloSettlement = staged
+        && run.yolo
+        && (run.workflowId === "general" || run.workflowId === "coding")
+        && (effectiveResult.state === "completed" || protectedYoloReview);
       if (
         staged
         && (run.workflowId === "general" || run.workflowId === "coding")
         && effectiveResult.state === "completed"
-        && !yoloCompletion
+        && !yoloSettlement
       ) {
         throw new Error(
           run.workflowId === "general"
@@ -1616,7 +1694,12 @@ export class AgentRepository {
             : "Staged coding runs must complete through review approval",
         );
       }
-      if (staged && effectiveResult.state === "needs_review" && !effectiveResult.review) {
+      if (
+        staged
+        && effectiveResult.state === "needs_review"
+        && !effectiveResult.review
+        && !protectedYoloReview
+      ) {
         throw new Error("Staged needs_review finalization requires a run-bound review");
       }
       assertTransition(item.state, effectiveResult.state);
@@ -1633,7 +1716,7 @@ export class AgentRepository {
             ? "cancelled"
             : "failed";
 
-      if (yoloCompletion) {
+      if (yoloSettlement) {
         const stages = this.listRunStages(run.id);
         const prepare = stages.find(({ stageKey }) => stageKey === "prepare");
         const plan = stages.find(({ stageKey }) => stageKey === "plan");
@@ -2306,6 +2389,16 @@ export class AgentRepository {
     return row ? mapArtifact(row) : undefined;
   }
 
+  verifyPlanArtifact(id: string): ArtifactRecord {
+    const artifact = this.getArtifact(id);
+    if (!artifact) throw new Error(`Plan artifact not found: ${id}`);
+    if (artifact.kind !== "agent.plan") throw new Error("Artifact is not an agent plan");
+    const metadata = planArtifactMetadataSchema.safeParse(artifact.metadata);
+    if (!metadata.success) throw new Error("Plan artifact hash mismatch");
+    readVerifiedPlanFile(artifact.path, metadata.data.bytes, metadata.data.sha256);
+    return artifact;
+  }
+
   reviewPayloadHash(payload: unknown): string {
     const sanitized = z.json().parse(this.redact(payload));
     return this.hashPayload(JSON.stringify(sanitized));
@@ -2372,6 +2465,7 @@ export class AgentRepository {
         payload.artifact_sha256,
         item.id,
         run.id,
+        true,
       );
       if (item.state !== "needs_review" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
         throw new RunAttemptNotActiveError();
@@ -2478,6 +2572,7 @@ export class AgentRepository {
         payload.artifact_sha256,
         item.id,
         run.id,
+        true,
       );
       if (item.state !== "needs_review" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
         throw new RunAttemptNotActiveError();
@@ -2634,6 +2729,7 @@ export class AgentRepository {
           payload.artifact_sha256,
           item.id,
           run.id,
+          true,
         );
       }
       const stages = this.listRunStages(run.id);
@@ -2977,6 +3073,7 @@ export class AgentRepository {
     expectedHash: string,
     workItemId: string,
     runId: string,
+    verifyPhysical = false,
   ): ArtifactRecord {
     const artifact = this.getArtifact(artifactId);
     if (!artifact) throw new Error(`Plan artifact not found: ${artifactId}`);
@@ -2987,6 +3084,9 @@ export class AgentRepository {
     const metadata = planArtifactMetadataSchema.safeParse(artifact.metadata);
     if (!metadata.success || metadata.data.sha256 !== expectedHash) {
       throw new Error("Plan artifact hash mismatch");
+    }
+    if (verifyPhysical) {
+      readVerifiedPlanFile(artifact.path, metadata.data.bytes, metadata.data.sha256);
     }
     return artifact;
   }

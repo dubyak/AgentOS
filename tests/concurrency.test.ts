@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -324,13 +324,16 @@ describe("SQLite repository coordination", () => {
         "running",
       );
       const plan = "# Plan\n\nExecute safely.";
+      const planPath = join(directory, "plan.md");
+      writeFileSync(planPath, plan, { encoding: "utf8", mode: 0o600 });
+      chmodSync(planPath, 0o400);
       const artifactHash = createHash("sha256").update(plan, "utf8").digest("hex");
       const artifact = repository.recordRunArtifact(
         originalClaim.run.id,
         originalClaim.run.attemptToken,
         {
           kind: "agent.plan",
-          path: "/tmp/plan.md",
+          path: planPath,
           metadata: {
             sha256: artifactHash,
             bytes: Buffer.byteLength(plan, "utf8"),

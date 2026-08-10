@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { decideSideEffect } from "../src/core/side-effect-policy.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import type { AgentRequest, AgentResult } from "../src/runner/adapter.js";
@@ -400,11 +401,11 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
       mode: "plan" as const,
       yolo: true,
       results: [completed("YOLO output")],
-      state: "completed",
+      state: "needs_review",
       selectedMode: "plan",
       resolvedMode: "direct",
       reducedDeliberation: false,
-      actions: ["jira.create"],
+      actions: ["github.push"],
       stages: ["passed", "skipped", "skipped", "passed", "skipped"],
       promptCount: 1,
       protectedReview: true,
@@ -414,9 +415,16 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     let store = openStore(directory);
     const itemId = enqueue(store.repository, { mode: testCase.mode, yolo: testCase.yolo });
     if (testCase.protectedReview) {
-      const payload = { project: "WKBRD", summary: "Create protected work" };
+      const action = { kind: "github.push", project: "AgentOS", workflow: "general" as const };
+      const payload = { repository: "AgentOS", branch: "main", commit: "abc123" };
+      expect(decideSideEffect(action)).toEqual({ approval: "review" });
+      expect(() => store.repository.createReview(itemId, {
+        action: action.kind,
+        payload,
+        payloadHash: `sha256:${"0".repeat(64)}`,
+      })).toThrow("Review payload hash mismatch");
       store.repository.createReview(itemId, {
-        action: "jira.create",
+        action: action.kind,
         payload,
         payloadHash: store.repository.reviewPayloadHash(payload),
       });
@@ -444,7 +452,7 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     expect(stageStatuses(store.repository, run.id).map(({ status }) => status)).toEqual(testCase.stages);
     if (testCase.protectedReview) {
       expect(store.repository.listReviews(itemId)[0]).toMatchObject({
-        action: "jira.create",
+        action: "github.push",
         status: "pending",
       });
       expect(store.repository.listReviews(itemId).some(({ action }) => action === "agent.output"))
