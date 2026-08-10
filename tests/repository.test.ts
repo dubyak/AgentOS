@@ -8,7 +8,11 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../src/db/database.js";
-import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
+import {
+  AgentRepository,
+  RunAttemptNotActiveError,
+  type StagedRecoveryResult,
+} from "../src/db/repository.js";
 
 const slackEnvelope = {
   source: "slack",
@@ -889,6 +893,260 @@ describe("AgentRepository", () => {
       "not_running",
       finalizedAt,
     ).state).toBe("ready");
+  });
+
+  it("resumes the same staged run after its completed prefix", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-completed-prefix" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(stale.run, recoveredAt)!;
+
+    const result: StagedRecoveryResult = repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    );
+
+    expect(result.kind).toBe("resumed");
+    if (result.kind !== "resumed") return;
+    expect(result.claim.run).toMatchObject({
+      id: stale.run.id,
+      attemptNumber: 1,
+      attemptToken: recovery.recoveryToken,
+      status: "running",
+    });
+    expect(result.claim.workItem.state).toBe("running");
+    expect(repository.listRunStages(stale.run.id).map(({ stageKey, status }) => ({ stageKey, status }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "execute", status: "pending" },
+      { stageKey: "review", status: "pending" },
+    ]);
+    expect(repository.events(item.id).at(-1)).toMatchObject({
+      type: "run.resumed",
+      data: { attempt: 1, stage_key: "execute", process_recovery: "not_running" },
+    });
+  });
+
+  it("retries an interrupted staged run when its stage budget remains", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-running-stage" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "execute", "running", {}, claimedAt);
+    const identity = {
+      pid: 4242,
+      processGroupId: 4242,
+      startedAt: "2026-08-04T12:00:00.100Z",
+      ownershipToken: "55555555-5555-4555-8555-555555555555",
+    };
+    repository.recordProcessIdentity(stale.run.id, stale.run.attemptToken, identity, claimedAt);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(repository.listStaleRuns(recoveredAt)[0]!, recoveredAt)!;
+
+    const result = repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "terminated",
+      recoveredAt,
+      identity,
+    );
+
+    expect(result.kind).toBe("resumed");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      processId: undefined,
+      processGroupId: undefined,
+      processStartedAt: undefined,
+      processOwnershipToken: undefined,
+    });
+    expect(repository.listRunStages(stale.run.id).map(({ status, attemptCount }) => ({ status, attemptCount }))).toEqual([
+      { status: "passed", attemptCount: 1 },
+      { status: "retrying", attemptCount: 1 },
+      { status: "pending", attemptCount: 0 },
+    ]);
+  });
+
+  it("exhausts an interrupted staged run at its exact stage budget", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "exhaust-running-stage" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "execute", "running", {}, claimedAt);
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "execute", "failed", {}, claimedAt);
+    database.prepare("UPDATE run_stages SET status = 'retrying' WHERE run_id = ? AND stage_key = 'execute'")
+      .run(stale.run.id);
+    repository.transitionRunStage(stale.run.id, stale.run.attemptToken, "execute", "running", {}, claimedAt);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(stale.run, recoveredAt)!;
+
+    const result = repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    );
+
+    expect(result.kind).toBe("exhausted");
+    if (result.kind !== "exhausted") return;
+    expect(result.workItem.state).toBe("failed");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      id: stale.run.id,
+      status: "failed",
+      attemptToken: recovery.recoveryToken,
+    });
+    expect(repository.listRunStages(stale.run.id).map(({ stageKey, status }) => ({ stageKey, status }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "execute", status: "failed" },
+      { stageKey: "review", status: "skipped" },
+    ]);
+  });
+
+  it("keeps the pre-recovery attempt fenced after resuming the run", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-token-fence" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(stale.run, recoveredAt, 1_000_000_000_000)!;
+    const result = repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    );
+    expect(result.kind).toBe("resumed");
+
+    expect(repository.heartbeat(stale.run.id, stale.run.attemptToken, 30_000, recoveredAt)).toBe(false);
+    expect(() => repository.transitionRunStage(
+      stale.run.id,
+      stale.run.attemptToken,
+      "prepare",
+      "running",
+      {},
+      recoveredAt,
+    )).toThrow(RunAttemptNotActiveError);
+    expect(() => repository.finishRun(stale.run.id, stale.run.attemptToken, {
+      state: "failed",
+    })).toThrow(RunAttemptNotActiveError);
+  });
+
+  it("rejects staged resume when process recovery is not verified", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-unverified" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(stale.run, recoveredAt)!;
+
+    expect(() => repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "unverified",
+      recoveredAt,
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listRuns(item.id)[0]?.status).toBe("claimed");
+  });
+
+  it("rejects staged resume for mismatched process identity", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-identity-mismatch" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    const identity = {
+      pid: 4242,
+      processGroupId: 4242,
+      startedAt: "2026-08-04T12:00:00.100Z",
+      ownershipToken: "55555555-5555-4555-8555-555555555555",
+    };
+    repository.recordProcessIdentity(stale.run.id, stale.run.attemptToken, identity, claimedAt);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(repository.listStaleRuns(recoveredAt)[0]!, recoveredAt)!;
+
+    expect(() => repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "terminated",
+      recoveredAt,
+      { ...identity, ownershipToken: "66666666-6666-4666-8666-666666666666" },
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      processId: identity.pid,
+      processOwnershipToken: identity.ownershipToken,
+    });
+  });
+
+  it("rejects staged resume while cancellation owns the run", () => {
+    const repository = createRepository();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-cancelling" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    expect(repository.requestCancellation(item.id)).toBe(true);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(repository.listStaleRuns(recoveredAt)[0]!, recoveredAt)!;
+
+    expect(() => repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listRuns(item.id)[0]?.status).toBe("cancelling");
+  });
+
+  it("rejects staged resume for an unknown workflow version", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-unknown-version" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    database.prepare("UPDATE runs SET workflow_version = '9.9.9' WHERE id = ?").run(stale.run.id);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(repository.listStaleRuns(recoveredAt)[0]!, recoveredAt)!;
+
+    expect(() => repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    )).toThrow("Unknown workflow definition: general@9.9.9");
+    expect(repository.listRuns(item.id)[0]?.status).toBe("claimed");
+  });
+
+  it("rejects staged resume when persisted stage identity differs from the workflow", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "resume-stage-mismatch" });
+    repository.transition(item.id, "ready");
+    const claimedAt = new Date("2026-08-04T12:00:00.000Z");
+    const stale = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    database.prepare(`
+      UPDATE run_stages SET stage_key = 'unexpected'
+      WHERE run_id = ? AND stage_key = 'execute'
+    `).run(stale.run.id);
+    const recoveredAt = new Date("2026-08-04T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(stale.run, recoveredAt)!;
+
+    expect(() => repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    )).toThrow("Persisted stages do not match workflow definition: general@1.1.0");
+    expect(repository.listRuns(item.id)[0]?.status).toBe("claimed");
   });
 
   it("does not claim a stale snapshot after a queued heartbeat renews on a second connection", async () => {

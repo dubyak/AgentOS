@@ -124,6 +124,10 @@ export interface StaleRunRecoveryClaim {
   recoveryToken: string;
 }
 
+export type StagedRecoveryResult =
+  | { kind: "resumed"; claim: ClaimedRun }
+  | { kind: "exhausted"; workItem: WorkItem };
+
 export interface FinishRunInput {
   state: "needs_review" | "blocked" | "failed" | "cancelled" | "completed";
   output?: string;
@@ -1006,34 +1010,8 @@ export class AgentRepository {
     expectedIdentity?: PersistedProcessIdentity,
   ): WorkItem {
     return transaction(this.database, () => {
-      const row = this.database
-        .prepare(`
-          SELECT * FROM runs
-          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
-            AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
-        `)
-        .get(runId, recoveryToken, now.toISOString());
-      if (!row) throw new RunAttemptNotActiveError();
-      const run = mapRun(row);
-      const processIdentityAbsent = run.processId === undefined
-        && run.processGroupId === undefined
-        && run.processStartedAt === undefined
-        && run.processOwnershipToken === undefined;
-      const processIdentityComplete = run.processId !== undefined
-        && run.processGroupId !== undefined
-        && run.processStartedAt !== undefined
-        && run.processOwnershipToken !== undefined;
-      const processIdentityMatches = expectedIdentity !== undefined
-        && run.processId === expectedIdentity.pid
-        && run.processGroupId === expectedIdentity.processGroupId
-        && run.processStartedAt === expectedIdentity.startedAt
-        && run.processOwnershipToken === expectedIdentity.ownershipToken;
-      if (
-        (outcome === "not_running" && !processIdentityAbsent && !processIdentityMatches)
-        || (outcome === "terminated" && (!processIdentityComplete || !processIdentityMatches))
-      ) {
-        throw new RunAttemptNotActiveError();
-      }
+      const run = this.requireActiveRecoveryRun(runId, recoveryToken, now.toISOString());
+      this.validateProcessRecoveryIdentity(run, outcome, expectedIdentity);
       const item = this.requireWorkItem(run.workItemId);
       const timestamp = now.toISOString();
       const ownershipBlocked = outcome === "unverified";
@@ -1082,6 +1060,122 @@ export class AgentRepository {
         timestamp,
       );
       return this.requireWorkItem(item.id);
+    });
+  }
+
+  resumeRecoveredStagedRun(
+    runId: string,
+    recoveryToken: string,
+    outcome: ProcessRecoveryOutcome,
+    now = new Date(),
+    expectedIdentity?: PersistedProcessIdentity,
+  ): StagedRecoveryResult {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRecoveryRun(runId, recoveryToken, timestamp);
+      this.validateProcessRecoveryIdentity(run, outcome, expectedIdentity);
+      if (run.status === "cancelling" || outcome === "unverified") {
+        throw new RunAttemptNotActiveError();
+      }
+
+      const definition = this.getRunWorkflowDefinition(run.id);
+      const stages = this.listRunStages(run.id);
+      const stagesMatch = stages.length === definition.stages.length
+        && stages.every((stage, position) => {
+          const expected = definition.stages[position];
+          return expected !== undefined
+            && stage.stageKey === expected.key
+            && stage.kind === expected.kind
+            && stage.position === position;
+        });
+      if (!stagesMatch) {
+        throw new Error(
+          `Persisted stages do not match workflow definition: ${definition.id}@${definition.version}`,
+        );
+      }
+
+      const firstUnfinishedIndex = stages.findIndex((stage) => (
+        stage.status === "pending" || stage.status === "running" || stage.status === "retrying"
+      ));
+      const firstUnfinished = stages[firstUnfinishedIndex];
+      const prefixIsComplete = firstUnfinishedIndex >= 0
+        && stages.slice(0, firstUnfinishedIndex).every((stage) => (
+          stage.status === "passed" || stage.status === "skipped"
+        ));
+      const suffixIsRecoverable = firstUnfinished !== undefined
+        && stages.slice(firstUnfinishedIndex + 1).every((stage) => (
+          stage.status === "pending" || stage.status === "retrying"
+        ));
+      if (!firstUnfinished || !prefixIsComplete || !suffixIsRecoverable) {
+        throw new Error(`Recovered staged run has inconsistent stage state: ${run.id}`);
+      }
+
+      this.database.prepare(`
+        UPDATE runs
+        SET process_id = NULL, process_group_id = NULL, process_started_at = NULL,
+            process_ownership_token = NULL, updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running')
+      `).run(timestamp, run.id, recoveryToken);
+
+      const stageDefinition = definition.stages[firstUnfinishedIndex]!;
+      if (
+        firstUnfinished.status === "running"
+        && firstUnfinished.attemptCount >= stageDefinition.maxAttempts
+      ) {
+        const errorSummary = `Stage attempt limit reached: ${firstUnfinished.stageKey}`;
+        this.updateSettledStage(run, firstUnfinished, "failed", timestamp, { errorSummary });
+        for (const stage of stages.slice(firstUnfinishedIndex + 1)) {
+          if (stage.status === "pending" || stage.status === "retrying") {
+            this.updateSettledStage(run, stage, "skipped", timestamp);
+          }
+        }
+        this.database.prepare(`
+          UPDATE runs
+          SET status = 'failed', lease_expires_at = NULL, ended_at = ?, error_summary = ?,
+              updated_at = ?
+          WHERE id = ? AND attempt_token = ?
+        `).run(timestamp, errorSummary, timestamp, run.id, recoveryToken);
+        this.database
+          .prepare("UPDATE work_items SET state = 'failed', updated_at = ? WHERE id = ?")
+          .run(timestamp, run.workItemId);
+        this.appendEvent(run.workItemId, run.id, "run.finished", {
+          state: "failed",
+          exit_code: null,
+          error_summary: errorSummary,
+        }, timestamp);
+        return { kind: "exhausted", workItem: this.requireWorkItem(run.workItemId) };
+      }
+
+      if (firstUnfinished.status === "running") {
+        this.database
+          .prepare("UPDATE run_stages SET status = 'retrying' WHERE id = ?")
+          .run(firstUnfinished.id);
+        this.appendEvent(run.workItemId, run.id, "stage.transitioned", {
+          stage_key: firstUnfinished.stageKey,
+          from: "running",
+          to: "retrying",
+          attempt_count: firstUnfinished.attemptCount,
+        }, timestamp);
+      }
+      this.database.prepare(`
+        UPDATE runs SET status = 'running', updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running')
+      `).run(timestamp, run.id, recoveryToken);
+      this.database
+        .prepare("UPDATE work_items SET state = 'running', updated_at = ? WHERE id = ?")
+        .run(timestamp, run.workItemId);
+      this.appendEvent(run.workItemId, run.id, "run.resumed", {
+        attempt: run.attemptNumber,
+        stage_key: firstUnfinished.stageKey,
+        process_recovery: outcome,
+      }, timestamp);
+      return {
+        kind: "resumed",
+        claim: {
+          run: this.requireRun(run.id),
+          workItem: this.requireWorkItem(run.workItemId),
+        },
+      };
     });
   }
 
@@ -1527,6 +1621,48 @@ export class AgentRepository {
       .get(runId, attemptToken, timestamp);
     if (!row) throw new RunAttemptNotActiveError();
     return mapRun(row);
+  }
+
+  private requireActiveRecoveryRun(
+    runId: string,
+    recoveryToken: string,
+    timestamp: string,
+  ): RunRecord {
+    const row = this.database
+      .prepare(`
+        SELECT * FROM runs
+        WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+          AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
+      `)
+      .get(runId, recoveryToken, timestamp);
+    if (!row) throw new RunAttemptNotActiveError();
+    return mapRun(row);
+  }
+
+  private validateProcessRecoveryIdentity(
+    run: RunRecord,
+    outcome: ProcessRecoveryOutcome,
+    expectedIdentity?: PersistedProcessIdentity,
+  ): void {
+    const processIdentityAbsent = run.processId === undefined
+      && run.processGroupId === undefined
+      && run.processStartedAt === undefined
+      && run.processOwnershipToken === undefined;
+    const processIdentityComplete = run.processId !== undefined
+      && run.processGroupId !== undefined
+      && run.processStartedAt !== undefined
+      && run.processOwnershipToken !== undefined;
+    const processIdentityMatches = expectedIdentity !== undefined
+      && run.processId === expectedIdentity.pid
+      && run.processGroupId === expectedIdentity.processGroupId
+      && run.processStartedAt === expectedIdentity.startedAt
+      && run.processOwnershipToken === expectedIdentity.ownershipToken;
+    if (
+      (outcome === "not_running" && !processIdentityAbsent && !processIdentityMatches)
+      || (outcome === "terminated" && (!processIdentityComplete || !processIdentityMatches))
+    ) {
+      throw new RunAttemptNotActiveError();
+    }
   }
 
   private requireReview(id: string): ReviewRecord {
