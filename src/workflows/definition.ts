@@ -69,3 +69,14 @@ export const GENERAL_WORKFLOW_V1 = parseWorkflowDefinition({
   ],
   completionGate: "review",
 });
+
+export const GENERAL_WORKFLOW_V1_1 = parseWorkflowDefinition({
+  id: "general",
+  version: "1.1.0",
+  stages: [
+    { key: "prepare", kind: "deterministic", maxAttempts: 2 },
+    { key: "execute", kind: "agent", maxAttempts: 2 },
+    { key: "review", kind: "human_gate", maxAttempts: 1 },
+  ],
+  completionGate: "review",
+});
