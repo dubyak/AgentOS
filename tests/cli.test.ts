@@ -295,6 +295,8 @@ describe("CLI", () => {
       ...envelope,
       source_event_id: "cli-show-detail",
       workflow: "general",
+      mode: "direct",
+      yolo: false,
     });
     repository.transition(item.id, "ready");
     const claim = repository.claimNext({ engine: "codex" })!;
@@ -331,12 +333,14 @@ describe("CLI", () => {
         id: claim.run.id,
         status: "completed",
         workflowId: "general",
-        workflowVersion: "1.1.0",
+        workflowVersion: "2.0.0",
         output: "Persisted CLI output",
         stages: [
           { stageKey: "prepare", kind: "deterministic", position: 0, status: "passed" },
-          { stageKey: "execute", kind: "agent", position: 1, status: "passed" },
-          { stageKey: "review", kind: "human_gate", position: 2, status: "waiting_for_human" },
+          { stageKey: "plan", kind: "agent", position: 1, status: "skipped" },
+          { stageKey: "plan_review", kind: "human_gate", position: 2, status: "skipped" },
+          { stageKey: "execute", kind: "agent", position: 3, status: "passed" },
+          { stageKey: "review", kind: "human_gate", position: 4, status: "waiting_for_human" },
         ],
       }],
       reviews: [{ id: review.id, status: "pending", payloadHash: review.payloadHash }],

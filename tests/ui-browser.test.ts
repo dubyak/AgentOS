@@ -44,21 +44,26 @@ describe("operational Kanban browser", () => {
       source_event_id: "browser-review",
       title: "Review persisted browser output",
       workflow: "coding",
+      mode: "direct",
+      yolo: false,
       payload: { instructions: "Inspect the persisted artifact" },
     });
     reviewItemId = reviewItem.id;
     repository.transition(reviewItem.id, "ready");
     const reviewRun = repository.claimNext({ engine: "codex" })!;
+    repository.transitionRunStage(reviewRun.run.id, reviewRun.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(reviewRun.run.id, reviewRun.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(reviewRun.run.id, reviewRun.run.attemptToken, "execute", "running");
+    const reviewPayload = { project: "PERSONAL", summary: "Publish browser output" };
     repository.finishRun(reviewRun.run.id, reviewRun.run.attemptToken, {
       state: "needs_review",
       output: "Actual persisted browser output",
       exitCode: 0,
-    });
-    repository.createReview(reviewItem.id, {
-      runId: reviewRun.run.id,
-      action: "agent.output",
-      payloadHash: "sha256:5046b26efc92db9af227fd6a22293eafe935d89135154ae4c61dbe08512c0974",
-      payload: { project: "PERSONAL", summary: "Publish browser output" },
+      review: {
+        action: "agent.output",
+        payloadHash: repository.reviewPayloadHash(reviewPayload),
+        payload: reviewPayload,
+      },
     });
     const artifactDirectory = join(directory, "runs", reviewRun.run.id);
     mkdirSync(artifactDirectory, { recursive: true });
@@ -82,6 +87,8 @@ describe("operational Kanban browser", () => {
       source_event_id: "browser-completed",
       title: "Completed browser work",
       workflow: "general",
+      mode: "direct",
+      yolo: false,
       payload: { instructions: "Remain terminal" },
     });
     completedItemId = completedItem.id;
@@ -215,6 +222,8 @@ describe("operational Kanban browser", () => {
       source_event_id: "browser-needs-input",
       title: "Name the local agent",
       workflow: "general",
+      mode: "direct",
+      yolo: false,
       payload: { instructions: "Publish the selected product name" },
     });
     inputItemId = inputItem.id;
@@ -300,13 +309,13 @@ describe("operational Kanban browser", () => {
       "Event timeline",
     ]);
     expect(await page.locator(".execution-stage").allTextContents()).toEqual([
-      "Captured",
-      "Planned",
-      "Running",
-      "Human review",
-      "Published",
+      "Prepare",
+      "Plan",
+      "Plan review",
+      "Execute",
+      "Review",
     ]);
-    await expect(page.locator('.execution-stage[data-status="current"]').textContent()).resolves.toBe("Human review");
+    await expect(page.locator('.execution-stage[data-status="current"]').textContent()).resolves.toBe("Review");
     const engineFact = page.locator(".detail-fact").filter({ hasText: "Engine" });
     await expect(engineFact.locator(".detail-value").textContent()).resolves.toBe("codex");
     await expect(page.locator(".output").last().textContent()).resolves.toBe("Actual persisted browser output");
@@ -339,10 +348,12 @@ describe("operational Kanban browser", () => {
     await page.waitForFunction(() => document.querySelector("#detail-title")?.textContent === "Completed browser work");
     expect(await page.locator(".execution-stage").allTextContents()).toEqual([
       "Prepare",
+      "Plan",
+      "Plan review",
       "Execute",
       "Review",
     ]);
-    expect(await page.locator('.execution-stage[data-status="complete"]').count()).toBe(3);
+    expect(await page.locator('.execution-stage[data-status="complete"]').count()).toBe(5);
     await expect(page.locator(".detail-actions button").count()).resolves.toBe(0);
     await expect(page.locator(".detail-actions").textContent()).resolves.toContain("No actions are valid in this state.");
 

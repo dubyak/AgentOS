@@ -150,6 +150,8 @@ describe("AgentOS end-to-end recovery", () => {
       source_event_id: "general-restart-acceptance",
       title: "Draft a durable update",
       workflow: "general",
+      mode: "direct",
+      yolo: false,
       payload: { prompt: "Draft a durable update" },
       requested_engine: "fake",
     }));
@@ -239,7 +241,7 @@ describe("AgentOS end-to-end recovery", () => {
       status: "completed",
       engine: "fake",
       workflowId: "general",
-      workflowVersion: "1.1.0",
+      workflowVersion: "2.0.0",
       output: expect.stringContaining("Fake agent completed"),
     });
     expect(verification.getReview(generalReview.id)?.status).toBe("approved");
@@ -249,6 +251,8 @@ describe("AgentOS end-to-end recovery", () => {
       status,
     }))).toEqual([
       { stageKey: "prepare", kind: "deterministic", status: "passed" },
+      { stageKey: "plan", kind: "agent", status: "skipped" },
+      { stageKey: "plan_review", kind: "human_gate", status: "skipped" },
       { stageKey: "execute", kind: "agent", status: "passed" },
       { stageKey: "review", kind: "human_gate", status: "passed" },
     ]);

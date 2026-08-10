@@ -20,7 +20,7 @@ import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.
 import { Worker } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
-import { GENERAL_WORKFLOW_V1 } from "../src/workflows/definition.js";
+import { GENERAL_WORKFLOW_V1, GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -58,11 +58,47 @@ function enqueue(repo: AgentRepository, metadata?: Record<string, unknown>) {
     source_event_id: crypto.randomUUID(),
     title: "Draft an update",
     workflow: "general",
+    mode: "direct",
+    yolo: false,
     payload: { prompt: "Draft an update" },
     requested_engine: "fake",
     metadata,
   });
   return repo.transition(item.id, "ready");
+}
+
+function useLegacyGeneralWorkflow(
+  database: ReturnType<typeof openDatabase>,
+  runId: string,
+  version: "1.0.0" | "1.1.0" = "1.1.0",
+): void {
+  const definition = version === "1.0.0" ? GENERAL_WORKFLOW_V1 : GENERAL_WORKFLOW_V1_1;
+  const definitionJson = JSON.stringify(definition);
+  const definitionHash = `sha256:${createHash("sha256").update(definitionJson).digest("hex")}`;
+  database.prepare(`
+    INSERT INTO workflow_versions (
+      workflow_id, version, definition_json, definition_hash, created_at
+    ) VALUES ('general', ?, ?, ?, ?)
+    ON CONFLICT(workflow_id, version) DO UPDATE SET
+      definition_json = excluded.definition_json,
+      definition_hash = excluded.definition_hash
+  `).run(version, definitionJson, definitionHash, new Date().toISOString());
+  database.prepare(`
+    UPDATE runs
+    SET workflow_version = ?, selected_mode = NULL, resolved_mode = NULL,
+        policy_snapshot_json = NULL, policy_snapshot_hash = NULL,
+        yolo = 0, reduced_deliberation = 0
+    WHERE id = ?
+  `).run(version, runId);
+  database.prepare(`
+    DELETE FROM run_stages
+    WHERE run_id = ? AND stage_key IN ('plan', 'plan_review')
+  `).run(runId);
+  database.prepare(`
+    UPDATE run_stages
+    SET position = CASE stage_key WHEN 'prepare' THEN 0 WHEN 'execute' THEN 1 ELSE 2 END
+    WHERE run_id = ?
+  `).run(runId);
 }
 
 class StubAdapter implements AgentAdapter {
@@ -133,6 +169,8 @@ describe("Worker", () => {
       status,
     }))).toEqual([
       { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "passed" },
       { stageKey: "review", status: "waiting_for_human" },
     ]);
@@ -148,6 +186,88 @@ describe("Worker", () => {
       "run.finished",
       "review.requested",
       "artifact.created",
+    ]);
+  });
+
+  it("executes Coding through the current direct compatibility path", async () => {
+    const repo = createRepository();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Fix the test",
+      workflow: "coding",
+      mode: "direct",
+      yolo: false,
+      payload: { prompt: "Fix the test" },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{
+        status: "completed",
+        artifacts: [],
+        output: "fixed",
+        exitCode: 0,
+      }])],
+    });
+
+    expect(await worker.tick()).toBe(true);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
+      { stageKey: "execute", status: "passed" },
+      { stageKey: "review", status: "waiting_for_human" },
+    ]);
+  });
+
+  it("continues Coding direct execution after requested input", async () => {
+    const repo = createRepository();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Fix the test",
+      workflow: "coding",
+      mode: "direct",
+      yolo: false,
+      payload: { prompt: "Fix the test" },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const worker = new Worker(repo, {
+      adapters: [new StubAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which test?" }],
+        reason: "The target is ambiguous.",
+        suggestedAssumptions: [],
+      }, {
+        status: "completed",
+        artifacts: [],
+        output: "fixed",
+        exitCode: 0,
+      }])],
+    });
+
+    expect(await worker.tick()).toBe(true);
+    const gate = repo.listHumanGates(item.id)[0]!;
+    expect(gate).toMatchObject({ stageKey: "execute", status: "pending" });
+    repo.respondToInputGate(gate.id, gate.requestHash, "the unit test");
+    expect(await worker.tick()).toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
+      { stageKey: "execute", status: "passed" },
+      { stageKey: "review", status: "waiting_for_human" },
     ]);
   });
 
@@ -172,6 +292,8 @@ describe("Worker", () => {
       status,
     }))).toEqual([
       { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "failed" },
       { stageKey: "review", status: "skipped" },
     ]);
@@ -303,6 +425,8 @@ describe("Worker", () => {
       attemptCount,
     }))).toEqual([
       { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "plan", status: "skipped", attemptCount: 0 },
+      { stageKey: "plan_review", status: "skipped", attemptCount: 0 },
       { stageKey: "execute", status: "waiting_for_human", attemptCount: 1 },
       { stageKey: "review", status: "pending", attemptCount: 0 },
     ]);
@@ -332,6 +456,8 @@ describe("Worker", () => {
       attemptCount,
     }))).toEqual([
       { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "plan", status: "skipped", attemptCount: 0 },
+      { stageKey: "plan_review", status: "skipped", attemptCount: 0 },
       { stageKey: "execute", status: "passed", attemptCount: 1 },
       { stageKey: "review", status: "waiting_for_human", attemptCount: 0 },
     ]);
@@ -591,7 +717,7 @@ describe("Worker", () => {
   });
 
   it("rebuilds answered context when recovering a stale continued stage", async () => {
-    const { repo, directory } = createStore();
+    const { repo, database, directory } = createStore();
     const item = enqueue(repo);
     const firstWorker = new Worker(repo, {
       adapters: [new FakeAdapter([{
@@ -603,6 +729,7 @@ describe("Worker", () => {
       runtimeDirectory: directory,
     });
     await firstWorker.tick();
+    useLegacyGeneralWorkflow(database, repo.listRuns(item.id)[0]!.id);
     const gate = repo.listHumanGates(item.id)[0]!;
     repo.respondToInputGate(gate.id, gate.requestHash, "all projects");
     const stale = repo.claimInputContinuation({
@@ -723,6 +850,8 @@ describe("Worker", () => {
       attemptCount,
     }))).toEqual([
       { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "plan", status: "skipped", attemptCount: 0 },
+      { stageKey: "plan_review", status: "skipped", attemptCount: 0 },
       { stageKey: "execute", status: "passed", attemptCount: 1 },
       { stageKey: "review", status: "waiting_for_human", attemptCount: 0 },
     ]);
@@ -799,6 +928,8 @@ describe("Worker", () => {
       status,
     }))).toEqual([
       { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "failed" },
       { stageKey: "review", status: "skipped" },
     ]);
@@ -853,6 +984,8 @@ describe("Worker", () => {
       status,
     }))).toEqual([
       { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "cancelled" },
       { stageKey: "review", status: "skipped" },
     ]);
@@ -911,6 +1044,8 @@ describe("Worker", () => {
     expect(run.status).toBe("cancelled");
     expect(repo.listRunStages(run.id).map(({ stageKey, status }) => ({ stageKey, status }))).toEqual([
       { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "cancelled" },
       { stageKey: "review", status: "skipped" },
     ]);
@@ -1000,6 +1135,8 @@ describe("Worker", () => {
       attemptCount,
     }))).toEqual([
       { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "plan", status: "skipped", attemptCount: 0 },
+      { stageKey: "plan_review", status: "skipped", attemptCount: 0 },
       { stageKey: "execute", status: "passed", attemptCount: 1 },
       { stageKey: "review", status: "waiting_for_human", attemptCount: 0 },
     ]);
@@ -1019,6 +1156,8 @@ describe("Worker", () => {
       status,
     }))).toEqual([
       { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "passed" },
       { stageKey: "review", status: "passed" },
     ]);
@@ -1061,10 +1200,11 @@ describe("Worker", () => {
   });
 
   it("removes a regular orphan final artifact before retrying execute", async () => {
-    const { repo, directory } = createStore();
+    const { repo, database, directory } = createStore();
     const item = enqueue(repo);
     const claimedAt = new Date(Date.now() - 2_000);
     const claim = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    useLegacyGeneralWorkflow(database, claim.run.id);
     repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running", {}, claimedAt);
     repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed", {}, claimedAt);
     repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running", {}, claimedAt);
@@ -1359,6 +1499,8 @@ describe("Worker", () => {
       status,
     }))).toEqual([
       { stageKey: "prepare", status: "cancelled" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "skipped" },
       { stageKey: "review", status: "skipped" },
     ]);
@@ -1425,6 +1567,8 @@ describe("Worker", () => {
       status,
     }))).toEqual([
       { stageKey: "prepare", status: "skipped" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "cancelled" },
       { stageKey: "review", status: "skipped" },
     ]);
@@ -1440,16 +1584,9 @@ describe("Worker", () => {
     const item = enqueue(repo);
     const claimedAt = new Date(Date.now() - 2_000);
     const stale = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    useLegacyGeneralWorkflow(database, stale.run.id, "1.0.0");
     repo.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "running", {}, claimedAt);
     repo.transitionRunStage(stale.run.id, stale.run.attemptToken, "prepare", "passed", {}, claimedAt);
-    const definitionJson = JSON.stringify(GENERAL_WORKFLOW_V1);
-    const definitionHash = `sha256:${createHash("sha256").update(definitionJson).digest("hex")}`;
-    database.prepare(`
-      UPDATE workflow_versions
-      SET version = '1.0.0', definition_json = ?, definition_hash = ?
-      WHERE workflow_id = 'general' AND version = '1.1.0'
-    `).run(definitionJson, definitionHash);
-    database.prepare("UPDATE runs SET workflow_version = '1.0.0' WHERE id = ?").run(stale.run.id);
     database.prepare(`
       UPDATE run_stages SET status = 'retrying', attempt_count = 1
       WHERE run_id = ? AND stage_key = 'execute'
@@ -1826,6 +1963,8 @@ describe("Worker", () => {
       source_event_id: crypto.randomUUID(),
       title: "Draft an update",
       workflow: "general",
+      mode: "direct",
+      yolo: false,
       payload: {},
       requested_engine: "unknown",
     });

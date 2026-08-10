@@ -10,8 +10,8 @@ export interface GeneralStageHandlers {
 function validateGeneralStages(
   definition: WorkflowDefinition,
   stages: readonly RunStageRecord[],
-): void {
-  if (definition.id !== "general") {
+): { prepare: RunStageRecord; execute: RunStageRecord; review: RunStageRecord } {
+  if (definition.id !== "general" && definition.id !== "coding") {
     throw new Error(`Unsupported staged workflow: ${definition.id}@${definition.version}`);
   }
   const exactStages = stages.length === definition.stages.length
@@ -28,16 +28,26 @@ function validateGeneralStages(
     );
   }
 
-  const [prepare, execute, review] = stages;
+  const prepare = stages.find((stage) => stage.stageKey === "prepare");
+  const execute = stages.find((stage) => stage.stageKey === "execute");
+  const review = stages.find((stage) => stage.stageKey === "review");
+  const planningStages = stages.filter((stage) => (
+    stage.stageKey === "plan" || stage.stageKey === "plan_review"
+  ));
   const prepareCanRun = prepare?.status === "pending" || prepare?.status === "retrying";
   const executeCanRun = execute?.status === "pending" || execute?.status === "retrying";
-  const validOrdering = review?.status === "pending"
+  const validOrdering = prepare !== undefined
+    && execute !== undefined
+    && review !== undefined
+    && planningStages.every((stage) => stage.status === "skipped")
+    && review.status === "pending"
     && (
-      (prepareCanRun && execute?.status === "pending")
+      (prepareCanRun && execute.status === "pending")
       || (prepare?.status === "passed" && executeCanRun)
       || (prepare?.status === "passed" && execute?.status === "waiting_for_human")
     );
   if (!validOrdering) throw new Error("General workflow stages are out of order");
+  return { prepare, execute, review };
 }
 
 export async function executeGeneralStages(
@@ -48,9 +58,8 @@ export async function executeGeneralStages(
 ): Promise<AgentResult> {
   const definition = repository.getRunWorkflowDefinition(claim.run.id);
   const stages = repository.listRunStages(claim.run.id);
-  validateGeneralStages(definition, stages);
+  const { prepare, execute } = validateGeneralStages(definition, stages);
 
-  const prepare = stages[0]!;
   if (prepare.status !== "passed") {
     repository.transitionRunStage(
       claim.run.id,
@@ -81,7 +90,6 @@ export async function executeGeneralStages(
     );
   }
 
-  const execute = stages[1]!;
   if (execute.status === "waiting_for_human") {
     if (continuationGateId === undefined) throw new Error("Continuation gate is required");
     repository.continueRunStageAfterInput(

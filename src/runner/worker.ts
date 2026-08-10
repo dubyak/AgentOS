@@ -507,7 +507,7 @@ export class Worker {
         if (
           (
             (
-              claimedRun.workflowId === "general"
+              (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding")
               && claimedRun.workflowVersion !== undefined
             )
             || inputContinuation
@@ -749,8 +749,10 @@ export class Worker {
       }
 
       if (!fenced && preparationInput === undefined) {
-        const versionedGeneral = claim.workItem.workflow === "general"
-          && claim.run.workflowId === "general"
+        const versionedPolicyWorkflow = (
+          claim.workItem.workflow === "general" || claim.workItem.workflow === "coding"
+        )
+          && claim.run.workflowId === claim.workItem.workflow
           && claim.run.workflowVersion !== undefined;
         let invocationPrompt: string | undefined;
         try {
@@ -796,7 +798,7 @@ export class Worker {
               const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
               return adapter.start(request, controller.signal);
             };
-            result = versionedGeneral
+            result = versionedPolicyWorkflow
               ? await executeGeneralStages(this.repository, claim, {
                   prepare: () => { void invocationPrompt; },
                   execute: async () => {
@@ -809,7 +811,7 @@ export class Worker {
                 }, options.continuationGateId)
               : await startAdapter(prepared?.prompt ?? invocationPrompt!);
           } catch (error) {
-            result = failedAgentResult(error, !versionedGeneral);
+            result = failedAgentResult(error, !versionedPolicyWorkflow);
           }
         }
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository, type ClaimedRun } from "../src/db/repository.js";
 import { executeGeneralStages } from "../src/runner/stage-executor.js";
+import { GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -14,7 +16,10 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
-function createClaim(sensitiveValues: readonly string[] = []): {
+function createClaim(
+  sensitiveValues: readonly string[] = [],
+  workflow: "general" | "coding" = "general",
+): {
   repository: AgentRepository;
   claim: ClaimedRun;
   database: ReturnType<typeof openDatabase>;
@@ -30,7 +35,9 @@ function createClaim(sensitiveValues: readonly string[] = []): {
     source: "test",
     source_event_id: crypto.randomUUID(),
     title: "Draft an update",
-    workflow: "general",
+    workflow,
+    mode: "direct",
+    yolo: false,
     payload: { prompt: "Draft an update" },
     requested_engine: "fake",
   });
@@ -56,6 +63,37 @@ function pauseAndClaimContinuation(repository: AgentRepository, claim: ClaimedRu
   return { continued, gate: paused.gate };
 }
 
+function useLegacyGeneralStages(
+  database: ReturnType<typeof openDatabase>,
+  runId: string,
+): void {
+  const definitionJson = JSON.stringify(GENERAL_WORKFLOW_V1_1);
+  const definitionHash = `sha256:${createHash("sha256").update(definitionJson).digest("hex")}`;
+  database.prepare(`
+    INSERT INTO workflow_versions (
+      workflow_id, version, definition_json, definition_hash, created_at
+    ) VALUES ('general', '1.1.0', ?, ?, ?)
+    ON CONFLICT(workflow_id, version) DO UPDATE SET
+      definition_json = excluded.definition_json,
+      definition_hash = excluded.definition_hash
+  `).run(definitionJson, definitionHash, new Date().toISOString());
+  database.prepare(`
+    UPDATE runs
+    SET workflow_version = '1.1.0', selected_mode = NULL, resolved_mode = NULL,
+        policy_snapshot_json = NULL, policy_snapshot_hash = NULL,
+        yolo = 0, reduced_deliberation = 0
+    WHERE id = ?
+  `).run(runId);
+  database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(runId);
+  const insertStage = database.prepare(`
+    INSERT INTO run_stages (id, run_id, stage_key, kind, position, status)
+    VALUES (?, ?, ?, ?, ?, 'pending')
+  `);
+  GENERAL_WORKFLOW_V1_1.stages.forEach((stage, position) => {
+    insertStage.run(crypto.randomUUID(), runId, stage.key, stage.kind, position);
+  });
+}
+
 describe("executeGeneralStages", () => {
   it("runs prepare before starting execute", async () => {
     const { repository, claim } = createClaim();
@@ -73,8 +111,36 @@ describe("executeGeneralStages", () => {
     expect(result).toMatchObject({ status: "completed", artifacts: [], output: "draft" });
     expect(repository.listRunStages(claim.run.id).map(({ status }) => status)).toEqual([
       "passed",
+      "skipped",
+      "skipped",
       "running",
       "pending",
+    ]);
+  });
+
+  it("runs the current direct compatibility path for Coding", async () => {
+    const { repository, claim } = createClaim([], "coding");
+
+    const result = await executeGeneralStages(repository, claim, {
+      prepare: () => {},
+      execute: async () => ({
+        status: "completed",
+        artifacts: [],
+        output: "coded",
+        exitCode: 0,
+      }),
+    });
+
+    expect(result).toMatchObject({ status: "completed", output: "coded" });
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
+      { stageKey: "execute", status: "running" },
+      { stageKey: "review", status: "pending" },
     ]);
   });
 
@@ -96,6 +162,8 @@ describe("executeGeneralStages", () => {
     expect(result).toMatchObject({ status: "completed", artifacts: [], output: "resumed" });
     expect(repository.listRunStages(claim.run.id).map(({ status }) => status)).toEqual([
       "passed",
+      "skipped",
+      "skipped",
       "running",
       "pending",
     ]);
@@ -103,6 +171,7 @@ describe("executeGeneralStages", () => {
 
   it("starts the second attempt of a retrying execute stage", async () => {
     const { repository, claim, database } = createClaim();
+    useLegacyGeneralStages(database, claim.run.id);
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
@@ -150,6 +219,8 @@ describe("executeGeneralStages", () => {
       attemptCount,
     }))).toEqual([
       { status: "passed", attemptCount: 1 },
+      { status: "skipped", attemptCount: 0 },
+      { status: "skipped", attemptCount: 0 },
       { status: "running", attemptCount: 1 },
       { status: "pending", attemptCount: 0 },
     ]);
@@ -163,8 +234,9 @@ describe("executeGeneralStages", () => {
     ] as const) {
       const { repository, claim, database } = createClaim();
       statuses.forEach((status, position) => {
-        database.prepare("UPDATE run_stages SET status = ? WHERE run_id = ? AND position = ?")
-          .run(status, claim.run.id, position);
+        const stageKey = ["prepare", "execute", "review"][position]!;
+        database.prepare("UPDATE run_stages SET status = ? WHERE run_id = ? AND stage_key = ?")
+          .run(status, claim.run.id, stageKey);
       });
       const calls: string[] = [];
 
@@ -202,6 +274,8 @@ describe("executeGeneralStages", () => {
       errorSummary,
     }))).toEqual([
       { status: "failed", errorSummary: "[REDACTED]" },
+      { status: "skipped", errorSummary: undefined },
+      { status: "skipped", errorSummary: undefined },
       { status: "pending", errorSummary: undefined },
       { status: "pending", errorSummary: undefined },
     ]);

@@ -646,7 +646,10 @@ export class AgentRepository {
       }
       const allowed = stage.kind === "human_gate"
         ? stage.status === "pending" && status === "waiting_for_human"
-        : (stage.status === "pending" || (run.workflowId === "general" && stage.status === "retrying")) && status === "running"
+        : (stage.status === "pending" || (
+            (run.workflowId === "general" || run.workflowId === "coding")
+            && stage.status === "retrying"
+          )) && status === "running"
           || stage.status === "running" && (status === "passed" || status === "failed" || status === "cancelled");
       const skipping = stage.status === "pending" && status === "skipped";
       if (!allowed && !skipping) {
@@ -675,7 +678,10 @@ export class AgentRepository {
       }
 
       const startingNonHumanStage = stage.kind !== "human_gate" && status === "running";
-      if (startingNonHumanStage && run.workflowId === "general") {
+      if (
+        startingNonHumanStage
+        && (run.workflowId === "general" || run.workflowId === "coding")
+      ) {
         const definition = this.getRunWorkflowDefinition(runId);
         const stageDefinition = definition.stages.find((candidate) => candidate.key === stageKey);
         if (!stageDefinition || stage.attemptCount >= stageDefinition.maxAttempts) {
@@ -826,11 +832,14 @@ export class AgentRepository {
       const round = priorGates.length + 1;
 
       let executeStage: RunStageRecord | undefined;
-      if (run.workflowId === "general" && run.workflowVersion !== undefined) {
+      if (
+        (run.workflowId === "general" || run.workflowId === "coding")
+        && run.workflowVersion !== undefined
+      ) {
         const row = this.database
           .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'execute'")
           .get(run.id);
-        if (!row) throw new Error("Versioned general run has no execute stage");
+        if (!row) throw new Error("Versioned policy run has no execute stage");
         executeStage = mapRunStage(row);
         if (executeStage.status !== "running") {
           throw new Error(`Invalid stage transition: ${executeStage.status} -> waiting_for_human`);
@@ -1348,10 +1357,14 @@ export class AgentRepository {
       const staged = this.listRunStages(run.id).length > 0;
       if (
         staged
-        && run.workflowId === "general"
+        && (run.workflowId === "general" || run.workflowId === "coding")
         && effectiveResult.state === "completed"
       ) {
-        throw new Error("Staged general runs must complete through review approval");
+        throw new Error(
+          run.workflowId === "general"
+            ? "Staged general runs must complete through review approval"
+            : "Staged coding runs must complete through review approval",
+        );
       }
       if (staged && effectiveResult.state === "needs_review" && !effectiveResult.review) {
         throw new Error("Staged needs_review finalization requires a run-bound review");
@@ -1662,7 +1675,7 @@ export class AgentRepository {
         const execute = stages.find((stage) => stage.stageKey === "execute");
         const review = stages.find((stage) => stage.stageKey === "review");
         if (
-          definition.id !== "general"
+          (definition.id !== "general" && definition.id !== "coding")
           || prepare?.stageKey !== "prepare"
           || prepare.status !== "passed"
           || execute?.stageKey !== "execute"

@@ -430,7 +430,12 @@ describe("local API", () => {
 
   it("returns persisted runs, reviews, and artifacts in work-item detail", async () => {
     const { database, repository, server } = createApi();
-    const item = repository.ingest({ ...envelope, workflow: "general" });
+    const item = repository.ingest({
+      ...envelope,
+      workflow: "general",
+      mode: "direct",
+      yolo: false,
+    });
     repository.transition(item.id, "ready");
     const claim = repository.claimNext({ engine: "codex" })!;
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
@@ -476,12 +481,14 @@ describe("local API", () => {
         engine: "codex",
         attemptNumber: 1,
         workflowId: "general",
-        workflowVersion: "1.1.0",
+        workflowVersion: "2.0.0",
         output: "Persisted launch draft",
         stages: [
           { stageKey: "prepare", kind: "deterministic", position: 0, status: "passed" },
-          { stageKey: "execute", kind: "agent", position: 1, status: "passed" },
-          { stageKey: "review", kind: "human_gate", position: 2, status: "waiting_for_human" },
+          { stageKey: "plan", kind: "agent", position: 1, status: "skipped" },
+          { stageKey: "plan_review", kind: "human_gate", position: 2, status: "skipped" },
+          { stageKey: "execute", kind: "agent", position: 3, status: "passed" },
+          { stageKey: "review", kind: "human_gate", position: 4, status: "waiting_for_human" },
         ],
       }],
       reviews: [{
@@ -503,7 +510,12 @@ describe("local API", () => {
 
   it("projects ordered input gates and fences response and cancellation mutations", async () => {
     const { repository, server } = createApi();
-    const item = repository.ingest({ ...envelope, workflow: "general" });
+    const item = repository.ingest({
+      ...envelope,
+      workflow: "general",
+      mode: "direct",
+      yolo: false,
+    });
     repository.transition(item.id, "ready");
     const claim = repository.claimNext({ engine: "codex" })!;
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
@@ -635,7 +647,12 @@ describe("local API", () => {
 
   it("cancels a pending input gate with its expected request hash", async () => {
     const { repository, server } = createApi();
-    const item = repository.ingest({ ...envelope, workflow: "general" });
+    const item = repository.ingest({
+      ...envelope,
+      workflow: "general",
+      mode: "direct",
+      yolo: false,
+    });
     repository.transition(item.id, "ready");
     const claim = repository.claimNext({ engine: "codex" })!;
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
