@@ -65,9 +65,29 @@ function providerError(result: AgentResult): string | undefined {
   return message || undefined;
 }
 
-function writeImmutable(path: string, content: string): void {
-  writeFileSync(path, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
-  chmodSync(path, 0o400);
+function writeImmutable(path: string, content: string, recover = false): void {
+  try {
+    writeFileSync(path, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    chmodSync(path, 0o400);
+    return;
+  } catch (error) {
+    if (!recover || !(error instanceof Error && "code" in error && error.code === "EEXIST")) {
+      throw error;
+    }
+  }
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (pathStatus.isSymbolicLink() || !pathStatus.isFile() || (pathStatus.mode & 0o777) !== 0o400) {
+      throw new Error("Recovered immutable artifact is invalid");
+    }
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!fstatSync(descriptor).isFile() || readFileSync(descriptor, "utf8") !== content) {
+      throw new Error("Recovered immutable artifact content does not match");
+    }
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
 }
 
 function requireVerifiedSnapshot(file: PublishedArticleFile): void {
@@ -172,6 +192,7 @@ export class ArticleWorkflow {
     result: AgentResult,
     signal: AbortSignal,
     recorder: ArticleWorkflowRecorder,
+    options: { recover?: boolean } = {},
   ): CompletedArticleWorkflow {
     if (result.status === "needs_input") {
       return {
@@ -190,11 +211,16 @@ export class ArticleWorkflow {
     }
     try {
       const rawOutputPath = join(runDirectory, "final.txt");
-      writeImmutable(rawOutputPath, result.output);
+      writeImmutable(rawOutputPath, result.output, options.recover);
       recorder.artifact({
         kind: "agent.final_text",
         path: rawOutputPath,
-        metadata: { label: "Raw provider output", media_type: "text/plain" },
+        metadata: {
+          label: "Raw provider output",
+          media_type: "text/plain",
+          result_status: result.status,
+          exit_code: result.exitCode ?? null,
+        },
       });
 
       if (result.status !== "completed") {
@@ -223,7 +249,11 @@ export class ArticleWorkflow {
       }
 
       const manifestPath = join(runDirectory, "article-publication-manifest.json");
-      writeImmutable(manifestPath, `${JSON.stringify(parsed.manifest, null, 2)}\n`);
+      writeImmutable(
+        manifestPath,
+        `${JSON.stringify(parsed.manifest, null, 2)}\n`,
+        options.recover,
+      );
       recorder.artifact({
         kind: "article.publication_manifest",
         path: manifestPath,

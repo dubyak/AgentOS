@@ -1,4 +1,15 @@
-import { chmodSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -182,8 +193,13 @@ function reuseRunDirectory(runtimeDirectory: string, runId: string): {
   return { runDirectory, homeDirectory };
 }
 
-function prepareRecoveredRunDirectory(runtimeDirectory: string, runId: string): void {
+function prepareRecoveredRunDirectory(
+  runtimeDirectory: string,
+  runId: string,
+  preserveFinalArtifact = false,
+): void {
   const { runDirectory } = reuseRunDirectory(runtimeDirectory, runId);
+  if (preserveFinalArtifact) return;
   const artifactPath = join(runDirectory, "final.txt");
   try {
     if (!lstatSync(artifactPath).isFile()) {
@@ -193,6 +209,77 @@ function prepareRecoveredRunDirectory(runtimeDirectory: string, runId: string): 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+}
+
+function jsonRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function completedArticleOutputCheckpoint(
+  repository: AgentRepository,
+  workItemId: string,
+  runId: string,
+  runDirectory: string,
+): boolean {
+  const artifacts = repository.listArtifacts(workItemId)
+    .filter((artifact) => artifact.runId === runId);
+  const finalPath = join(runDirectory, "final.txt");
+  const outputs = artifacts.filter((artifact) => (
+    artifact.kind === "agent.final_text" && artifact.path === finalPath
+  ));
+  if (outputs.length > 1) throw new Error("Recovered Article run has duplicate output checkpoints");
+  if (outputs.length === 0) return false;
+  const metadata = jsonRecord(outputs[0]!.metadata);
+  if (metadata?.result_status === "completed") return true;
+  const manifestPath = join(runDirectory, "article-publication-manifest.json");
+  return artifacts.some((artifact) => (
+    artifact.kind === "article.publication_manifest" && artifact.path === manifestPath
+  ));
+}
+
+function recoveredArticleResult(
+  repository: AgentRepository,
+  workItemId: string,
+  runId: string,
+  runDirectory: string,
+  maxOutputBytes: number,
+): AgentResult {
+  const path = join(runDirectory, "final.txt");
+  const artifacts = repository.listArtifacts(workItemId).filter((artifact) => (
+    artifact.runId === runId && artifact.kind === "agent.final_text" && artifact.path === path
+  ));
+  if (artifacts.length !== 1) throw new Error("Recovered Article output checkpoint is inconsistent");
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (pathStatus.isSymbolicLink() || !pathStatus.isFile() || (pathStatus.mode & 0o777) !== 0o400) {
+      throw new Error("Recovered Article output checkpoint is invalid");
+    }
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (!status.isFile() || status.size > maxOutputBytes) {
+      throw new Error("Recovered Article output checkpoint is invalid");
+    }
+    const metadata = jsonRecord(artifacts[0]!.metadata);
+    const exitCode = metadata?.exit_code;
+    return {
+      status: "completed",
+      output: readFileSync(descriptor, "utf8"),
+      artifacts: [],
+      ...(typeof exitCode === "number" && Number.isInteger(exitCode) ? { exitCode } : {}),
+    };
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+function withoutOutcome(value: unknown): unknown {
+  const record = jsonRecord(value);
+  if (record === undefined || !("outcome" in record)) return value;
+  const { outcome: _outcome, ...rest } = record;
+  return rest;
 }
 
 export class Worker {
@@ -349,6 +436,7 @@ export class Worker {
 
   private async processNext(): Promise<boolean> {
     let resumedClaim: ClaimedRun | undefined;
+    let recoveredArticleOutput = false;
     for (const staleRun of this.repository.listStaleRuns()) {
       const recoveryClaim = this.repository.claimStaleRun(staleRun, new Date(), this.leaseMs);
       if (recoveryClaim === undefined) continue;
@@ -409,7 +497,20 @@ export class Worker {
           && outcome !== "unverified"
         ) {
           try {
-            prepareRecoveredRunDirectory(this.runtimeDirectory, claimedRun.id);
+            const runDirectory = join(this.runtimeDirectory, "runs", claimedRun.id);
+            const preserveArticleOutput = this.repository
+              .getWorkItem(claimedRun.workItemId)?.workflow === "article"
+              && completedArticleOutputCheckpoint(
+                this.repository,
+                claimedRun.workItemId,
+                claimedRun.id,
+                runDirectory,
+              );
+            prepareRecoveredRunDirectory(
+              this.runtimeDirectory,
+              claimedRun.id,
+              preserveArticleOutput,
+            );
             const recovered = this.repository.resumeRecoveredStagedRun(
               claimedRun.id,
               recoveryClaim.recoveryToken,
@@ -419,6 +520,7 @@ export class Worker {
             );
             if (recovered.kind === "resumed") {
               resumedClaim = recovered.claim;
+              recoveredArticleOutput = preserveArticleOutput;
               break;
             }
           } catch (error) {
@@ -473,6 +575,8 @@ export class Worker {
     }
     return this.processClaim(claim, {
       reuseDirectory: resumedClaim !== undefined || continuedClaim !== undefined,
+      recovered: resumedClaim !== undefined,
+      recoverArticleOutput: recoveredArticleOutput,
       interactionGateId: interactionGate?.id,
       continuationGateId: continuedClaim !== undefined || recoveredWaitingForInput
         ? interactionGate?.id
@@ -484,6 +588,8 @@ export class Worker {
     claim: ClaimedRun,
     options: {
       reuseDirectory: boolean;
+      recovered: boolean;
+      recoverArticleOutput: boolean;
       interactionGateId?: string;
       continuationGateId?: string;
     },
@@ -506,13 +612,55 @@ export class Worker {
       },
     );
 
+    const idempotentArticleRecovery = options.recovered
+      && claim.workItem.workflow === "article";
     const recorder = {
       event: (type: string, data: unknown) => {
+        if (idempotentArticleRecovery) {
+          const sanitized = this.repository.sanitizeForPersistence(data);
+          const candidate = type === "obsidian.file_published"
+            ? withoutOutcome(sanitized)
+            : sanitized;
+          const existing = this.repository.events(claim.workItem.id).some((event) => (
+            event.runId === claim.run.id
+            && event.type === type
+            && JSON.stringify(type === "obsidian.file_published"
+              ? withoutOutcome(event.data)
+              : event.data) === JSON.stringify(candidate)
+          ));
+          if (existing) return;
+        }
         this.repository.recordRunEvent(claim.run.id, claim.run.attemptToken, type, data);
       },
-      artifact: (input: Parameters<AgentRepository["recordRunArtifact"]>[2]) => (
-        this.repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, input)
-      ),
+      artifact: (input: Parameters<AgentRepository["recordRunArtifact"]>[2]) => {
+        if (idempotentArticleRecovery) {
+          const kind = String(this.repository.sanitizeForPersistence(input.kind));
+          const path = String(this.repository.sanitizeForPersistence(input.path));
+          const matches = this.repository.listArtifacts(claim.workItem.id).filter((artifact) => (
+            artifact.runId === claim.run.id && artifact.kind === kind && artifact.path === path
+          ));
+          if (matches.length > 1) {
+            throw new Error("Recovered Article run has duplicate artifact checkpoints");
+          }
+          const existing = matches[0];
+          if (existing !== undefined) {
+            const metadata = input.metadata === undefined
+              ? undefined
+              : this.repository.sanitizeForPersistence(input.metadata);
+            const expectedMetadata = kind === "obsidian.markdown"
+              ? withoutOutcome(metadata)
+              : metadata;
+            const actualMetadata = kind === "obsidian.markdown"
+              ? withoutOutcome(existing.metadata)
+              : existing.metadata;
+            if (JSON.stringify(actualMetadata) !== JSON.stringify(expectedMetadata)) {
+              throw new Error("Recovered Article artifact checkpoint metadata does not match");
+            }
+            return existing;
+          }
+        }
+        return this.repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, input);
+      },
     };
     let result: AgentResult | undefined;
     let prepared: PreparedArticleWorkflow | undefined;
@@ -547,6 +695,15 @@ export class Worker {
                 : "new",
             continuationPrompt,
           });
+          if (options.recoverArticleOutput) {
+            result = recoveredArticleResult(
+              this.repository,
+              claim.workItem.id,
+              claim.run.id,
+              runDirectory,
+              this.maxOutputBytes,
+            );
+          }
         } catch (error) {
           if (error instanceof RunAttemptNotActiveError) {
             fenced = true;
@@ -638,6 +795,7 @@ export class Worker {
             result,
             controller.signal,
             recorder,
+            { recover: options.recoverArticleOutput },
           );
         }
       }
