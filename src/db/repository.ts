@@ -2572,7 +2572,6 @@ export class AgentRepository {
         payload.artifact_sha256,
         item.id,
         run.id,
-        true,
       );
       if (item.state !== "needs_review" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
         throw new RunAttemptNotActiveError();
@@ -2729,7 +2728,6 @@ export class AgentRepository {
           payload.artifact_sha256,
           item.id,
           run.id,
-          true,
         );
       }
       const stages = this.listRunStages(run.id);
@@ -2796,24 +2794,26 @@ export class AgentRepository {
       if (item.state !== "needs_review") {
         throw new Error("Review decision requires needs_review state");
       }
-      const stagedReviewRows = this.database.prepare(`
-        SELECT run_stages.id, run_stages.run_id, run_stages.status
-        FROM run_stages
-        JOIN runs ON runs.id = run_stages.run_id
-        WHERE runs.work_item_id = ? AND run_stages.stage_key = 'review'
-      `).all(review.workItemId);
-      const waitingReviewRows = stagedReviewRows.filter(
-        (row) => value(row, "status") === "waiting_for_human",
-      );
-      if (
-        stagedReviewRows.length > 0
-        && (
-          waitingReviewRows.length !== 1
-          || review.runId === undefined
-          || value(waitingReviewRows[0]!, "run_id") !== review.runId
-        )
-      ) {
-        throw new Error("Staged review decision must target the current waiting run");
+      if (review.action === "agent.output") {
+        const stagedReviewRows = this.database.prepare(`
+          SELECT run_stages.id, run_stages.run_id, run_stages.status
+          FROM run_stages
+          JOIN runs ON runs.id = run_stages.run_id
+          WHERE runs.work_item_id = ? AND run_stages.stage_key = 'review'
+        `).all(review.workItemId);
+        const waitingReviewRows = stagedReviewRows.filter(
+          (row) => value(row, "status") === "waiting_for_human",
+        );
+        if (
+          stagedReviewRows.length > 0
+          && (
+            waitingReviewRows.length !== 1
+            || review.runId === undefined
+            || value(waitingReviewRows[0]!, "run_id") !== review.runId
+          )
+        ) {
+          throw new Error("Staged review decision must target the current waiting run");
+        }
       }
       const actualPayloadHash = this.hashPayload(JSON.stringify(review.payload));
       if (expectedPayloadHash !== review.payloadHash || actualPayloadHash !== review.payloadHash) {
@@ -2836,7 +2836,7 @@ export class AgentRepository {
           WHERE id = ? AND status = 'pending'
         `)
         .run(decision, now, safeDecidedBy ?? null, safeDecisionNote ?? null, id);
-      if (review.runId !== undefined) {
+      if (review.runId !== undefined && review.action === "agent.output") {
         const stage = this.database
           .prepare("SELECT id, status FROM run_stages WHERE run_id = ? AND stage_key = 'review'")
           .get(review.runId);

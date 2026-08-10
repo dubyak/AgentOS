@@ -56,6 +56,8 @@ interface FrozenPolicySnapshot {
   };
 }
 
+const UNAVAILABLE_REJECTED_PLAN = "[Rejected plan content unavailable: physical artifact failed verification.]";
+
 interface PlanArtifactMetadata {
   readonly bytes: number;
   readonly sha256: string;
@@ -212,12 +214,19 @@ function readVerifiedPlan(
   claim: ClaimedRun,
   runDirectory: string,
   round: number,
+  unavailableFallback?: string,
 ): string {
   if (artifact.kind !== "agent.plan") throw new Error("Artifact is not an agent plan");
   const expectedPath = planPath(runDirectory, round);
   if (resolve(artifact.path) !== expectedPath) throw new Error("Plan artifact path is invalid");
   const metadata = parsePlanMetadata(artifact, claim, round);
-  const content = readVerifiedPlanFile(expectedPath, metadata.bytes, metadata.sha256);
+  let content: Buffer;
+  try {
+    content = readVerifiedPlanFile(expectedPath, metadata.bytes, metadata.sha256);
+  } catch (error) {
+    if (unavailableFallback === undefined) throw error;
+    return unavailableFallback;
+  }
   return content.toString("utf8");
 }
 
@@ -253,7 +262,13 @@ function planHistory(
 ): PriorPlan[] {
   return repository.listPlanHistory(claim.workItem.id, claim.run.id).map((entry) => ({
     round: entry.round,
-    plan: readVerifiedPlan(entry.artifact, claim, runDirectory, entry.round),
+    plan: readVerifiedPlan(
+      entry.artifact,
+      claim,
+      runDirectory,
+      entry.round,
+      entry.review.status === "rejected" ? UNAVAILABLE_REJECTED_PLAN : undefined,
+    ),
     revisionNotes: entry.revisionNotes,
   }));
 }

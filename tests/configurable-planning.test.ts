@@ -1,4 +1,4 @@
-import { readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -277,6 +277,52 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     store.close();
   });
 
+  it("continues a requested revision when rejected physical plan bytes changed", async () => {
+    const directory = runtime();
+    const store = openStore(directory);
+    const itemId = enqueue(store.repository, {
+      mode: "plan",
+      title: "Replace an unavailable plan",
+      prompt: "Produce a safe replacement plan.",
+    });
+
+    await tick(store.repository, directory, [planned("# Original plan\n\n1. Unsafe step.")]);
+    const firstPlan = store.repository.listArtifacts(itemId)
+      .find(({ kind }) => kind === "agent.plan")!;
+    const firstReview = store.repository.listReviews(itemId)[0]!;
+    chmodSync(firstPlan.path, 0o600);
+    writeFileSync(firstPlan.path, "# Replaced bytes\n\nUntrusted content.", "utf8");
+    chmodSync(firstPlan.path, 0o400);
+    store.repository.requestPlanRevision(
+      firstReview.id,
+      firstReview.payloadHash,
+      "Replace the unavailable plan with rollback steps.",
+      "acceptance-reviewer",
+    );
+
+    const adapter = await tick(store.repository, directory, [
+      planned("# Replacement plan\n\n1. Safe step.\n2. Roll back."),
+    ]);
+
+    expect(adapter.prompts).toHaveLength(1);
+    expect(adapter.prompts[0]).toContain(
+      "[Rejected plan content unavailable: physical artifact failed verification.]",
+    );
+    expect(adapter.prompts[0]).toContain("Replace the unavailable plan with rollback steps.");
+    expect(adapter.prompts[0]).not.toContain("Untrusted content.");
+    expect(store.repository.getWorkItem(itemId)?.state).toBe("needs_review");
+    expect(store.repository.listRuns(itemId)[0]).toMatchObject({
+      status: "running",
+      leaseExpiresAt: undefined,
+      errorSummary: undefined,
+    });
+    expect(store.repository.listReviews(itemId).map(({ status }) => status)).toEqual([
+      "rejected",
+      "pending",
+    ]);
+    store.close();
+  });
+
   it("resolves Coding workflow_default to Plan and resumes execution after reopen", async () => {
     const directory = runtime();
     let store = openStore(directory);
@@ -451,12 +497,36 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     expect(store.repository.listReviews(itemId).map(({ action }) => action)).toEqual(testCase.actions);
     expect(stageStatuses(store.repository, run.id).map(({ status }) => status)).toEqual(testCase.stages);
     if (testCase.protectedReview) {
-      expect(store.repository.listReviews(itemId)[0]).toMatchObject({
+      const protectedReview = store.repository.listReviews(itemId)[0]!;
+      expect(protectedReview).toMatchObject({
         action: "github.push",
         status: "pending",
       });
       expect(store.repository.listReviews(itemId).some(({ action }) => action === "agent.output"))
         .toBe(false);
+      expect(() => store.repository.rejectReview(
+        protectedReview.id,
+        `sha256:${"0".repeat(64)}`,
+      )).toThrow("Review payload hash mismatch");
+      expect(store.repository.rejectReview(
+        protectedReview.id,
+        protectedReview.payloadHash,
+        "acceptance-reviewer",
+        "Protected action declined",
+      )).toMatchObject({
+        status: "rejected",
+        decidedBy: "acceptance-reviewer",
+        decisionNote: "Protected action declined",
+      });
+      expect(store.repository.getWorkItem(itemId)?.state).toBe("blocked");
+      expect(store.repository.listRuns(itemId)[0]).toMatchObject({
+        status: "completed",
+        leaseExpiresAt: undefined,
+      });
+      expect(stageStatuses(store.repository, run.id).at(-1)).toEqual({
+        stageKey: "review",
+        status: "skipped",
+      });
     }
     store.close();
   });

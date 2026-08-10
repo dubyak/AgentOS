@@ -1512,6 +1512,78 @@ describe("AgentRepository", () => {
     });
   });
 
+  it("allows plan revision when the reviewed physical plan bytes changed", () => {
+    const repository = createRepository();
+    const { item, claim } = claimPlanningRun(repository, "plan-revision-tampered");
+    const { artifact, artifactHash } = recordPlanArtifact(
+      repository,
+      claim.run.id,
+      claim.run.attemptToken,
+      1,
+    );
+    const { review } = repository.pauseRunForPlanReview(
+      claim.run.id,
+      claim.run.attemptToken,
+      { artifactId: artifact.id, artifactHash },
+    );
+    chmodSync(artifact.path, 0o600);
+    writeFileSync(artifact.path, "# Replaced plan\n\nUnsafe bytes.", "utf8");
+    chmodSync(artifact.path, 0o400);
+
+    const revised = repository.requestPlanRevision(
+      review.id,
+      review.payloadHash,
+      "Replace the corrupted plan.",
+      "will",
+    );
+
+    expect(revised).toMatchObject({
+      status: "rejected",
+      decisionNote: "Replace the corrupted plan.",
+      decidedBy: "will",
+    });
+    expect(repository.getWorkItem(item.id)?.state).toBe("ready");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      status: "running",
+      leaseExpiresAt: undefined,
+    });
+  });
+
+  it("allows plan cancellation when the reviewed physical plan file is missing", () => {
+    const repository = createRepository();
+    const { item, claim } = claimPlanningRun(repository, "plan-cancel-missing");
+    const { artifact, artifactHash } = recordPlanArtifact(
+      repository,
+      claim.run.id,
+      claim.run.attemptToken,
+      1,
+    );
+    const { review } = repository.pauseRunForPlanReview(
+      claim.run.id,
+      claim.run.attemptToken,
+      { artifactId: artifact.id, artifactHash },
+    );
+    rmSync(artifact.path);
+
+    const cancelled = repository.cancelPendingReview(
+      review.id,
+      review.payloadHash,
+      "will",
+    );
+
+    expect(cancelled).toMatchObject({
+      status: "rejected",
+      decisionNote: "Cancellation requested",
+      decidedBy: "will",
+    });
+    expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      status: "cancelled",
+      leaseExpiresAt: undefined,
+      errorSummary: "Cancellation requested",
+    });
+  });
+
   it.each(["approval", "revision"] as const)(
     "cancels a lease-free plan continuation after %s without orphaning its run",
     (decision) => {
