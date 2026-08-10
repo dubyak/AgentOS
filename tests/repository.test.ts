@@ -565,10 +565,55 @@ describe("AgentRepository", () => {
     expect(exhausted).toMatchObject({ kind: "limit_exhausted", workItem: { state: "blocked" } });
     expect(repository.listHumanGates(item.id)).toEqual(priorGates);
     expect(repository.listHumanGates(item.id)).toHaveLength(3);
+    expect(repository.listRuns(item.id)[0]).toMatchObject({
+      id: claim.run.id,
+      status: "failed",
+      errorSummary: "Clarification limit exhausted",
+    });
+    expect(repository.events(item.id).filter((event) => event.type === "run.finished")).toEqual([
+      expect.objectContaining({
+        runId: claim.run.id,
+        data: {
+          state: "blocked",
+          exit_code: null,
+          error_summary: "Clarification limit exhausted",
+        },
+      }),
+    ]);
     expect(repository.events(item.id).at(-1)).toMatchObject({
       type: "gate.limit_exhausted",
       data: { limit: 3 },
     });
+  });
+
+  it("orders same-millisecond input gates by numeric round instead of gate id", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "gate-ordering" });
+    repository.transition(item.id, "ready");
+    let claim = repository.claimNext({ engine: "fake" })!;
+
+    for (let round = 1; round <= 3; round += 1) {
+      const paused = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {
+        ...inputGateRequest,
+        reason: `Round ${round}`,
+      });
+      if (paused.kind !== "waiting") throw new Error(`Expected waiting round ${round}`);
+      repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, `response-${round}`);
+      claim = repository.claimInputContinuation()!;
+    }
+    database.prepare(`
+      UPDATE human_gates
+      SET requested_at = '2026-08-09T12:00:00.000Z',
+          id = 'gate-' || (4 - round)
+      WHERE work_item_id = ?
+    `).run(item.id);
+
+    expect(repository.listHumanGates(item.id).map((gate) => ({ id: gate.id, round: gate.round })))
+      .toEqual([
+        { id: "gate-3", round: 1 },
+        { id: "gate-2", round: 2 },
+        { id: "gate-1", round: 3 },
+      ]);
   });
 
   it("snapshots general@1.1.0 and creates its exact pending stage sequence when claimed", () => {

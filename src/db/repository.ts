@@ -505,9 +505,15 @@ export class AgentRepository {
 
   listHumanGates(workItemId?: string): HumanGateRecord[] {
     const rows = workItemId === undefined
-      ? this.database.prepare("SELECT * FROM human_gates ORDER BY requested_at, id").all()
+      ? this.database
+          .prepare("SELECT * FROM human_gates ORDER BY requested_at, run_id, round")
+          .all()
       : this.database
-          .prepare("SELECT * FROM human_gates WHERE work_item_id = ? ORDER BY requested_at, id")
+          .prepare(`
+            SELECT * FROM human_gates
+            WHERE work_item_id = ?
+            ORDER BY requested_at, run_id, round
+          `)
           .all(workItemId);
     return rows.map(mapHumanGate);
   }
@@ -702,6 +708,11 @@ export class AgentRepository {
               lease_expires_at = NULL, ended_at = ?, error_summary = ?, updated_at = ?
           WHERE id = ? AND attempt_token = ?
         `).run(timestamp, errorSummary, timestamp, run.id, attemptToken);
+        this.appendEvent(item.id, run.id, "run.finished", {
+          state: "blocked",
+          exit_code: null,
+          error_summary: errorSummary,
+        }, timestamp);
         assertTransition(item.state, "blocked");
         this.database
           .prepare("UPDATE work_items SET state = 'blocked', updated_at = ? WHERE id = ?")
