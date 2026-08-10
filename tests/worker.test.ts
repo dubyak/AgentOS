@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
+import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.js";
 import { Worker } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
@@ -72,6 +73,30 @@ class StubAdapter implements AgentAdapter {
 
   async start(): Promise<AgentResult> {
     return this.results[Math.min(this.calls++, this.results.length - 1)]!;
+  }
+}
+
+class RecordingFakeAdapter extends FakeAdapter {
+  readonly prompts: string[] = [];
+
+  constructor(
+    results: readonly AgentResult[],
+    private readonly firstProcessIdentity?: Parameters<AgentAdapter["start"]>[0] extends infer Request
+      ? Request extends { onProcessStarted(identity: infer Identity): void } ? Identity : never
+      : never,
+  ) {
+    super(results);
+  }
+
+  override async start(
+    request: Parameters<AgentAdapter["start"]>[0],
+    signal: Parameters<AgentAdapter["start"]>[1],
+  ): Promise<AgentResult> {
+    this.prompts.push(request.prompt);
+    if (this.prompts.length === 1 && this.firstProcessIdentity !== undefined) {
+      request.onProcessStarted(this.firstProcessIdentity);
+    }
+    return super.start(request, signal);
   }
 }
 
@@ -218,6 +243,322 @@ describe("Worker", () => {
     });
     expect(readFileSync(artifact.path, "utf8")).toBe("isolated result");
     expect(statSync(artifact.path).mode & 0o777).toBe(0o400);
+  });
+
+  it("parks and resumes the same general run across database reopen boundaries", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-input-resume-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    let database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    let repository = new AgentRepository(database);
+    const item = enqueue(repository);
+    const adapter = new RecordingFakeAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "project", prompt: "Which harness?" }],
+        reason: "The target changes the comparison.",
+        suggestedAssumptions: ["Use AgentOS"],
+      },
+      { status: "completed", artifacts: [], output: "continued result", exitCode: 0 },
+    ], {
+      pid: 8123,
+      processGroupId: 8123,
+      startedAt: "2026-08-10T12:00:00.000Z",
+      ownershipToken: "12345678-1234-4234-8234-123456789abc",
+    });
+
+    expect(await new Worker(repository, { adapters: [adapter], runtimeDirectory: directory }).tick())
+      .toBe(true);
+
+    const parkedRun = repository.listRuns(item.id)[0]!;
+    const originalToken = parkedRun.attemptToken;
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_input");
+    expect(repository.listRuns(item.id)).toHaveLength(1);
+    expect(parkedRun).toMatchObject({
+      status: "running",
+      attemptNumber: 1,
+      leaseExpiresAt: undefined,
+      processId: undefined,
+      processGroupId: undefined,
+      processStartedAt: undefined,
+      processOwnershipToken: undefined,
+    });
+    expect(repository.listHumanGates(item.id)).toEqual([
+      expect.objectContaining({
+        kind: "input",
+        status: "pending",
+        round: 1,
+        limitSnapshot: 3,
+      }),
+    ]);
+    expect(repository.listReviews(item.id)).toEqual([]);
+    expect(repository.listArtifacts(item.id)).toEqual([]);
+    expect(repository.events(item.id).map((event) => event.type)).not.toContain("run.finished");
+    expect(repository.listRunStages(parkedRun.id).map(({ stageKey, status, attemptCount }) => ({
+      stageKey,
+      status,
+      attemptCount,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "execute", status: "waiting_for_human", attemptCount: 1 },
+      { stageKey: "review", status: "pending", attemptCount: 0 },
+    ]);
+    expect(adapter.prompts[0]).toContain("## Human interaction history\n## Current objective");
+    expect(adapter.prompts[0]).not.toContain("### Clarification");
+
+    database.close();
+    database = openDatabase(databasePath);
+    repository = new AgentRepository(database);
+    const gate = repository.listHumanGates(item.id)[0]!;
+    repository.respondToInputGate(gate.id, gate.requestHash, "AgentOS", "tester");
+
+    database.close();
+    database = openDatabase(databasePath);
+    repository = new AgentRepository(database);
+    expect(await new Worker(repository, { adapters: [adapter], runtimeDirectory: directory }).tick())
+      .toBe(true);
+
+    const finishedRun = repository.listRuns(item.id)[0]!;
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repository.listRuns(item.id)).toHaveLength(1);
+    expect(finishedRun).toMatchObject({ id: parkedRun.id, attemptNumber: 1, status: "completed" });
+    expect(finishedRun.attemptToken).not.toBe(originalToken);
+    expect(repository.listRunStages(finishedRun.id).map(({ stageKey, status, attemptCount }) => ({
+      stageKey,
+      status,
+      attemptCount,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed", attemptCount: 1 },
+      { stageKey: "execute", status: "passed", attemptCount: 1 },
+      { stageKey: "review", status: "waiting_for_human", attemptCount: 0 },
+    ]);
+    expect(repository.events(item.id).filter((event) => (
+      event.type === "stage.transitioned"
+      && typeof event.data === "object"
+      && event.data !== null
+      && !Array.isArray(event.data)
+      && event.data.stage_key === "prepare"
+      && event.data.to === "passed"
+    ))).toHaveLength(1);
+    expect(repository.listArtifacts(item.id)).toEqual([
+      expect.objectContaining({ runId: finishedRun.id, kind: "agent.final_text" }),
+    ]);
+    expect(repository.listReviews(item.id)).toEqual([
+      expect.objectContaining({ runId: finishedRun.id, action: "agent.output", status: "pending" }),
+    ]);
+    expect(adapter.prompts[1]).toContain("### Clarification 1");
+    expect(adapter.prompts[1]).toContain("Response: AgentOS");
+    expect(adapter.prompts[1]).toContain("Continue the interrupted execution stage.");
+  });
+
+  it("claims a responded continuation before unrelated ready work", async () => {
+    const { repo, directory } = createStore();
+    const first = enqueue(repo);
+    const adapter = new RecordingFakeAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: "first continued", exitCode: 0 },
+      { status: "completed", artifacts: [], output: "second completed", exitCode: 0 },
+    ]);
+    const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+    await worker.tick();
+    const gate = repo.listHumanGates(first.id)[0]!;
+    repo.respondToInputGate(gate.id, gate.requestHash, "all projects");
+    const second = enqueue(repo);
+
+    await worker.tick();
+
+    expect(repo.getWorkItem(first.id)?.state).toBe("needs_review");
+    expect(repo.getWorkItem(second.id)?.state).toBe("ready");
+    expect(repo.listRuns(first.id)).toHaveLength(1);
+    expect(repo.listRuns(second.id)).toHaveLength(0);
+    expect(adapter.prompts[1]).toContain("Response: all projects");
+  });
+
+  it("fails an oversized invocation context without launching or wedging the worker", async () => {
+    const { repo, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Oversized request",
+      workflow: "general",
+      payload: { prompt: "x".repeat(160_001) },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([
+      { status: "completed", artifacts: [], output: "must not run", exitCode: 0 },
+    ]);
+    const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    await expect(worker.tick()).resolves.toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listRuns(item.id)[0]).toMatchObject({
+      status: "failed",
+      errorSummary: "Invocation context exceeds 160000 bytes",
+      leaseExpiresAt: undefined,
+    });
+    expect(adapter.prompts).toEqual([]);
+    expect(await worker.tick()).toBe(false);
+  });
+
+  it.each(["research", "general"] as const)(
+    "parks and resumes an unversioned %s run",
+    async (workflow) => {
+      const { repo, database, directory } = createStore();
+      const item = repo.ingest({
+        source: "test",
+        source_event_id: crypto.randomUUID(),
+        title: `Run ${workflow}`,
+        workflow,
+        payload: { prompt: `Complete ${workflow}` },
+        requested_engine: "fake",
+      });
+      repo.transition(item.id, "ready");
+      if (workflow === "general") {
+        const claimNext = repo.claimNext.bind(repo);
+        repo.claimNext = (options) => {
+          const claim = claimNext(options);
+          if (claim === undefined) return undefined;
+          database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(claim.run.id);
+          database.prepare(
+            "UPDATE runs SET workflow_id = NULL, workflow_version = NULL WHERE id = ?",
+          ).run(claim.run.id);
+          return {
+            workItem: repo.getWorkItem(claim.workItem.id)!,
+            run: repo.listRuns(claim.workItem.id)[0]!,
+          };
+        };
+      }
+      const adapter = new RecordingFakeAdapter([
+        {
+          status: "needs_input",
+          questions: [{ id: "detail", prompt: "Which detail?" }],
+          reason: "One detail is missing.",
+          suggestedAssumptions: [],
+        },
+        { status: "completed", artifacts: [], output: `${workflow} done`, exitCode: 0 },
+      ]);
+      const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+      await worker.tick();
+      const gate = repo.listHumanGates(item.id)[0]!;
+      expect(gate.stageKey).toBeUndefined();
+      repo.respondToInputGate(gate.id, gate.requestHash, "the durable path");
+      await worker.tick();
+
+      expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+      expect(repo.listRuns(item.id)).toHaveLength(1);
+      expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id)).toEqual([]);
+      expect(repo.listArtifacts(item.id)).toHaveLength(1);
+      expect(adapter.prompts[1]).toContain(`Workflow: ${workflow}`);
+      expect(adapter.prompts[1]).toContain("Response: the durable path");
+    },
+  );
+
+  it("cancels a run while it is parked for input", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const worker = new Worker(repo, {
+      adapters: [new FakeAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      }])],
+      runtimeDirectory: directory,
+    });
+    await worker.tick();
+
+    expect(await worker.cancel(item.id)).toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repo.listRuns(item.id)[0]?.status).toBe("cancelled");
+    expect(repo.listHumanGates(item.id)[0]?.status).toBe("cancelled");
+    expect(repo.listArtifacts(item.id)).toEqual([]);
+    expect(repo.listReviews(item.id)).toEqual([]);
+  });
+
+  it("lets cancellation override a needs-input result at the parking boundary", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const pauseRunForInput = repo.pauseRunForInput.bind(repo);
+    repo.pauseRunForInput = (...args) => {
+      repo.requestCancellation(item.id);
+      return pauseRunForInput(...args);
+    };
+    const worker = new Worker(repo, {
+      adapters: [new FakeAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      }])],
+      runtimeDirectory: directory,
+    });
+
+    await expect(worker.tick()).resolves.toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repo.listRuns(item.id)[0]?.status).toBe("cancelled");
+    expect(repo.listHumanGates(item.id)).toEqual([]);
+    expect(repo.listArtifacts(item.id)).toEqual([]);
+    expect(repo.listReviews(item.id)).toEqual([]);
+  });
+
+  it("interrupts a claimed continuation when the worker shuts down", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const firstWorker = new Worker(repo, {
+      adapters: [new FakeAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      }])],
+      runtimeDirectory: directory,
+    });
+    await firstWorker.tick();
+    const gate = repo.listHumanGates(item.id)[0]!;
+    const parkedToken = repo.listRuns(item.id)[0]!.attemptToken;
+    repo.respondToInputGate(gate.id, gate.requestHash, "everything");
+    let started!: () => void;
+    const adapterStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const adapter: AgentAdapter = {
+      name: "fake",
+      start: (_request, signal) => new Promise((resolve) => {
+        started();
+        signal.addEventListener(
+          "abort",
+          () => resolve({ status: "cancelled", output: "" }),
+          { once: true },
+        );
+      }),
+    };
+    const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    const tick = worker.tick();
+    await adapterStarted;
+    expect(repo.listRuns(item.id)[0]?.attemptToken).not.toBe(parkedToken);
+    await worker.stop();
+    await tick;
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({ attemptNumber: 1, status: "failed", leaseExpiresAt: undefined }),
+    ]);
+    expect(repo.listArtifacts(item.id)).toEqual([]);
+    expect(repo.listReviews(item.id)).toEqual([]);
   });
 
   it("redacts exact runtime secrets before writing the final artifact", async () => {

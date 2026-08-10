@@ -9,7 +9,6 @@ import {
 import { ArticleWorkflowBlockedError } from "../article/context-pack.js";
 import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redaction.js";
 import { decideSideEffect } from "../core/side-effect-policy.js";
-import type { WorkItem } from "../core/schema.js";
 import {
   AgentRepository,
   RunAttemptNotActiveError,
@@ -20,6 +19,7 @@ import {
 import type { AgentAdapter, AgentRequest, AgentResult, ProcessIdentity } from "./adapter.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
+import { buildInvocationContext } from "./context-pack.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { terminateOwnedProcessGroup } from "./process.js";
 import { executeGeneralStages } from "./stage-executor.js";
@@ -63,17 +63,6 @@ export function getAdapter(name: string): AgentAdapter {
   }
 }
 
-function promptFor(item: WorkItem): string {
-  return JSON.stringify({
-    title: item.title,
-    workflow: item.workflow,
-    payload: item.payload,
-    source: item.source,
-    source_url: item.source_url,
-    project: item.project,
-  });
-}
-
 function redactedText(
   repository: AgentRepository,
   value: string | undefined,
@@ -84,18 +73,14 @@ function redactedText(
   return Buffer.from(redacted).subarray(0, maxBytes).toString("utf8");
 }
 
+type FinalAgentResult = Exclude<AgentResult, { status: "needs_input" }>;
+
 function finishInput(
   repository: AgentRepository,
   claim: ClaimedRun,
-  result: AgentResult,
+  result: FinalAgentResult,
   maxOutputBytes: number,
 ): FinishRunInput {
-  if (result.status === "needs_input") {
-    return {
-      state: "blocked",
-      errorSummary: redactedText(repository, result.reason, maxOutputBytes),
-    };
-  }
   const output = redactedText(repository, result.output, maxOutputBytes);
   const diagnostics = "diagnostics" in result ? result.diagnostics?.join("\n") : undefined;
   const error = "error" in result ? result.error : undefined;
@@ -274,6 +259,13 @@ export class Worker {
   }
 
   async cancel(workItemId: string): Promise<boolean> {
+    const pendingInput = this.repository.listHumanGates(workItemId)
+      .filter((gate) => gate.status === "pending")
+      .at(-1);
+    if (pendingInput !== undefined) {
+      this.repository.cancelInputGate(pendingInput.id, pendingInput.requestHash);
+      return true;
+    }
     if (!this.repository.requestCancellation(workItemId)) return false;
     const operation = this.activeTick;
     if (
@@ -433,7 +425,10 @@ export class Worker {
       }
     }
     if (this.stopping && resumedClaim === undefined) return false;
-    const claim = resumedClaim ?? this.repository.claimNext({ leaseMs: this.leaseMs });
+    const continuedClaim = resumedClaim === undefined
+      ? this.repository.claimInputContinuation({ leaseMs: this.leaseMs })
+      : undefined;
+    const claim = resumedClaim ?? continuedClaim ?? this.repository.claimNext({ leaseMs: this.leaseMs });
     if (!claim) return false;
     if (this.stopping) {
       try {
@@ -443,11 +438,25 @@ export class Worker {
       }
       return true;
     }
-    return this.processClaim(claim, { resumed: resumedClaim !== undefined });
+    const continuationGate = continuedClaim === undefined
+      ? undefined
+      : this.repository.listHumanGates(claim.workItem.id)
+          .filter((gate) => gate.runId === claim.run.id && gate.status === "responded")
+          .at(-1);
+    if (continuedClaim !== undefined && continuationGate === undefined) {
+      throw new Error("Continued run has no responded input gate");
+    }
+    return this.processClaim(claim, {
+      reuseDirectory: resumedClaim !== undefined || continuedClaim !== undefined,
+      continuationGateId: continuationGate?.id,
+    });
   }
 
-  private async processClaim(claim: ClaimedRun, options: { resumed: boolean }): Promise<boolean> {
-    const { runDirectory, homeDirectory } = options.resumed
+  private async processClaim(
+    claim: ClaimedRun,
+    options: { reuseDirectory: boolean; continuationGateId?: string },
+  ): Promise<boolean> {
+    const { runDirectory, homeDirectory } = options.reuseDirectory
       ? reuseRunDirectory(this.runtimeDirectory, claim.run.id)
       : createRunDirectory(this.runtimeDirectory, claim.run.id);
 
@@ -503,49 +512,68 @@ export class Worker {
         const versionedGeneral = claim.workItem.workflow === "general"
           && claim.run.workflowId === "general"
           && claim.run.workflowVersion !== undefined;
+        let invocationPrompt: string | undefined;
         try {
-          const startAdapter = async (prompt: string): Promise<AgentResult> => {
-            const request: AgentRequest = {
-              prompt,
-              cwd: runDirectory,
-              homeDirectory,
-              onProcessStarted: (identity) => {
-                this.repository.recordProcessIdentity(
-                  claim.run.id,
-                  claim.run.attemptToken,
-                  identity,
-                );
-              },
-              onProcessFinished: (identity) => {
-                this.repository.clearProcessIdentity(
-                  claim.run.id,
-                  claim.run.attemptToken,
-                  identity,
-                );
-              },
-              timeoutMs: this.timeoutMs,
-              maxOutputBytes: this.maxOutputBytes,
-            };
-            const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
-            return adapter.start(request, controller.signal);
-          };
-          result = versionedGeneral
-            ? await executeGeneralStages(this.repository, claim, {
-                prepare: () => { promptFor(claim.workItem); },
-                execute: async () => {
-                  try {
-                    return await startAdapter(promptFor(claim.workItem));
-                  } catch (error) {
-                    return failedAgentResult(error, true);
-                  }
-                },
-              })
-            : await startAdapter(prepared?.prompt ?? promptFor(claim.workItem));
+          invocationPrompt = claim.workItem.workflow === "article"
+            ? undefined
+            : buildInvocationContext({
+                workItem: claim.workItem,
+                humanGates: options.continuationGateId === undefined
+                  ? []
+                  : this.repository.listHumanGates(claim.workItem.id)
+                      .filter((gate) => gate.runId === claim.run.id),
+                currentObjective: options.continuationGateId === undefined
+                  ? "Complete the requested work."
+                  : "Continue the interrupted execution stage.",
+              });
         } catch (error) {
-          result = failedAgentResult(error, !versionedGeneral);
+          result = failedAgentResult(error, false);
+        }
+        if (result === undefined) {
+          try {
+            const startAdapter = async (prompt: string): Promise<AgentResult> => {
+              const request: AgentRequest = {
+                prompt,
+                cwd: runDirectory,
+                homeDirectory,
+                onProcessStarted: (identity) => {
+                  this.repository.recordProcessIdentity(
+                    claim.run.id,
+                    claim.run.attemptToken,
+                    identity,
+                  );
+                },
+                onProcessFinished: (identity) => {
+                  this.repository.clearProcessIdentity(
+                    claim.run.id,
+                    claim.run.attemptToken,
+                    identity,
+                  );
+                },
+                timeoutMs: this.timeoutMs,
+                maxOutputBytes: this.maxOutputBytes,
+              };
+              const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
+              return adapter.start(request, controller.signal);
+            };
+            result = versionedGeneral
+              ? await executeGeneralStages(this.repository, claim, {
+                  prepare: () => { void invocationPrompt; },
+                  execute: async () => {
+                    try {
+                      return await startAdapter(invocationPrompt!);
+                    } catch (error) {
+                      return failedAgentResult(error, true);
+                    }
+                  },
+                }, options.continuationGateId)
+              : await startAdapter(prepared?.prompt ?? invocationPrompt!);
+          } catch (error) {
+            result = failedAgentResult(error, !versionedGeneral);
+          }
         }
 
-        if (prepared !== undefined) {
+        if (prepared !== undefined && result !== undefined && result.status !== "needs_input") {
           articleResult = this.articleWorkflow.complete(
             claim.workItem,
             runDirectory,
@@ -571,6 +599,33 @@ export class Worker {
         }
         return true;
       }
+      if (result?.status === "needs_input") {
+        try {
+          this.repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {
+            questions: result.questions,
+            reason: result.reason,
+            suggestedAssumptions: result.suggestedAssumptions,
+          });
+        } catch (error) {
+          if (!(error instanceof RunAttemptNotActiveError)) throw error;
+          const currentRun = this.repository.listRuns(claim.workItem.id)
+            .find((run) => run.id === claim.run.id);
+          if (
+            currentRun?.attemptToken === claim.run.attemptToken
+            && currentRun.status === "cancelling"
+          ) {
+            try {
+              this.repository.finishRun(claim.run.id, claim.run.attemptToken, {
+                state: "cancelled",
+                errorSummary: "Cancellation requested",
+              });
+            } catch (finishError) {
+              if (!(finishError instanceof RunAttemptNotActiveError)) throw finishError;
+            }
+          }
+        }
+        return true;
+      }
       const input = preparationInput
         ?? (articleResult === undefined
           ? finishInput(this.repository, claim, result!, this.maxOutputBytes)
@@ -589,7 +644,6 @@ export class Worker {
       const retry =
         result !== undefined &&
         result.status !== "completed" &&
-        result.status !== "needs_input" &&
         result.status !== "cancelled" &&
         result.status !== "unsupported" &&
         result.transient === true &&
