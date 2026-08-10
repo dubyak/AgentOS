@@ -239,7 +239,7 @@ describe("AgentOS end-to-end recovery", () => {
       status: "completed",
       engine: "fake",
       workflowId: "general",
-      workflowVersion: "1.0.0",
+      workflowVersion: "1.1.0",
       output: expect.stringContaining("Fake agent completed"),
     });
     expect(verification.getReview(generalReview.id)?.status).toBe("approved");

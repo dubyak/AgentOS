@@ -1,0 +1,181 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository, type ClaimedRun } from "../src/db/repository.js";
+import { executeGeneralStages } from "../src/runner/stage-executor.js";
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function createClaim(sensitiveValues: readonly string[] = []): {
+  repository: AgentRepository;
+  claim: ClaimedRun;
+  database: ReturnType<typeof openDatabase>;
+} {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-stage-executor-"));
+  const database = openDatabase(join(directory, "agentos.sqlite"));
+  cleanups.push(() => {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const repository = new AgentRepository(database, { sensitiveValues });
+  const item = repository.ingest({
+    source: "test",
+    source_event_id: crypto.randomUUID(),
+    title: "Draft an update",
+    workflow: "general",
+    payload: { prompt: "Draft an update" },
+    requested_engine: "fake",
+  });
+  repository.transition(item.id, "ready");
+  const claim = repository.claimNext({ engine: "fake" });
+  if (!claim) throw new Error("Expected a claimed run");
+  return { repository, claim, database };
+}
+
+describe("executeGeneralStages", () => {
+  it("runs prepare before starting execute", async () => {
+    const { repository, claim } = createClaim();
+    const calls: string[] = [];
+
+    const result = await executeGeneralStages(repository, claim, {
+      prepare: () => { calls.push("prepare"); },
+      execute: async () => {
+        calls.push("execute");
+        return { status: "completed", output: "draft", exitCode: 0 };
+      },
+    });
+
+    expect(calls).toEqual(["prepare", "execute"]);
+    expect(result).toMatchObject({ status: "completed", output: "draft" });
+    expect(repository.listRunStages(claim.run.id).map(({ status }) => status)).toEqual([
+      "passed",
+      "running",
+      "pending",
+    ]);
+  });
+
+  it("does not repeat a prepare stage that already passed", async () => {
+    const { repository, claim } = createClaim();
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    const calls: string[] = [];
+
+    const result = await executeGeneralStages(repository, claim, {
+      prepare: () => { throw new Error("prepare must not repeat"); },
+      execute: async () => {
+        calls.push("execute");
+        return { status: "completed", output: "resumed", exitCode: 0 };
+      },
+    });
+
+    expect(calls).toEqual(["execute"]);
+    expect(result).toMatchObject({ status: "completed", output: "resumed" });
+    expect(repository.listRunStages(claim.run.id).map(({ status }) => status)).toEqual([
+      "passed",
+      "running",
+      "pending",
+    ]);
+  });
+
+  it("starts the second attempt of a retrying execute stage", async () => {
+    const { repository, claim, database } = createClaim();
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "failed");
+    database.prepare("UPDATE run_stages SET status = 'retrying' WHERE run_id = ? AND stage_key = 'execute'")
+      .run(claim.run.id);
+    const calls: string[] = [];
+
+    await executeGeneralStages(repository, claim, {
+      prepare: () => { throw new Error("prepare must not repeat"); },
+      execute: async () => {
+        calls.push("execute");
+        return { status: "completed", output: "retried", exitCode: 0 };
+      },
+    });
+
+    expect(calls).toEqual(["execute"]);
+    expect(repository.listRunStages(claim.run.id).map(({ status, attemptCount }) => ({
+      status,
+      attemptCount,
+    }))).toEqual([
+      { status: "passed", attemptCount: 1 },
+      { status: "running", attemptCount: 2 },
+      { status: "pending", attemptCount: 0 },
+    ]);
+  });
+
+  it("fails prepare without invoking execute and redacts the error", async () => {
+    const { repository, claim } = createClaim(["prepare-secret"]);
+    const calls: string[] = [];
+
+    const result = await executeGeneralStages(repository, claim, {
+      prepare: () => {
+        calls.push("prepare");
+        throw new Error("prepare-secret");
+      },
+      execute: async () => {
+        calls.push("execute");
+        return { status: "completed", output: "must not run" };
+      },
+    });
+
+    expect(calls).toEqual(["prepare"]);
+    expect(result).toMatchObject({ status: "failed", output: "", error: "[REDACTED]" });
+    expect(repository.listRunStages(claim.run.id).map(({ status, errorSummary }) => ({
+      status,
+      errorSummary,
+    }))).toEqual([
+      { status: "failed", errorSummary: "[REDACTED]" },
+      { status: "pending", errorSummary: undefined },
+      { status: "pending", errorSummary: undefined },
+    ]);
+  });
+
+  it("rejects malformed stage ordering before invoking a handler", async () => {
+    const { repository, claim, database } = createClaim();
+    database.prepare("UPDATE run_stages SET status = 'retrying' WHERE run_id = ? AND stage_key = 'execute'")
+      .run(claim.run.id);
+    const calls: string[] = [];
+
+    await expect(executeGeneralStages(repository, claim, {
+      prepare: () => { calls.push("prepare"); },
+      execute: async () => {
+        calls.push("execute");
+        return { status: "completed", output: "must not run" };
+      },
+    })).rejects.toThrow("General workflow stages are out of order");
+
+    expect(calls).toEqual([]);
+  });
+
+  it("rejects an exhausted execute stage before invoking a handler", async () => {
+    const { repository, claim, database } = createClaim();
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    database.prepare(`
+      UPDATE run_stages SET status = 'retrying', attempt_count = 2
+      WHERE run_id = ? AND stage_key = 'execute'
+    `).run(claim.run.id);
+    const calls: string[] = [];
+
+    await expect(executeGeneralStages(repository, claim, {
+      prepare: () => { calls.push("prepare"); },
+      execute: async () => {
+        calls.push("execute");
+        return { status: "completed", output: "must not run" };
+      },
+    })).rejects.toThrow("Stage attempt limit reached: execute");
+
+    expect(calls).toEqual([]);
+  });
+});

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   GENERAL_WORKFLOW_V1,
+  GENERAL_WORKFLOW_V1_1,
   parseWorkflowDefinition,
 } from "../src/workflows/definition.js";
 
@@ -22,6 +23,21 @@ describe("workflow definitions", () => {
     expect(Object.isFrozen(GENERAL_WORKFLOW_V1)).toBe(true);
     expect(Object.isFrozen(GENERAL_WORKFLOW_V1.stages)).toBe(true);
     expect(GENERAL_WORKFLOW_V1.stages.every(Object.isFrozen)).toBe(true);
+  });
+
+  it("defines the immutable general 1.1.0 workflow with its exact ordered stages", () => {
+    expect(GENERAL_WORKFLOW_V1_1).toEqual({
+      id: "general",
+      version: "1.1.0",
+      stages: [
+        { key: "prepare", kind: "deterministic", maxAttempts: 2 },
+        { key: "execute", kind: "agent", maxAttempts: 2 },
+        { key: "review", kind: "human_gate", maxAttempts: 1 },
+      ],
+      completionGate: "review",
+    });
+    expect(Object.isFrozen(GENERAL_WORKFLOW_V1_1)).toBe(true);
+    expect(Object.isFrozen(GENERAL_WORKFLOW_V1_1.stages)).toBe(true);
   });
 
   it("rejects unknown definition and stage keys", () => {

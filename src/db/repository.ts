@@ -12,7 +12,12 @@ import {
   workItemSchema,
 } from "../core/schema.js";
 import { assertTransition } from "../core/transitions.js";
-import { GENERAL_WORKFLOW_V1, type WorkflowStageKind } from "../workflows/definition.js";
+import {
+  parseWorkflowDefinition,
+  type WorkflowDefinition,
+  type WorkflowStageKind,
+} from "../workflows/definition.js";
+import { defaultWorkflowDefinition, workflowDefinition } from "../workflows/registry.js";
 
 type Row = Record<string, SQLOutputValue>;
 type JsonValue = z.infer<ReturnType<typeof z.json>>;
@@ -68,6 +73,7 @@ export interface RunStageRecord {
   kind: WorkflowStageKind;
   position: number;
   status: RunStageStatus;
+  attemptCount: number;
   startedAt?: string;
   endedAt?: string;
   output?: string;
@@ -117,6 +123,10 @@ export interface StaleRunRecoveryClaim {
   run: RunRecord;
   recoveryToken: string;
 }
+
+export type StagedRecoveryResult =
+  | { kind: "resumed"; claim: ClaimedRun }
+  | { kind: "exhausted"; workItem: WorkItem };
 
 export interface FinishRunInput {
   state: "needs_review" | "blocked" | "failed" | "cancelled" | "completed";
@@ -271,6 +281,7 @@ function mapRunStage(row: Row): RunStageRecord {
     kind: value(row, "kind") as WorkflowStageKind,
     position: numberValue(row, "position"),
     status: value(row, "status") as RunStageStatus,
+    attemptCount: numberValue(row, "attempt_count"),
     startedAt: optionalString(row, "started_at"),
     endedAt: optionalString(row, "ended_at"),
     output: optionalString(row, "output_text"),
@@ -419,6 +430,32 @@ export class AgentRepository {
       .map(mapRunStage);
   }
 
+  getRunWorkflowDefinition(runId: string): WorkflowDefinition {
+    const run = this.requireRun(runId);
+    if (!run.workflowId || !run.workflowVersion) {
+      throw new Error(`Run has no staged workflow definition: ${runId}`);
+    }
+    const builtIn = workflowDefinition(run.workflowId, run.workflowVersion);
+    if (!builtIn) {
+      throw new Error(`Unknown workflow definition: ${run.workflowId}@${run.workflowVersion}`);
+    }
+    const stored = this.database
+      .prepare(`
+        SELECT definition_json, definition_hash FROM workflow_versions
+        WHERE workflow_id = ? AND version = ?
+      `)
+      .get(run.workflowId, run.workflowVersion);
+    const builtInHash = this.hashPayload(JSON.stringify(builtIn));
+    if (
+      !stored
+      || value(stored, "definition_hash") !== this.hashPayload(value(stored, "definition_json"))
+      || value(stored, "definition_hash") !== builtInHash
+    ) {
+      throw new Error(`Workflow definition hash mismatch: ${run.workflowId}@${run.workflowVersion}`);
+    }
+    return parseWorkflowDefinition(parseJson(value(stored, "definition_json")));
+  }
+
   transitionRunStage(
     runId: string,
     attemptToken: string,
@@ -445,7 +482,7 @@ export class AgentRepository {
       }
       const allowed = stage.kind === "human_gate"
         ? stage.status === "pending" && status === "waiting_for_human"
-        : stage.status === "pending" && status === "running"
+        : (stage.status === "pending" || (run.workflowId === "general" && stage.status === "retrying")) && status === "running"
           || stage.status === "running" && (status === "passed" || status === "failed" || status === "cancelled");
       const skipping = stage.status === "pending" && status === "skipped";
       if (!allowed && !skipping) {
@@ -465,6 +502,15 @@ export class AgentRepository {
         throw new Error(`Stage ${stageKey} can only be skipped after an earlier failure or cancellation`);
       }
 
+      const startingNonHumanStage = stage.kind !== "human_gate" && status === "running";
+      if (startingNonHumanStage && run.workflowId === "general") {
+        const definition = this.getRunWorkflowDefinition(runId);
+        const stageDefinition = definition.stages.find((candidate) => candidate.key === stageKey);
+        if (!stageDefinition || stage.attemptCount >= stageDefinition.maxAttempts) {
+          throw new Error(`Stage attempt limit reached: ${stageKey}`);
+        }
+      }
+
       const output = result.output === undefined ? undefined : String(this.redact(result.output));
       const errorSummary = result.errorSummary === undefined
         ? undefined
@@ -476,7 +522,8 @@ export class AgentRepository {
         SET status = ?,
             started_at = CASE WHEN ? = 1 THEN ? ELSE started_at END,
             ended_at = CASE WHEN ? = 1 THEN ? ELSE ended_at END,
-            output_text = ?, error_summary = ?
+            output_text = ?, error_summary = ?,
+            attempt_count = attempt_count + CASE WHEN ? = 1 THEN 1 ELSE 0 END
         WHERE id = ?
       `).run(
         status,
@@ -486,12 +533,14 @@ export class AgentRepository {
         timestamp,
         output ?? null,
         errorSummary ?? null,
+        startingNonHumanStage ? 1 : 0,
         stage.id,
       );
       this.appendEvent(run.workItemId, runId, "stage.transitioned", {
         stage_key: stageKey,
         from: stage.status,
         to: status,
+        attempt_count: stage.attemptCount + (startingNonHumanStage ? 1 : 0),
       }, timestamp);
       return mapRunStage(this.database.prepare("SELECT * FROM run_stages WHERE id = ?").get(stage.id)!);
     });
@@ -559,7 +608,7 @@ export class AgentRepository {
         .get(workItemId);
       const attemptNumber = numberValue(attemptRow!, "attempts") + 1;
       const workflow = value(candidate, "workflow");
-      const workflowDefinition = workflow === "general" ? GENERAL_WORKFLOW_V1 : undefined;
+      const workflowDefinition = workflow === "general" ? defaultWorkflowDefinition(workflow) : undefined;
       if (workflowDefinition) this.registerWorkflowDefinition(workflowDefinition, now);
 
       assertTransition(value(candidate, "state") as WorkState, "running");
@@ -808,7 +857,6 @@ export class AgentRepository {
       if (
         staged
         && run.workflowId === "general"
-        && run.workflowVersion === "1.0.0"
         && effectiveResult.state === "completed"
       ) {
         throw new Error("Staged general runs must complete through review approval");
@@ -962,34 +1010,8 @@ export class AgentRepository {
     expectedIdentity?: PersistedProcessIdentity,
   ): WorkItem {
     return transaction(this.database, () => {
-      const row = this.database
-        .prepare(`
-          SELECT * FROM runs
-          WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
-            AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
-        `)
-        .get(runId, recoveryToken, now.toISOString());
-      if (!row) throw new RunAttemptNotActiveError();
-      const run = mapRun(row);
-      const processIdentityAbsent = run.processId === undefined
-        && run.processGroupId === undefined
-        && run.processStartedAt === undefined
-        && run.processOwnershipToken === undefined;
-      const processIdentityComplete = run.processId !== undefined
-        && run.processGroupId !== undefined
-        && run.processStartedAt !== undefined
-        && run.processOwnershipToken !== undefined;
-      const processIdentityMatches = expectedIdentity !== undefined
-        && run.processId === expectedIdentity.pid
-        && run.processGroupId === expectedIdentity.processGroupId
-        && run.processStartedAt === expectedIdentity.startedAt
-        && run.processOwnershipToken === expectedIdentity.ownershipToken;
-      if (
-        (outcome === "not_running" && !processIdentityAbsent && !processIdentityMatches)
-        || (outcome === "terminated" && (!processIdentityComplete || !processIdentityMatches))
-      ) {
-        throw new RunAttemptNotActiveError();
-      }
+      const run = this.requireActiveRecoveryRun(runId, recoveryToken, now.toISOString());
+      this.validateProcessRecoveryIdentity(run, outcome, expectedIdentity);
       const item = this.requireWorkItem(run.workItemId);
       const timestamp = now.toISOString();
       const ownershipBlocked = outcome === "unverified";
@@ -1010,6 +1032,7 @@ export class AgentRepository {
         userCancelled ? "cancelled" : "failed",
         timestamp,
         { errorSummary },
+        ownershipBlocked || userCancelled,
       );
       this.database
         .prepare(`
@@ -1038,6 +1061,122 @@ export class AgentRepository {
         timestamp,
       );
       return this.requireWorkItem(item.id);
+    });
+  }
+
+  resumeRecoveredStagedRun(
+    runId: string,
+    recoveryToken: string,
+    outcome: ProcessRecoveryOutcome,
+    now = new Date(),
+    expectedIdentity?: PersistedProcessIdentity,
+  ): StagedRecoveryResult {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRecoveryRun(runId, recoveryToken, timestamp);
+      this.validateProcessRecoveryIdentity(run, outcome, expectedIdentity);
+      if (run.status === "cancelling" || outcome === "unverified") {
+        throw new RunAttemptNotActiveError();
+      }
+
+      const definition = this.getRunWorkflowDefinition(run.id);
+      const stages = this.listRunStages(run.id);
+      const stagesMatch = stages.length === definition.stages.length
+        && stages.every((stage, position) => {
+          const expected = definition.stages[position];
+          return expected !== undefined
+            && stage.stageKey === expected.key
+            && stage.kind === expected.kind
+            && stage.position === position;
+        });
+      if (!stagesMatch) {
+        throw new Error(
+          `Persisted stages do not match workflow definition: ${definition.id}@${definition.version}`,
+        );
+      }
+
+      const firstUnfinishedIndex = stages.findIndex((stage) => (
+        stage.status === "pending" || stage.status === "running" || stage.status === "retrying"
+      ));
+      const firstUnfinished = stages[firstUnfinishedIndex];
+      const prefixIsComplete = firstUnfinishedIndex >= 0
+        && stages.slice(0, firstUnfinishedIndex).every((stage) => (
+          stage.status === "passed"
+        ));
+      const suffixIsRecoverable = firstUnfinished !== undefined
+        && stages.slice(firstUnfinishedIndex + 1).every((stage) => (
+          stage.status === "pending" || stage.status === "retrying"
+        ));
+      if (!firstUnfinished || !prefixIsComplete || !suffixIsRecoverable) {
+        throw new Error(`Recovered staged run has inconsistent stage state: ${run.id}`);
+      }
+
+      this.database.prepare(`
+        UPDATE runs
+        SET process_id = NULL, process_group_id = NULL, process_started_at = NULL,
+            process_ownership_token = NULL, updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running')
+      `).run(timestamp, run.id, recoveryToken);
+
+      const stageDefinition = definition.stages[firstUnfinishedIndex]!;
+      if (
+        (firstUnfinished.status === "running" || firstUnfinished.status === "retrying")
+        && firstUnfinished.attemptCount >= stageDefinition.maxAttempts
+      ) {
+        const errorSummary = `Stage attempt limit reached: ${firstUnfinished.stageKey}`;
+        this.updateSettledStage(run, firstUnfinished, "failed", timestamp, { errorSummary });
+        for (const stage of stages.slice(firstUnfinishedIndex + 1)) {
+          if (stage.status === "pending" || stage.status === "retrying") {
+            this.updateSettledStage(run, stage, "skipped", timestamp);
+          }
+        }
+        this.database.prepare(`
+          UPDATE runs
+          SET status = 'failed', lease_expires_at = NULL, ended_at = ?, error_summary = ?,
+              updated_at = ?
+          WHERE id = ? AND attempt_token = ?
+        `).run(timestamp, errorSummary, timestamp, run.id, recoveryToken);
+        this.database
+          .prepare("UPDATE work_items SET state = 'failed', updated_at = ? WHERE id = ?")
+          .run(timestamp, run.workItemId);
+        this.appendEvent(run.workItemId, run.id, "run.finished", {
+          state: "failed",
+          exit_code: null,
+          error_summary: errorSummary,
+        }, timestamp);
+        return { kind: "exhausted", workItem: this.requireWorkItem(run.workItemId) };
+      }
+
+      if (firstUnfinished.status === "running") {
+        this.database
+          .prepare("UPDATE run_stages SET status = 'retrying' WHERE id = ?")
+          .run(firstUnfinished.id);
+        this.appendEvent(run.workItemId, run.id, "stage.transitioned", {
+          stage_key: firstUnfinished.stageKey,
+          from: "running",
+          to: "retrying",
+          attempt_count: firstUnfinished.attemptCount,
+        }, timestamp);
+      }
+      this.database.prepare(`
+        UPDATE runs SET status = 'running', updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running')
+      `).run(timestamp, run.id, recoveryToken);
+      this.database
+        .prepare("UPDATE work_items SET state = 'running', updated_at = ? WHERE id = ?")
+        .run(timestamp, run.workItemId);
+      this.appendEvent(run.workItemId, run.id, "run.resumed", {
+        attempt: run.attemptNumber,
+        stage_key: firstUnfinished.stageKey,
+        process_recovery: outcome,
+      }, timestamp);
+      return {
+        kind: "resumed",
+        claim: {
+          run: this.requireRun(run.id),
+          workItem: this.requireWorkItem(run.workItemId),
+        },
+      };
     });
   }
 
@@ -1331,7 +1470,7 @@ export class AgentRepository {
   }
 
   private registerWorkflowDefinition(
-    definition: typeof GENERAL_WORKFLOW_V1,
+    definition: WorkflowDefinition,
     createdAt: string,
   ): void {
     const definitionJson = JSON.stringify(definition);
@@ -1355,6 +1494,7 @@ export class AgentRepository {
     outcome: "review" | "failed" | "cancelled",
     timestamp: string,
     result: RunStageResult = {},
+    allowSkippedPrefix = false,
   ): void {
     const stages = this.listRunStages(run.id);
     if (stages.length === 0) return;
@@ -1397,7 +1537,9 @@ export class AgentRepository {
       : stages.findIndex(isNonterminal);
     if (terminalIndex < 0) throw new Error("Run outcome contradicts terminal stage history");
     const terminalStage = stages[terminalIndex]!;
-    if (stages.slice(0, terminalIndex).some((stage) => stage.status !== "passed")) {
+    if (stages.slice(0, terminalIndex).some((stage) => (
+      stage.status !== "passed" && (!allowSkippedPrefix || stage.status !== "skipped")
+    ))) {
       throw new Error("Run outcome contradicts terminal stage history");
     }
     if (existingTerminal >= 0 && terminalStage.status !== outcome) {
@@ -1453,6 +1595,7 @@ export class AgentRepository {
       stage_key: stage.stageKey,
       from: stage.status,
       to: status,
+      attempt_count: stage.attemptCount,
     }, timestamp);
   }
 
@@ -1482,6 +1625,48 @@ export class AgentRepository {
       .get(runId, attemptToken, timestamp);
     if (!row) throw new RunAttemptNotActiveError();
     return mapRun(row);
+  }
+
+  private requireActiveRecoveryRun(
+    runId: string,
+    recoveryToken: string,
+    timestamp: string,
+  ): RunRecord {
+    const row = this.database
+      .prepare(`
+        SELECT * FROM runs
+        WHERE id = ? AND attempt_token = ? AND status IN ('claimed', 'running', 'cancelling')
+          AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?
+      `)
+      .get(runId, recoveryToken, timestamp);
+    if (!row) throw new RunAttemptNotActiveError();
+    return mapRun(row);
+  }
+
+  private validateProcessRecoveryIdentity(
+    run: RunRecord,
+    outcome: ProcessRecoveryOutcome,
+    expectedIdentity?: PersistedProcessIdentity,
+  ): void {
+    const processIdentityAbsent = run.processId === undefined
+      && run.processGroupId === undefined
+      && run.processStartedAt === undefined
+      && run.processOwnershipToken === undefined;
+    const processIdentityComplete = run.processId !== undefined
+      && run.processGroupId !== undefined
+      && run.processStartedAt !== undefined
+      && run.processOwnershipToken !== undefined;
+    const processIdentityMatches = expectedIdentity !== undefined
+      && run.processId === expectedIdentity.pid
+      && run.processGroupId === expectedIdentity.processGroupId
+      && run.processStartedAt === expectedIdentity.startedAt
+      && run.processOwnershipToken === expectedIdentity.ownershipToken;
+    if (
+      (outcome === "not_running" && !processIdentityAbsent && !processIdentityMatches)
+      || (outcome === "terminated" && (!processIdentityComplete || !processIdentityMatches))
+    ) {
+      throw new RunAttemptNotActiveError();
+    }
   }
 
   private requireReview(id: string): ReviewRecord {

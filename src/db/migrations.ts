@@ -144,6 +144,16 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 4,
+    sql: `
+      ALTER TABLE run_stages ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0
+        CHECK (attempt_count >= 0);
+      UPDATE run_stages
+      SET attempt_count = 1
+      WHERE status IN ('running', 'retrying', 'passed', 'failed', 'cancelled');
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {
