@@ -34,6 +34,10 @@ import { CodexAdapter } from "./codex-adapter.js";
 import { buildInvocationContext } from "./context-pack.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { terminateOwnedProcessGroup } from "./process.js";
+import {
+  executePlanningStages,
+  recoverPlanningCheckpoint,
+} from "./planning-executor.js";
 import { executeGeneralStages } from "./stage-executor.js";
 import {
   ArticleWorkflow,
@@ -109,6 +113,14 @@ function finishInput(
         classification: claim.workItem.classification,
       });
       if (delivery.approval === "automatic") {
+        return {
+          state: "completed",
+          output,
+          errorSummary,
+          exitCode: result.exitCode,
+        };
+      }
+      if (claim.run.yolo) {
         return {
           state: "completed",
           output,
@@ -372,6 +384,16 @@ export class Worker {
       this.repository.cancelInputGate(pendingInput.id, pendingInput.requestHash);
       return true;
     }
+    const pendingReview = this.repository.listReviews(workItemId)
+      .filter((review) => (
+        review.status === "pending"
+        && (review.action === "agent.plan" || review.action === "agent.output")
+      ))
+      .at(-1);
+    if (pendingReview !== undefined) {
+      this.repository.cancelPendingReview(pendingReview.id, pendingReview.payloadHash);
+      return true;
+    }
     if (!this.repository.requestCancellation(workItemId)) return false;
     const operation = this.activeTick;
     if (
@@ -456,6 +478,7 @@ export class Worker {
   private async processNext(): Promise<boolean> {
     let resumedClaim: ClaimedRun | undefined;
     let recoveredArticleOutput = false;
+    let recoveredPlanReview = false;
     for (const staleRun of this.repository.listStaleRuns()) {
       const recoveryClaim = this.repository.claimStaleRun(staleRun, new Date(), this.leaseMs);
       if (recoveryClaim === undefined) continue;
@@ -530,6 +553,19 @@ export class Worker {
               claimedRun.id,
               preserveArticleOutput,
             );
+            const recoveredWorkItem = this.repository.getWorkItem(claimedRun.workItemId);
+            if (
+              recoveredWorkItem !== undefined
+              && (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding")
+              && recoverPlanningCheckpoint(
+                this.repository,
+                { run: claimedRun, workItem: recoveredWorkItem },
+                runDirectory,
+              )
+            ) {
+              recoveredPlanReview = true;
+              break;
+            }
             const recovered = this.repository.resumeRecoveredStagedRun(
               claimedRun.id,
               recoveryClaim.recoveryToken,
@@ -564,11 +600,18 @@ export class Worker {
         if (!(error instanceof RunAttemptNotActiveError)) throw error;
       }
     }
+    if (recoveredPlanReview) return true;
     if (this.stopping && resumedClaim === undefined) return false;
-    const continuedClaim = resumedClaim === undefined
+    const inputContinuedClaim = resumedClaim === undefined
       ? this.repository.claimInputContinuation({ leaseMs: this.leaseMs })
       : undefined;
-    const claim = resumedClaim ?? continuedClaim ?? this.repository.claimNext({ leaseMs: this.leaseMs });
+    const planContinuedClaim = resumedClaim === undefined && inputContinuedClaim === undefined
+      ? this.repository.claimPlanContinuation({ leaseMs: this.leaseMs })
+      : undefined;
+    const claim = resumedClaim
+      ?? inputContinuedClaim
+      ?? planContinuedClaim
+      ?? this.repository.claimNext({ leaseMs: this.leaseMs });
     if (!claim) return false;
     if (this.stopping) {
       try {
@@ -578,12 +621,12 @@ export class Worker {
       }
       return true;
     }
-    const interactionGate = resumedClaim === undefined && continuedClaim === undefined
+    const interactionGate = resumedClaim === undefined && inputContinuedClaim === undefined
       ? undefined
       : this.repository.listHumanGates(claim.workItem.id)
           .filter((gate) => gate.runId === claim.run.id && gate.status === "responded")
           .at(-1);
-    if (continuedClaim !== undefined && interactionGate === undefined) {
+    if (inputContinuedClaim !== undefined && interactionGate === undefined) {
       throw new Error("Continued run has no responded input gate");
     }
     const recoveredWaitingForInput = resumedClaim !== undefined
@@ -593,11 +636,13 @@ export class Worker {
       throw new Error("Recovered continuation has no responded input gate");
     }
     return this.processClaim(claim, {
-      reuseDirectory: resumedClaim !== undefined || continuedClaim !== undefined,
+      reuseDirectory: resumedClaim !== undefined
+        || inputContinuedClaim !== undefined
+        || planContinuedClaim !== undefined,
       recovered: resumedClaim !== undefined,
       recoverArticleOutput: recoveredArticleOutput,
       interactionGateId: interactionGate?.id,
-      continuationGateId: continuedClaim !== undefined || recoveredWaitingForInput
+      continuationGateId: inputContinuedClaim !== undefined || recoveredWaitingForInput
         ? interactionGate?.id
         : undefined,
     });
@@ -689,6 +734,7 @@ export class Worker {
       },
     };
     let result: AgentResult | undefined;
+    let waitingForPlanReview = false;
     let prepared: PreparedArticleWorkflow | undefined;
     let articleResult: CompletedArticleWorkflow | undefined;
     let preparationInput: FinishRunInput | undefined;
@@ -749,14 +795,19 @@ export class Worker {
       }
 
       if (!fenced && preparationInput === undefined) {
-        const versionedPolicyWorkflow = (
+        const versionedStagedWorkflow = (
           claim.workItem.workflow === "general" || claim.workItem.workflow === "coding"
         )
           && claim.run.workflowId === claim.workItem.workflow
           && claim.run.workflowVersion !== undefined;
+        const versionedPolicyWorkflow = versionedStagedWorkflow
+          && claim.run.resolvedMode !== undefined
+          && claim.run.policySnapshot !== undefined;
         let invocationPrompt: string | undefined;
         try {
-          invocationPrompt = claim.workItem.workflow === "article"
+          invocationPrompt = versionedPolicyWorkflow
+            ? undefined
+            : claim.workItem.workflow === "article"
             ? undefined
             : buildInvocationContext({
                 workItem: claim.workItem,
@@ -798,20 +849,43 @@ export class Worker {
               const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
               return adapter.start(request, controller.signal);
             };
-            result = versionedPolicyWorkflow
-              ? await executeGeneralStages(this.repository, claim, {
-                  prepare: () => { void invocationPrompt; },
-                  execute: async () => {
-                    try {
-                      return await startAdapter(invocationPrompt!);
-                    } catch (error) {
-                      return failedAgentResult(error, true);
-                    }
-                  },
-                }, options.continuationGateId)
-              : await startAdapter(prepared?.prompt ?? invocationPrompt!);
+            if (versionedPolicyWorkflow) {
+              const invoke = async (prompt: string): Promise<AgentResult> => {
+                try {
+                  return await startAdapter(prompt);
+                } catch (error) {
+                  return failedAgentResult(error, true);
+                }
+              };
+              const outcome = await executePlanningStages(this.repository, claim, {
+                runDirectory,
+                prepare: () => {},
+                plan: invoke,
+                execute: invoke,
+              }, options.continuationGateId === undefined
+                ? undefined
+                : { inputGateId: options.continuationGateId });
+              if (outcome.kind === "waiting_for_plan_review") {
+                waitingForPlanReview = true;
+              } else {
+                result = outcome.result;
+              }
+            } else if (versionedStagedWorkflow) {
+              result = await executeGeneralStages(this.repository, claim, {
+                prepare: () => { void invocationPrompt; },
+                execute: async () => {
+                  try {
+                    return await startAdapter(invocationPrompt!);
+                  } catch (error) {
+                    return failedAgentResult(error, true);
+                  }
+                },
+              }, options.continuationGateId);
+            } else {
+              result = await startAdapter(prepared?.prompt ?? invocationPrompt!);
+            }
           } catch (error) {
-            result = failedAgentResult(error, !versionedPolicyWorkflow);
+            result = failedAgentResult(error, !versionedStagedWorkflow);
           }
         }
 
@@ -842,6 +916,7 @@ export class Worker {
         }
         return true;
       }
+      if (waitingForPlanReview) return true;
       if (result?.status === "needs_input") {
         try {
           this.repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {

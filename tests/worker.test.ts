@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -63,6 +64,24 @@ function enqueue(repo: AgentRepository, metadata?: Record<string, unknown>) {
     payload: { prompt: "Draft an update" },
     requested_engine: "fake",
     metadata,
+  });
+  return repo.transition(item.id, "ready");
+}
+
+function enqueueMode(
+  repo: AgentRepository,
+  mode: "plan" | "plan_only" | "agent_selected" | "deliberate",
+  yolo = false,
+) {
+  const item = repo.ingest({
+    source: "test",
+    source_event_id: crypto.randomUUID(),
+    title: "Draft an update",
+    workflow: "general",
+    mode,
+    yolo,
+    payload: { prompt: "Draft an update" },
+    requested_engine: "fake",
   });
   return repo.transition(item.id, "ready");
 }
@@ -136,6 +155,15 @@ class RecordingFakeAdapter extends FakeAdapter {
   }
 }
 
+function completedPlanningResult(plan: string): AgentResult {
+  return {
+    status: "completed",
+    artifacts: [],
+    output: JSON.stringify({ decision: "plan", plan }),
+    exitCode: 0,
+  };
+}
+
 describe("Worker", () => {
   it("claims a ready item and persists a redacted reviewable result", async () => {
     const repo = createRepository();
@@ -188,6 +216,146 @@ describe("Worker", () => {
       "artifact.created",
     ]);
   });
+
+  it("parks a plan, resumes the same run after approval, and creates output review", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueueMode(repo, "plan");
+    const adapter = new RecordingFakeAdapter([
+      completedPlanningResult("# Approved worker plan"),
+      { status: "completed", artifacts: [], output: "planned output", exitCode: 0 },
+    ]);
+    const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    await worker.tick();
+    const run = repo.listRuns(item.id)[0]!;
+    const planReview = repo.listReviews(item.id)[0]!;
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(planReview.action).toBe("agent.plan");
+    expect(repo.listArtifacts(item.id)).toHaveLength(1);
+    expect(adapter.prompts).toHaveLength(1);
+    expect(await worker.tick()).toBe(false);
+    expect(adapter.prompts).toHaveLength(1);
+
+    repo.approvePlanReview(planReview.id, planReview.payloadHash, "reviewer");
+    const fresh = enqueue(repo);
+    await worker.tick();
+
+    expect(repo.listRuns(item.id)).toHaveLength(1);
+    expect(repo.listRuns(item.id)[0]).toMatchObject({
+      id: run.id,
+      attemptNumber: run.attemptNumber,
+      status: "completed",
+      leaseExpiresAt: undefined,
+    });
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.getWorkItem(fresh.id)?.state).toBe("ready");
+    expect(repo.listReviews(item.id).map(({ action }) => action)).toEqual([
+      "agent.plan",
+      "agent.output",
+    ]);
+    expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).toEqual([
+      "agent.plan",
+      "agent.final_text",
+    ]);
+    expect(adapter.prompts).toHaveLength(2);
+    expect(adapter.prompts[1]).toContain("## Approved plan\n# Approved worker plan");
+  });
+
+  it("uses YOLO for direct execution and completion without planning or output review", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueueMode(repo, "plan", true);
+    const adapter = new RecordingFakeAdapter([
+      { status: "completed", artifacts: [], output: "fast output", exitCode: 0 },
+    ]);
+    const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    await worker.tick();
+
+    expect(adapter.prompts).toHaveLength(1);
+    expect(adapter.prompts[0]).not.toContain("planning invocation");
+    expect(repo.getWorkItem(item.id)?.state).toBe("completed");
+    expect(repo.listReviews(item.id)).toEqual([]);
+    expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).toEqual(["agent.final_text"]);
+  });
+
+  it("recovers a persisted planner-output checkpoint without invoking the planner again", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueueMode(repo, "plan");
+    const claimedAt = new Date(Date.now() - 2_000);
+    const claim = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running", {}, claimedAt);
+    createExistingRunDirectories(directory, claim.run.id);
+    const path = join(directory, "runs", claim.run.id, "plans", "round-1", "plan.md");
+    mkdirSync(join(directory, "runs", claim.run.id, "plans", "round-1"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    const plan = "# Restart-safe plan";
+    writeFileSync(path, plan, { encoding: "utf8", mode: 0o600 });
+    chmodSync(path, 0o400);
+    const hash = createHash("sha256").update(plan).digest("hex");
+    repo.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+      kind: "agent.plan",
+      path,
+      metadata: {
+        bytes: Buffer.byteLength(plan),
+        sha256: hash,
+        round: 1,
+        mode: "plan",
+        selected_mode: "plan",
+        reduced_deliberation: false,
+        media_type: "text/markdown",
+      },
+    }, claimedAt);
+    const adapter = new StubAdapter([
+      completedPlanningResult("# Must not replace checkpoint"),
+    ]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    expect(await worker.tick()).toBe(true);
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRuns(item.id)[0]).toMatchObject({
+      id: claim.run.id,
+      attemptNumber: claim.run.attemptNumber,
+      status: "running",
+      leaseExpiresAt: undefined,
+    });
+    expect(repo.listReviews(item.id)[0]).toMatchObject({
+      action: "agent.plan",
+      payload: { artifact_sha256: hash },
+    });
+  });
+
+  it.each(["agent.plan", "agent.output"] as const)(
+    "cancels a waiting %s gate without deleting completed artifacts",
+    async (action) => {
+      const { repo, directory } = createStore();
+      const item = action === "agent.plan" ? enqueueMode(repo, "plan") : enqueue(repo);
+      const adapter = new RecordingFakeAdapter([
+        action === "agent.plan"
+          ? completedPlanningResult("# Cancelled plan")
+          : { status: "completed", artifacts: [], output: "cancelled output", exitCode: 0 },
+      ]);
+      const worker = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+      await worker.tick();
+      const artifacts = repo.listArtifacts(item.id);
+
+      expect(repo.listReviews(item.id)[0]?.action).toBe(action);
+      expect(await worker.cancel(item.id)).toBe(true);
+
+      expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+      expect(repo.listRuns(item.id)[0]?.status).toBe("cancelled");
+      expect(repo.listArtifacts(item.id)).toEqual(artifacts);
+    },
+  );
 
   it("executes Coding through the current direct compatibility path", async () => {
     const repo = createRepository();
@@ -529,7 +697,7 @@ describe("Worker", () => {
     expect(repo.getWorkItem(item.id)?.state).toBe("failed");
     expect(repo.listRuns(item.id)[0]).toMatchObject({
       status: "failed",
-      errorSummary: "Invocation context exceeds 160000 bytes",
+      errorSummary: "Planning context exceeds 160000 bytes",
       leaseExpiresAt: undefined,
     });
     expect(adapter.prompts).toEqual([]);

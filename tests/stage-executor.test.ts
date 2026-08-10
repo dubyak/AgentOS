@@ -19,6 +19,8 @@ afterEach(() => {
 function createClaim(
   sensitiveValues: readonly string[] = [],
   workflow: "general" | "coding" = "general",
+  mode: "direct" | "plan" = "direct",
+  yolo = false,
 ): {
   repository: AgentRepository;
   claim: ClaimedRun;
@@ -36,8 +38,8 @@ function createClaim(
     source_event_id: crypto.randomUUID(),
     title: "Draft an update",
     workflow,
-    mode: "direct",
-    yolo: false,
+    mode,
+    yolo,
     payload: { prompt: "Draft an update" },
     requested_engine: "fake",
   });
@@ -141,6 +143,61 @@ describe("executeGeneralStages", () => {
       { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "running" },
       { stageKey: "review", status: "pending" },
+    ]);
+  });
+
+  it("starts execution after an approved plan without repeating passed stages", async () => {
+    const { repository, claim } = createClaim([], "general", "plan");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+    const plan = "# Approved plan";
+    const hash = createHash("sha256").update(plan).digest("hex");
+    const artifact = repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+      kind: "agent.plan",
+      path: "/tmp/approved-plan.md",
+      metadata: { sha256: hash, bytes: Buffer.byteLength(plan) },
+    });
+    const paused = repository.pauseRunForPlanReview(claim.run.id, claim.run.attemptToken, {
+      artifactId: artifact.id,
+      artifactHash: hash,
+    });
+    repository.approvePlanReview(paused.review.id, paused.review.payloadHash);
+    const continued = repository.claimPlanContinuation()!;
+    const calls: string[] = [];
+
+    const result = await executeGeneralStages(repository, continued, {
+      prepare: () => { calls.push("prepare"); },
+      execute: async () => {
+        calls.push("execute");
+        return { status: "completed", artifacts: [], output: "planned", exitCode: 0 };
+      },
+    });
+
+    expect(result).toMatchObject({ status: "completed", output: "planned" });
+    expect(calls).toEqual(["execute"]);
+  });
+
+  it("runs YOLO execution with its output review stage already skipped", async () => {
+    const { repository, claim } = createClaim([], "general", "plan", true);
+
+    const result = await executeGeneralStages(repository, claim, {
+      prepare: () => {},
+      execute: async () => ({
+        status: "completed",
+        artifacts: [],
+        output: "fast",
+        exitCode: 0,
+      }),
+    });
+
+    expect(result).toMatchObject({ status: "completed", output: "fast" });
+    expect(repository.listRunStages(claim.run.id).map(({ status }) => status)).toEqual([
+      "passed",
+      "skipped",
+      "skipped",
+      "running",
+      "skipped",
     ]);
   });
 

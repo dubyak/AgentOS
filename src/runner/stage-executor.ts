@@ -8,6 +8,7 @@ export interface GeneralStageHandlers {
 }
 
 function validateGeneralStages(
+  claim: ClaimedRun,
   definition: WorkflowDefinition,
   stages: readonly RunStageRecord[],
 ): { prepare: RunStageRecord; execute: RunStageRecord; review: RunStageRecord } {
@@ -31,16 +32,23 @@ function validateGeneralStages(
   const prepare = stages.find((stage) => stage.stageKey === "prepare");
   const execute = stages.find((stage) => stage.stageKey === "execute");
   const review = stages.find((stage) => stage.stageKey === "review");
-  const planningStages = stages.filter((stage) => (
-    stage.stageKey === "plan" || stage.stageKey === "plan_review"
-  ));
+  const plan = stages.find((stage) => stage.stageKey === "plan");
+  const planReview = stages.find((stage) => stage.stageKey === "plan_review");
+  const planningStagesValid = plan === undefined && planReview === undefined
+    || plan?.status === "skipped" && planReview?.status === "skipped"
+    || plan?.status === "passed" && planReview?.status === "passed"
+    || claim.run.resolvedMode === "agent_selected"
+      && plan?.status === "passed"
+      && planReview?.status === "skipped";
   const prepareCanRun = prepare?.status === "pending" || prepare?.status === "retrying";
   const executeCanRun = execute?.status === "pending" || execute?.status === "retrying";
+  const reviewCanWait = review?.status === "pending"
+    || claim.run.yolo && review?.status === "skipped";
   const validOrdering = prepare !== undefined
     && execute !== undefined
     && review !== undefined
-    && planningStages.every((stage) => stage.status === "skipped")
-    && review.status === "pending"
+    && planningStagesValid
+    && reviewCanWait
     && (
       (prepareCanRun && execute.status === "pending")
       || (prepare?.status === "passed" && executeCanRun)
@@ -58,7 +66,7 @@ export async function executeGeneralStages(
 ): Promise<AgentResult> {
   const definition = repository.getRunWorkflowDefinition(claim.run.id);
   const stages = repository.listRunStages(claim.run.id);
-  const { prepare, execute } = validateGeneralStages(definition, stages);
+  const { prepare, execute } = validateGeneralStages(claim, definition, stages);
 
   if (prepare.status !== "passed") {
     repository.transitionRunStage(
