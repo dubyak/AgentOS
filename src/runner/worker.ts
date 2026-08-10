@@ -438,23 +438,28 @@ export class Worker {
       }
       return true;
     }
-    const continuationGate = continuedClaim === undefined
+    const interactionGate = resumedClaim === undefined && continuedClaim === undefined
       ? undefined
       : this.repository.listHumanGates(claim.workItem.id)
           .filter((gate) => gate.runId === claim.run.id && gate.status === "responded")
           .at(-1);
-    if (continuedClaim !== undefined && continuationGate === undefined) {
+    if (continuedClaim !== undefined && interactionGate === undefined) {
       throw new Error("Continued run has no responded input gate");
     }
     return this.processClaim(claim, {
       reuseDirectory: resumedClaim !== undefined || continuedClaim !== undefined,
-      continuationGateId: continuationGate?.id,
+      interactionGateId: interactionGate?.id,
+      continuationGateId: continuedClaim === undefined ? undefined : interactionGate?.id,
     });
   }
 
   private async processClaim(
     claim: ClaimedRun,
-    options: { reuseDirectory: boolean; continuationGateId?: string },
+    options: {
+      reuseDirectory: boolean;
+      interactionGateId?: string;
+      continuationGateId?: string;
+    },
   ): Promise<boolean> {
     const { runDirectory, homeDirectory } = options.reuseDirectory
       ? reuseRunDirectory(this.runtimeDirectory, claim.run.id)
@@ -518,11 +523,11 @@ export class Worker {
             ? undefined
             : buildInvocationContext({
                 workItem: claim.workItem,
-                humanGates: options.continuationGateId === undefined
+                humanGates: options.interactionGateId === undefined
                   ? []
                   : this.repository.listHumanGates(claim.workItem.id)
                       .filter((gate) => gate.runId === claim.run.id),
-                currentObjective: options.continuationGateId === undefined
+                currentObjective: options.interactionGateId === undefined
                   ? "Complete the requested work."
                   : "Continue the interrupted execution stage.",
               });

@@ -487,6 +487,35 @@ describe("Worker", () => {
     expect(repo.listReviews(item.id)).toEqual([]);
   });
 
+  it("cancels a parked run after its input response and before continuation", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const worker = new Worker(repo, {
+      adapters: [new FakeAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      }])],
+      runtimeDirectory: directory,
+    });
+    await worker.tick();
+    const gate = repo.listHumanGates(item.id)[0]!;
+    repo.respondToInputGate(gate.id, gate.requestHash, "all projects");
+
+    expect(await worker.cancel(item.id)).toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repo.listRuns(item.id)[0]).toMatchObject({
+      status: "cancelled",
+      leaseExpiresAt: undefined,
+    });
+    expect(repo.listHumanGates(item.id)[0]?.status).toBe("responded");
+    expect(repo.listArtifacts(item.id)).toEqual([]);
+    expect(repo.listReviews(item.id)).toEqual([]);
+    expect(await worker.tick()).toBe(false);
+  });
+
   it("lets cancellation override a needs-input result at the parking boundary", async () => {
     const { repo, directory } = createStore();
     const item = enqueue(repo);
@@ -559,6 +588,50 @@ describe("Worker", () => {
     ]);
     expect(repo.listArtifacts(item.id)).toEqual([]);
     expect(repo.listReviews(item.id)).toEqual([]);
+  });
+
+  it("rebuilds answered context when recovering a stale continued stage", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const firstWorker = new Worker(repo, {
+      adapters: [new FakeAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      }])],
+      runtimeDirectory: directory,
+    });
+    await firstWorker.tick();
+    const gate = repo.listHumanGates(item.id)[0]!;
+    repo.respondToInputGate(gate.id, gate.requestHash, "all projects");
+    const stale = repo.claimInputContinuation({
+      leaseMs: 1,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    })!;
+    repo.continueRunStageAfterInput(
+      stale.run.id,
+      stale.run.attemptToken,
+      "execute",
+      gate.id,
+      new Date("2026-01-01T00:00:00.000Z"),
+    );
+    const adapter = new RecordingFakeAdapter([
+      { status: "completed", artifacts: [], output: "recovered continuation", exitCode: 0 },
+    ]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => "not_running",
+    });
+
+    expect(await worker.tick()).toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRuns(item.id)).toHaveLength(1);
+    expect(repo.listRuns(item.id)[0]).toMatchObject({ id: stale.run.id, attemptNumber: 1 });
+    expect(adapter.prompts[0]).toContain("Response: all projects");
+    expect(adapter.prompts[0]).toContain("Continue the interrupted execution stage.");
   });
 
   it("redacts exact runtime secrets before writing the final artifact", async () => {

@@ -1148,6 +1148,45 @@ export class AgentRepository {
         .get(workItemId);
       if (!row) return false;
       const run = mapRun(row);
+      if (run.leaseExpiresAt === undefined) {
+        const item = this.requireWorkItem(workItemId);
+        const newestInput = this.database.prepare(`
+          SELECT status FROM human_gates
+          WHERE run_id = ? AND kind = 'input'
+          ORDER BY round DESC
+          LIMIT 1
+        `).get(run.id);
+        if (
+          item.state !== "ready"
+          || newestInput === undefined
+          || value(newestInput, "status") !== "responded"
+        ) {
+          return false;
+        }
+        const errorSummary = "Cancellation requested";
+        this.appendEvent(workItemId, run.id, "run.cancellation_requested", {}, now);
+        this.settleRunStages(run, "cancelled", now, { errorSummary });
+        this.database.prepare(`
+          UPDATE runs
+          SET status = 'cancelled', process_id = NULL, process_group_id = NULL,
+              process_started_at = NULL, process_ownership_token = NULL,
+              lease_expires_at = NULL, ended_at = ?, error_summary = ?, updated_at = ?
+          WHERE id = ? AND attempt_token = ? AND status = 'running'
+            AND lease_expires_at IS NULL
+        `).run(now, errorSummary, now, run.id, run.attemptToken);
+        assertTransition(item.state, "cancelled");
+        this.database
+          .prepare("UPDATE work_items SET state = 'cancelled', updated_at = ? WHERE id = ?")
+          .run(now, item.id);
+        this.appendEvent(workItemId, run.id, "run.cancelled", {
+          reason: "input_continuation_cancelled",
+        }, now);
+        this.appendEvent(workItemId, run.id, "work.transitioned", {
+          from: item.state,
+          to: "cancelled",
+        }, now);
+        return true;
+      }
       const result = this.database
         .prepare(`
           UPDATE runs SET status = 'cancelling', updated_at = ?
