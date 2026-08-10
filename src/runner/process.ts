@@ -14,12 +14,6 @@ export interface ProcessLine {
   malformed?: boolean;
 }
 
-const rawProcessLineValues = new WeakMap<ProcessLine, unknown>();
-
-export function rawProcessLineValue(line: ProcessLine): unknown {
-  return rawProcessLineValues.get(line);
-}
-
 export interface ProcessRequest {
   command: string;
   args: readonly string[];
@@ -31,6 +25,7 @@ export interface ProcessRequest {
   maxOutputBytes?: number;
   killGraceMs?: number;
   parseJsonLines?: boolean;
+  inspectRawStdoutLine?: (line: string) => void;
   onLine?: (line: ProcessLine) => void;
   onProcessStarted?: (identity: ProcessIdentity) => void;
 }
@@ -326,6 +321,7 @@ function lineCollector(
     if (budget.records <= 0 || budget.bytes < recordOverhead) return;
     const availableTextBytes = budget.bytes - recordOverhead;
     const rawFits = Buffer.byteLength(text) <= availableTextBytes;
+    if (stream === "stdout" && rawFits) request.inspectRawStdoutLine?.(text);
     const rawValue = request.parseJsonLines && stream === "stdout" && rawFits
       ? (() => {
           try {
@@ -343,10 +339,7 @@ function lineCollector(
     const record: ProcessLine = { stream, text: bounded };
     if (request.parseJsonLines && stream === "stdout") {
       if (rawValue === undefined) record.malformed = true;
-      else {
-        rawProcessLineValues.set(record, rawValue);
-        record.value = redactForPersistence(rawValue, sensitiveValues);
-      }
+      else record.value = redactForPersistence(rawValue, sensitiveValues);
     }
     lines.push(record);
     request.onLine?.(record);

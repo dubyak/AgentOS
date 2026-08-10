@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AgentRequest } from "../src/runner/adapter.js";
 import { ClaudeAdapter } from "../src/runner/claude-adapter.js";
 import { CodexAdapter } from "../src/runner/codex-adapter.js";
+import * as processRunner from "../src/runner/process.js";
 import {
   runCapabilityProbe,
   runProcess,
@@ -331,6 +332,7 @@ describe("runProcess", () => {
         OPENAI_API_KEY: "opaque-allowed-secret",
         HOME: "/private/exact-home-marker",
       },
+      parseJsonLines: true,
       onLine: (line) => broadcast.push(line),
     });
     const visible = JSON.stringify({ result, broadcast });
@@ -341,6 +343,7 @@ describe("runProcess", () => {
     expect(visible).not.toContain("opaque-allowed-secret");
     expect(visible).not.toContain("/private/exact-home-marker");
     expect(visible).toContain("[REDACTED]");
+    expect(processRunner).not.toHaveProperty("rawProcessLineValue");
   });
 
   it("does not expose the prompt in argv or pass non-allowlisted environment values", async () => {

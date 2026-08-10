@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { redactForPersistence } from "../core/redaction.js";
 import type { AgentAdapter, AgentRequest, AgentResult } from "./adapter.js";
-import { rawProcessLineValue, runProcess, type ProcessResult } from "./process.js";
+import { runProcess, type ProcessResult } from "./process.js";
 import { parseAgentResultEnvelope, redactAgentResult } from "./result-contract.js";
 
 export interface ClaudeAdapterOptions {
@@ -86,18 +86,16 @@ function processFailure(
   };
 }
 
-function finalClaudeText(result: ProcessResult): string | undefined {
-  for (let index = result.lines.length - 1; index >= 0; index -= 1) {
-    const line = result.lines[index];
-    if (line === undefined) continue;
-    const value = rawProcessLineValue(line);
-    if (value === null || typeof value !== "object") continue;
-    const record = value as Record<string, unknown>;
-    if (record.type === "result") {
-      return typeof record.result === "string" ? record.result : undefined;
-    }
+function inspectClaudeFinalText(line: string, capture: (text: string | undefined) => void): void {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return;
   }
-  return undefined;
+  if (value === null || typeof value !== "object") return;
+  const record = value as Record<string, unknown>;
+  if (record.type === "result") capture(typeof record.result === "string" ? record.result : undefined);
 }
 
 function successfulProcessDiagnostics(result: ProcessResult): string[] {
@@ -108,13 +106,13 @@ function successfulProcessDiagnostics(result: ProcessResult): string[] {
 
 function parseFinalClaudeResult(
   result: ProcessResult,
+  finalText: string | undefined,
   sensitiveValues: readonly string[],
 ): AgentResult {
   const processDiagnostics = successfulProcessDiagnostics(result);
   try {
-    const text = finalClaudeText(result);
-    if (text === undefined) throw new Error("Agent result protocol error: final agent text is missing");
-    const parsed = redactAgentResult(parseAgentResultEnvelope(text), sensitiveValues);
+    if (finalText === undefined) throw new Error("Agent result protocol error: final agent text is missing");
+    const parsed = redactAgentResult(parseAgentResultEnvelope(finalText), sensitiveValues);
     if (parsed.status === "needs_input") return parsed;
     return {
       ...parsed,
@@ -243,6 +241,7 @@ export class ClaudeAdapter implements AgentAdapter {
     }
 
     let processIdentity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
+    let finalText: string | undefined;
     let result: ProcessResult;
     try {
       result = await runProcess({
@@ -274,6 +273,7 @@ export class ClaudeAdapter implements AgentAdapter {
         timeoutMs: request.timeoutMs,
         maxOutputBytes: request.maxOutputBytes,
         parseJsonLines: true,
+        inspectRawStdoutLine: (line) => inspectClaudeFinalText(line, (text) => { finalText = text; }),
         env: environment,
         onProcessStarted: (identity) => {
           processIdentity = identity;
@@ -286,6 +286,8 @@ export class ClaudeAdapter implements AgentAdapter {
     if (result.status !== "completed") return processFailure(result, selectedAuthMode);
     const sensitiveValues = Object.values(environment)
       .filter((value): value is string => value !== undefined && value.length > 0);
-    return parseFinalClaudeResult(result, sensitiveValues);
+    const normalized = parseFinalClaudeResult(result, finalText, sensitiveValues);
+    finalText = undefined;
+    return normalized;
   }
 }
