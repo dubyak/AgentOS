@@ -854,6 +854,77 @@ describe("Worker", () => {
     ]);
   });
 
+  it("settles racing cancellation with a skipped predecessor under the recovery token", async () => {
+    const { repo, database, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date(Date.now() - 2_000);
+    const stale = repo.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    const oldToken = stale.run.attemptToken;
+    database.prepare(`
+      UPDATE run_stages SET status = 'skipped'
+      WHERE run_id = ? AND stage_key = 'prepare'
+    `).run(stale.run.id);
+    createExistingRunDirectories(directory, stale.run.id);
+    repo.recordProcessIdentity(stale.run.id, stale.run.attemptToken, {
+      pid: 6131,
+      processGroupId: 6131,
+      startedAt: claimedAt.toISOString(),
+      ownershipToken: "99999999-9999-4999-8999-999999999999",
+    }, claimedAt);
+    let beginRecovery!: () => void;
+    const recoveryStarted = new Promise<void>((resolve) => {
+      beginRecovery = resolve;
+    });
+    let finishRecovery!: () => void;
+    const recoveryGate = new Promise<void>((resolve) => {
+      finishRecovery = resolve;
+    });
+    const adapter = new StubAdapter([{
+      status: "completed",
+      output: "must not run",
+      exitCode: 0,
+    }]);
+    const worker = new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      recoverProcess: async () => {
+        beginRecovery();
+        await recoveryGate;
+        return "terminated";
+      },
+    });
+
+    const tick = worker.tick();
+    await recoveryStarted;
+    expect(repo.requestCancellation(item.id)).toBe(true);
+    finishRecovery();
+    await expect(tick).resolves.toBe(false);
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
+    expect(repo.listRuns(item.id)).toEqual([
+      expect.objectContaining({
+        id: stale.run.id,
+        status: "cancelled",
+        attemptNumber: 1,
+      }),
+    ]);
+    expect(repo.listRuns(item.id)[0]?.attemptToken).not.toBe(oldToken);
+    expect(repo.listRunStages(stale.run.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "skipped" },
+      { stageKey: "execute", status: "cancelled" },
+      { stageKey: "review", status: "skipped" },
+    ]);
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.resumed");
+    expect(repo.events(item.id).map((event) => event.type)).not.toContain("run.requeued");
+    expect(repo.listRuns(item.id).some((run) => (
+      run.status === "claimed" || run.status === "running" || run.status === "cancelling"
+    ))).toBe(false);
+  });
+
   it("settles a migrated general 1.0 retrying stage already at its attempt budget", async () => {
     const { repo, database, directory } = createStore();
     const item = enqueue(repo);

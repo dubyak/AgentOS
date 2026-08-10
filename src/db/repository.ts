@@ -1032,7 +1032,7 @@ export class AgentRepository {
         userCancelled ? "cancelled" : "failed",
         timestamp,
         { errorSummary },
-        ownershipBlocked,
+        ownershipBlocked || userCancelled,
       );
       this.database
         .prepare(`
