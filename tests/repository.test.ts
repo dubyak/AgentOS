@@ -15,6 +15,7 @@ import {
   type StagedRecoveryResult,
 } from "../src/db/repository.js";
 import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
+import { parseAgentProfile, profileHash } from "../src/runner/profile.js";
 import { GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
 const slackEnvelope = {
@@ -673,6 +674,41 @@ describe("AgentRepository", () => {
       resultStatus: undefined,
       endedAt: undefined,
     });
+  });
+
+  it("rejects a self-consistent profile that is absent from the active registry", () => {
+    const repository = createRepository();
+    const { item, claim } = claimExecutingGeneralRun(repository, "invocation-unregistered-profile");
+    const unregisteredProfile = parseAgentProfile({
+      ...resolvedFakeProfile.profile,
+      id: "unregistered_fixture",
+    });
+
+    expect(() => repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      {
+        ...invocationInput(item.id),
+        resolvedProfile: {
+          profile: unregisteredProfile,
+          profileHash: profileHash(unregisteredProfile),
+        },
+      },
+    )).toThrow("Agent profile is not registered: unregistered_fixture");
+    expect(repository.listAgentInvocations(item.id, claim.run.id)).toEqual([]);
+  });
+
+  it("rejects invocation start after cancellation is requested", () => {
+    const repository = createRepository();
+    const { item, claim } = claimExecutingGeneralRun(repository, "invocation-cancellation-race");
+    expect(repository.requestCancellation(item.id)).toBe(true);
+
+    expect(() => repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id),
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listAgentInvocations(item.id, claim.run.id)).toEqual([]);
   });
 
   it("rejects invocation start after the owning lease expires", () => {

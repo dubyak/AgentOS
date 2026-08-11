@@ -21,8 +21,12 @@ import {
 } from "../core/schema.js";
 import { assertTransition } from "../core/transitions.js";
 import type { AgentQuestion } from "../runner/adapter.js";
-import type { ResolvedAgentProfile } from "../runner/profile-registry.js";
-import { parseAgentProfile, profileHash } from "../runner/profile.js";
+import {
+  defaultProfileRegistry,
+  type ProfileRegistry,
+  type ResolvedAgentProfile,
+} from "../runner/profile-registry.js";
+import { canonicalProfileBytes, parseAgentProfile, profileHash } from "../runner/profile.js";
 import {
   parseWorkflowDefinition,
   type WorkflowDefinition,
@@ -361,6 +365,7 @@ export interface PlanHistoryRecord {
 
 export interface RepositoryOptions {
   sensitiveValues?: readonly string[];
+  profileRegistry?: ProfileRegistry;
 }
 
 export interface WorkerFailureRecord {
@@ -626,11 +631,13 @@ function initialStageStatus(
 
 export class AgentRepository {
   private readonly sensitiveValues: readonly string[];
+  private readonly profileRegistry: ProfileRegistry;
 
   constructor(
     private readonly database: DatabaseSync,
     options: RepositoryOptions = {},
   ) {
+    this.profileRegistry = options.profileRegistry ?? defaultProfileRegistry;
     this.sensitiveValues = [
       ...new Set([
         ...sensitiveEnvironmentValues(process.env),
@@ -774,6 +781,7 @@ export class AgentRepository {
     return transaction(this.database, () => {
       const timestamp = now.toISOString();
       const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (run.status === "cancelling") throw new RunAttemptNotActiveError();
       if (input.workItemId !== run.workItemId) {
         throw new Error("Invocation work item does not match run");
       }
@@ -786,8 +794,14 @@ export class AgentRepository {
         throw new Error(`Run stage is not active for agent invocation: ${input.stageKey}`);
       }
 
-      const profile = parseAgentProfile(input.resolvedProfile.profile);
-      if (profileHash(profile) !== input.resolvedProfile.profileHash) {
+      const suppliedProfile = parseAgentProfile(input.resolvedProfile.profile);
+      const profile = this.profileRegistry.profiles.find(({ id }) => id === suppliedProfile.id);
+      if (!profile) throw new Error(`Agent profile is not registered: ${suppliedProfile.id}`);
+      const registeredHash = profileHash(profile);
+      if (
+        canonicalProfileBytes(suppliedProfile) !== canonicalProfileBytes(profile)
+        || input.resolvedProfile.profileHash !== registeredHash
+      ) {
         throw new Error("Agent profile hash mismatch");
       }
       const role = input.role.trim();
@@ -829,7 +843,7 @@ export class AgentRepository {
         sequence,
         profile.id,
         profile.version,
-        input.resolvedProfile.profileHash,
+        registeredHash,
         profile.adapter,
         profile.providerFamily,
         profile.modelId ?? null,
