@@ -53,6 +53,19 @@ describe("profile registry", () => {
     );
   });
 
+  it("rejects malformed availability snapshots for requested profiles", () => {
+    const request = { role: "executor", requiredCapabilities: ["coding"], classification: "internal", requestedEngine: "codex" } as const;
+
+    expect(() => defaultProfileRegistry.resolve(request, {
+      ...ready,
+      codex_local: { status: "unknown" },
+    } as unknown as ProfileAvailabilitySnapshot)).toThrow();
+    expect(() => defaultProfileRegistry.resolve(request, {
+      ...ready,
+      codex_local: { status: "ready", reason: "unexpected" },
+    } as unknown as ProfileAvailabilitySnapshot)).toThrow();
+  });
+
   it("fails explicitly when a requested profile is incompatible", () => {
     expect(() => defaultProfileRegistry.resolve({ role: "executor", requiredCapabilities: ["testing"], classification: "internal", requestedEngine: "codex" }, ready)).toThrow(
       new ProfileSelectionError("requested_engine_incompatible", "Requested profile codex_local does not match the selection request"),

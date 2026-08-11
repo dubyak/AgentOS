@@ -9,6 +9,7 @@ export const profileAvailabilitySchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("ready") }).strict(),
   z.object({ status: z.literal("unavailable"), reason: z.string().trim().min(1) }).strict(),
 ]);
+export const profileAvailabilitySnapshotSchema = z.record(z.string(), profileAvailabilitySchema);
 
 export const profileSelectionRequestSchema = z.object({
   role: z.string().trim().min(1),
@@ -79,14 +80,15 @@ export class ProfileRegistry {
 
   resolve(request: ProfileSelectionRequest, availability: ProfileAvailabilitySnapshot): ResolvedAgentProfile {
     const parsedRequest = profileSelectionRequestSchema.parse(request) as ProfileSelectionRequest;
+    const parsedAvailability = profileAvailabilitySnapshotSchema.parse(availability) as ProfileAvailabilitySnapshot;
     if (parsedRequest.requestedEngine) {
       const profileId = aliases[parsedRequest.requestedEngine] ?? parsedRequest.requestedEngine;
       const profile = this.profiles.find((candidate) => candidate.id === profileId);
       if (!profile) {
         throw new ProfileSelectionError("unknown_requested_engine", `Requested profile ${profileId} is not registered`);
       }
-      const status = availabilityFor(profile.id, availability);
-      if (status.status === "unavailable") {
+      const status = availabilityFor(profile.id, parsedAvailability);
+      if (status.status !== "ready") {
         throw new ProfileSelectionError("requested_engine_unavailable", `Requested profile ${profile.id} is unavailable: ${status.reason}`);
       }
       if (!matches(profile, parsedRequest)) {
@@ -96,7 +98,7 @@ export class ProfileRegistry {
     }
 
     const profile = this.profiles.find((candidate) => {
-      const status = availabilityFor(candidate.id, availability);
+      const status = availabilityFor(candidate.id, parsedAvailability);
       return !candidate.fixtureOnly && status.status === "ready" && matches(candidate, parsedRequest);
     });
     if (!profile) {
