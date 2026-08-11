@@ -3,8 +3,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { redactForPersistence } from "../core/redaction.js";
-import type { AgentAdapter, AgentRequest, AgentResult } from "./adapter.js";
-import { runProcess, type ProcessResult } from "./process.js";
+import type {
+  AdapterAvailability,
+  AgentRequest,
+  AgentResult,
+  ProfileAwareAgentAdapter,
+} from "./adapter.js";
+import { runCapabilityProbe, runProcess, type ProcessResult } from "./process.js";
 import { parseAgentResultEnvelope, redactAgentResult } from "./result-contract.js";
 
 export interface CodexAdapterOptions {
@@ -164,7 +169,8 @@ function parseFinalCodexResult(
   }
 }
 
-export class CodexAdapter implements AgentAdapter {
+export class CodexAdapter implements ProfileAwareAgentAdapter {
+  readonly id = "codex_cli";
   readonly name = "codex";
   private readonly command: string;
   private readonly commandPrefix: readonly string[];
@@ -178,6 +184,62 @@ export class CodexAdapter implements AgentAdapter {
     this.apiKey = options.apiKey === undefined ? process.env.OPENAI_API_KEY : options.apiKey ?? undefined;
     this.authMode = options.authMode ?? "auto";
     this.codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
+  }
+
+  async availability(): Promise<AdapterAvailability> {
+    const apiKey = this.apiKey?.trim();
+    const selectedAuthMode = this.authMode === "auto"
+      ? apiKey ? "api_key" : "subscription"
+      : this.authMode;
+    if (selectedAuthMode === "api_key" && !apiKey) {
+      return { status: "unavailable", reason: "Codex API-key authentication is unavailable" };
+    }
+    const environment: NodeJS.ProcessEnv = {
+      HOME: homedir(),
+      CODEX_HOME: this.codexHome,
+    };
+    if (selectedAuthMode === "api_key") environment.OPENAI_API_KEY = apiKey;
+    try {
+      const help = await runCapabilityProbe({
+        command: this.command,
+        args: [...this.commandPrefix, "exec", "--help"],
+        timeoutMs: 5_000,
+        env: environment,
+      });
+      if (help.status !== "completed") {
+        return { status: "unavailable", reason: "Codex CLI is unavailable" };
+      }
+      const missing = codexCapabilityStatus(`${help.output}\n${help.error}`).missing;
+      if (missing.length > 0) {
+        return {
+          status: "unavailable",
+          reason: `Codex is missing required capabilities: ${missing.join(", ")}`,
+        };
+      }
+      if (selectedAuthMode === "api_key") return { status: "ready" };
+
+      const profile = await runCapabilityProbe({
+        command: this.command,
+        args: [...this.commandPrefix, ...codexPermissionProfileProbeArgs(process.cwd())],
+        cwd: process.cwd(),
+        timeoutMs: 5_000,
+        env: environment,
+      });
+      if (profile.status !== "completed") {
+        return { status: "unavailable", reason: "Codex named permission profile is unavailable" };
+      }
+      const auth = await runCapabilityProbe({
+        command: this.command,
+        args: [...this.commandPrefix, "login", "status"],
+        timeoutMs: 5_000,
+        env: environment,
+      });
+      return auth.status === "completed"
+        ? { status: "ready" }
+        : { status: "unavailable", reason: "Codex subscription authentication is unavailable" };
+    } catch {
+      return { status: "unavailable", reason: "Codex availability probe failed" };
+    }
   }
 
   async start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult> {

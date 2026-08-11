@@ -451,6 +451,65 @@ describe("runProcess", () => {
 });
 
 describe("CLI adapters", () => {
+  it("reports Codex and Claude API-key fixtures ready after preserving their capability probes", async () => {
+    const codex = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex"],
+      apiKey: "test-openai-key",
+    });
+    const claude = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude"],
+      apiKey: "test-anthropic-key",
+    });
+
+    await expect(codex.availability()).resolves.toEqual({ status: "ready" });
+    await expect(claude.availability()).resolves.toEqual({ status: "ready" });
+  });
+
+  it("preserves Codex and Claude subscription authentication probes", async () => {
+    const codex = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-subscription"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+    const claude = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-subscription"],
+      apiKey: null,
+      authMode: "subscription",
+    });
+
+    await expect(codex.availability()).resolves.toEqual({ status: "ready" });
+    await expect(claude.availability()).resolves.toEqual({ status: "ready" });
+  });
+
+  it("returns credential-free unavailable reasons for failed subscription probes", async () => {
+    const codexSecret = "codex-adapter-secret";
+    const claudeSecret = "claude-adapter-secret";
+    const codex = new CodexAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-codex-subscription-missing"],
+      apiKey: codexSecret,
+      authMode: "subscription",
+    });
+    const claude = new ClaudeAdapter({
+      command: process.execPath,
+      commandPrefix: [fixture, "probe-claude-subscription-missing"],
+      apiKey: claudeSecret,
+      authMode: "subscription",
+    });
+
+    const codexAvailability = await codex.availability();
+    const claudeAvailability = await claude.availability();
+
+    expect(codexAvailability).toEqual({ status: "unavailable", reason: "Codex subscription authentication is unavailable" });
+    expect(claudeAvailability).toEqual({ status: "unavailable", reason: "Claude subscription authentication is unavailable" });
+    expect(JSON.stringify([codexAvailability, claudeAvailability])).not.toContain(codexSecret);
+    expect(JSON.stringify([codexAvailability, claudeAvailability])).not.toContain(claudeSecret);
+  });
+
   it("probes and invokes Codex with explicit execution safety flags", async () => {
     const adapter = new CodexAdapter({
       command: process.execPath,

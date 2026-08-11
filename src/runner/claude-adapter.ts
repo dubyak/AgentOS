@@ -1,9 +1,15 @@
 import { mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { redactForPersistence } from "../core/redaction.js";
-import type { AgentAdapter, AgentRequest, AgentResult } from "./adapter.js";
-import { runProcess, type ProcessResult } from "./process.js";
+import type {
+  AdapterAvailability,
+  AgentRequest,
+  AgentResult,
+  ProfileAwareAgentAdapter,
+} from "./adapter.js";
+import { runCapabilityProbe, runProcess, type ProcessResult } from "./process.js";
 import { parseAgentResultEnvelope, redactAgentResult } from "./result-contract.js";
 
 export interface ClaudeAdapterOptions {
@@ -132,7 +138,8 @@ function parseFinalClaudeResult(
   }
 }
 
-export class ClaudeAdapter implements AgentAdapter {
+export class ClaudeAdapter implements ProfileAwareAgentAdapter {
+  readonly id = "claude_code_cli";
   readonly name = "claude";
   private readonly command: string;
   private readonly commandPrefix: readonly string[];
@@ -144,6 +151,58 @@ export class ClaudeAdapter implements AgentAdapter {
     this.commandPrefix = options.commandPrefix ?? [];
     this.apiKey = options.apiKey === undefined ? process.env.ANTHROPIC_API_KEY : options.apiKey ?? undefined;
     this.authMode = options.authMode ?? "auto";
+  }
+
+  async availability(): Promise<AdapterAvailability> {
+    const apiKey = this.apiKey?.trim();
+    const selectedAuthMode = this.authMode === "auto"
+      ? apiKey ? "api_key" : "subscription"
+      : this.authMode;
+    if (selectedAuthMode === "api_key" && !apiKey) {
+      return { status: "unavailable", reason: "Claude API-key authentication is unavailable" };
+    }
+    const environment: NodeJS.ProcessEnv = { HOME: homedir() };
+    if (process.env.CLAUDE_CONFIG_DIR) environment.CLAUDE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR;
+    if (selectedAuthMode === "api_key") environment.ANTHROPIC_API_KEY = apiKey;
+    try {
+      const help = await runCapabilityProbe({
+        command: this.command,
+        args: [...this.commandPrefix, "--help"],
+        timeoutMs: 5_000,
+        env: environment,
+      });
+      if (help.status !== "completed") {
+        return { status: "unavailable", reason: "Claude CLI is unavailable" };
+      }
+      const missing = claudeMissingCapabilities(`${help.output}\n${help.error}`);
+      if (missing.length > 0) {
+        return {
+          status: "unavailable",
+          reason: `Claude is missing required capabilities: ${missing.join(", ")}`,
+        };
+      }
+      if (selectedAuthMode === "api_key") return { status: "ready" };
+
+      const auth = await runCapabilityProbe({
+        command: this.command,
+        args: [...this.commandPrefix, "auth", "status"],
+        timeoutMs: 5_000,
+        env: environment,
+      });
+      if (auth.status !== "completed") {
+        return { status: "unavailable", reason: "Claude subscription authentication is unavailable" };
+      }
+      try {
+        const parsed = JSON.parse(auth.output) as { loggedIn?: unknown };
+        return parsed.loggedIn === true
+          ? { status: "ready" }
+          : { status: "unavailable", reason: "Claude subscription authentication is unavailable" };
+      } catch {
+        return { status: "unavailable", reason: "Claude subscription authentication is unavailable" };
+      }
+    } catch {
+      return { status: "unavailable", reason: "Claude availability probe failed" };
+    }
   }
 
   async start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult> {

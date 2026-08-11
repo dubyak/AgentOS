@@ -1,4 +1,9 @@
-export type AgentName = "fake" | "codex" | "claude";
+export type AgentName = "fake" | "codex" | "claude" | "cursor_fixture" | "openrouter_fixture";
+export type AdapterId = "fake" | "codex_cli" | "claude_code_cli" | "cursor_fixture" | "openrouter_fixture";
+
+export type AdapterAvailability =
+  | Readonly<{ status: "ready" }>
+  | Readonly<{ status: "unavailable"; reason: string }>;
 
 export interface ProcessIdentity {
   pid: number;
@@ -65,5 +70,12 @@ export type AgentResult =
 
 export interface AgentAdapter {
   readonly name: AgentName;
+  readonly id?: string;
+  availability?(): Promise<AdapterAvailability>;
   start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult>;
+}
+
+export interface ProfileAwareAgentAdapter extends AgentAdapter {
+  readonly id: string;
+  availability(): Promise<AdapterAvailability>;
 }
