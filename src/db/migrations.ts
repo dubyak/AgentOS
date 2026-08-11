@@ -245,6 +245,45 @@ const MIGRATIONS: readonly Migration[] = [
         CHECK (reduced_deliberation IN (0, 1));
     `,
   },
+  {
+    version: 7,
+    sql: `
+      CREATE TABLE agent_invocations (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        stage_key TEXT NOT NULL,
+        role TEXT NOT NULL,
+        sequence INTEGER NOT NULL CHECK (sequence >= 1),
+        profile_id TEXT NOT NULL,
+        profile_version TEXT NOT NULL,
+        profile_hash TEXT NOT NULL CHECK (
+          length(profile_hash) = 64 AND profile_hash NOT GLOB '*[^0-9a-f]*'
+        ),
+        adapter TEXT NOT NULL,
+        provider_family TEXT NOT NULL,
+        model_id TEXT,
+        execution_location TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('running','finished')),
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        result_status TEXT CHECK (result_status IS NULL OR result_status IN (
+          'completed','needs_input','failed','cancelled','timed_out','unsupported'
+        )),
+        error_summary TEXT,
+        FOREIGN KEY (run_id, stage_key)
+          REFERENCES run_stages(run_id, stage_key) ON DELETE CASCADE,
+        UNIQUE(run_id, stage_key, sequence),
+        CHECK (
+          (status = 'running' AND ended_at IS NULL AND result_status IS NULL AND error_summary IS NULL)
+          OR (status = 'finished' AND ended_at IS NOT NULL AND result_status IS NOT NULL)
+        )
+      );
+
+      CREATE INDEX agent_invocations_by_work_item
+      ON agent_invocations(work_item_id, started_at, run_id, stage_key, sequence);
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

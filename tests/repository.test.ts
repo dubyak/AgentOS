@@ -14,6 +14,7 @@ import {
   RunAttemptNotActiveError,
   type StagedRecoveryResult,
 } from "../src/db/repository.js";
+import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
 import { GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
 const slackEnvelope = {
@@ -37,6 +38,22 @@ const codingEnvelope = {
   source_event_id: "coding-workflow",
   workflow: "coding" as const,
 };
+
+const resolvedFakeProfile = defaultProfileRegistry.resolve({
+  role: "executor",
+  requiredCapabilities: ["testing"],
+  classification: "internal",
+  requestedEngine: "fake",
+}, { fake: { status: "ready" } });
+
+function invocationInput(workItemId: string, stageKey = "execute") {
+  return {
+    workItemId,
+    stageKey,
+    role: "executor",
+    resolvedProfile: resolvedFakeProfile,
+  };
+}
 
 const GENERAL_DEFAULT_POLICY_SNAPSHOT = "{\"definition\":{\"id\":\"general\",\"version\":\"2.0.0\"},\"policy\":{\"defaultMode\":\"agent_selected\",\"fallback\":{\"insufficientPlanners\":\"single_planner\"},\"gates\":{\"output\":\"required\",\"plan\":\"required\",\"protectedActions\":\"required\"},\"limits\":{\"clarificationRounds\":3,\"outputRevisions\":2,\"planRevisions\":2},\"planning\":{\"count\":1,\"selectors\":[{\"capability\":\"planning\"}]},\"roles\":{\"executor\":{\"selectors\":[{\"capability\":\"execution\"}]}}},\"reducedDeliberation\":false,\"resolvedMode\":\"agent_selected\",\"selectedMode\":\"workflow_default\",\"yolo\":false}";
 
@@ -204,6 +221,7 @@ describe("AgentRepository", () => {
       .map((row) => row.name)
       .sort();
     expect(tables).toEqual([
+      "agent_invocations",
       "artifacts",
       "events",
       "human_gates",
@@ -222,6 +240,7 @@ describe("AgentRepository", () => {
       { version: 4 },
       { version: 5 },
       { version: 6 },
+      { version: 7 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -381,6 +400,7 @@ describe("AgentRepository", () => {
       { version: 4 },
       { version: 5 },
       { version: 6 },
+      { version: 7 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -488,6 +508,7 @@ describe("AgentRepository", () => {
       { version: 4 },
       { version: 5 },
       { version: 6 },
+      { version: 7 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -511,6 +532,277 @@ describe("AgentRepository", () => {
     expect(repository.listHumanGates("legacy-v5-work")).toHaveLength(1);
     expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+  });
+
+  it("preserves every populated version-6 relation while adding empty invocation history", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-migration-7-upgrade-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    const legacyDatabase = openDatabase(databasePath);
+    legacyDatabase.exec(`
+      DROP TABLE IF EXISTS agent_invocations;
+      DELETE FROM schema_migrations WHERE version = 7;
+      INSERT INTO work_items (
+        id, source, source_event_id, title, workflow, payload_json, state, created_at, updated_at
+      ) VALUES (
+        'legacy-v6-work', 'slack', 'legacy-v6-event', 'Legacy v6 item', 'general', '{}',
+        'completed', '2026-08-10T00:00:00.000Z', '2026-08-10T00:02:00.000Z'
+      );
+      INSERT INTO workflow_versions (
+        workflow_id, version, definition_json, definition_hash, created_at
+      ) VALUES (
+        'general', 'legacy-v6', '{}', 'sha256:legacy-v6', '2026-08-10T00:00:00.000Z'
+      );
+      INSERT INTO runs (
+        id, work_item_id, status, engine, attempt_number, attempt_token, started_at,
+        ended_at, workflow_id, workflow_version, created_at, updated_at
+      ) VALUES (
+        'legacy-v6-run', 'legacy-v6-work', 'completed', 'codex', 1, 'legacy-v6-token',
+        '2026-08-10T00:00:00.000Z', '2026-08-10T00:02:00.000Z', 'general', 'legacy-v6',
+        '2026-08-10T00:00:00.000Z', '2026-08-10T00:02:00.000Z'
+      );
+      INSERT INTO run_stages (
+        id, run_id, stage_key, kind, position, status, attempt_count, started_at, ended_at
+      ) VALUES (
+        'legacy-v6-stage', 'legacy-v6-run', 'execute', 'agent', 0, 'passed', 1,
+        '2026-08-10T00:00:00.000Z', '2026-08-10T00:01:00.000Z'
+      );
+      INSERT INTO reviews (
+        id, work_item_id, run_id, action, payload_hash, payload_json, status,
+        requested_at, decided_at, decided_by
+      ) VALUES (
+        'legacy-v6-review', 'legacy-v6-work', 'legacy-v6-run', 'agent.output',
+        'sha256:legacy-v6', '{}', 'approved', '2026-08-10T00:01:00.000Z',
+        '2026-08-10T00:01:30.000Z', 'reviewer'
+      );
+      INSERT INTO human_gates (
+        id, work_item_id, run_id, stage_key, kind, status, round, limit_snapshot,
+        request_hash, request_json, response_json, requested_at, resolved_at, resolved_by
+      ) VALUES (
+        'legacy-v6-gate', 'legacy-v6-work', 'legacy-v6-run', 'execute', 'input', 'responded', 1, 3,
+        'sha256:legacy-v6',
+        '{"questions":[],"reason":"Legacy","suggestedAssumptions":[]}',
+        '{"response":"Continue"}', '2026-08-10T00:00:30.000Z',
+        '2026-08-10T00:00:45.000Z', 'reviewer'
+      );
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, created_at)
+      VALUES (
+        'legacy-v6-artifact', 'legacy-v6-work', 'legacy-v6-run', 'final',
+        '/tmp/legacy-v6.txt', '2026-08-10T00:01:00.000Z'
+      );
+      INSERT INTO events (work_item_id, run_id, type, data_json, created_at)
+      VALUES (
+        'legacy-v6-work', 'legacy-v6-run', 'legacy.v6', '{}', '2026-08-10T00:01:00.000Z'
+      );
+    `);
+    legacyDatabase.close();
+
+    const database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const repository = new AgentRepository(database);
+
+    expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([
+      { version: 1 },
+      { version: 2 },
+      { version: 3 },
+      { version: 4 },
+      { version: 5 },
+      { version: 6 },
+      { version: 7 },
+    ]);
+    expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
+    expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);
+    expect(repository.listRunStages("legacy-v6-run")).toHaveLength(1);
+    expect(repository.listReviews("legacy-v6-work")).toHaveLength(1);
+    expect(repository.listHumanGates("legacy-v6-work")).toHaveLength(1);
+    expect(repository.listArtifacts("legacy-v6-work")).toHaveLength(1);
+    expect(repository.events("legacy-v6-work")).toHaveLength(1);
+    expect(repository.listAgentInvocations("legacy-v6-work", "legacy-v6-run")).toEqual([]);
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  it("starts an invocation only for the active run, work item, stage, and exact profile hash", () => {
+    const repository = createRepository();
+    const { item, claim } = claimExecutingGeneralRun(repository, "invocation-start-fences");
+
+    expect(() => repository.startAgentInvocation(
+      claim.run.id,
+      "stale-token",
+      invocationInput(item.id),
+    )).toThrow(RunAttemptNotActiveError);
+    expect(() => repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput("other-work-item"),
+    )).toThrow("Invocation work item does not match run");
+    expect(() => repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id, "missing-stage"),
+    )).toThrow("Run stage not found: missing-stage");
+    expect(() => repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      {
+        ...invocationInput(item.id),
+        resolvedProfile: { ...resolvedFakeProfile, profileHash: "0".repeat(64) },
+      },
+    )).toThrow("Agent profile hash mismatch");
+
+    const invocation = repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id),
+    );
+    expect(invocation).toMatchObject({
+      workItemId: item.id,
+      runId: claim.run.id,
+      stageKey: "execute",
+      role: "executor",
+      sequence: 1,
+      profileId: "fake",
+      profileVersion: "1.0.0",
+      profileHash: resolvedFakeProfile.profileHash,
+      adapter: "fake",
+      providerFamily: "test",
+      modelId: undefined,
+      executionLocation: "local",
+      status: "running",
+      resultStatus: undefined,
+      endedAt: undefined,
+    });
+  });
+
+  it("rejects invocation start after the owning lease expires", () => {
+    const repository = createRepository();
+    const claimedAt = new Date("2026-08-11T12:00:00.000Z");
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "invocation-expired-start" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+
+    expect(() => repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id, "prepare"),
+      new Date("2026-08-11T12:00:02.000Z"),
+    )).toThrow(RunAttemptNotActiveError);
+    expect(repository.listAgentInvocations(item.id, claim.run.id)).toEqual([]);
+  });
+
+  it.each([
+    "completed",
+    "needs_input",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "unsupported",
+  ] as const)("finishes an invocation exactly once with %s", (status) => {
+    const { database, repository } = createSensitiveRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, `invocation-finish-${status}`);
+    const invocation = repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id),
+    );
+
+    expect(() => repository.finishAgentInvocation(
+      invocation.id,
+      claim.run.id,
+      "stale-token",
+      { status, errorSummary: "installation-secret provider detail" },
+    )).toThrow(RunAttemptNotActiveError);
+    const finished = repository.finishAgentInvocation(
+      invocation.id,
+      claim.run.id,
+      claim.run.attemptToken,
+      { status, errorSummary: "installation-secret provider detail" },
+    );
+    expect(finished).toMatchObject({
+      id: invocation.id,
+      status: "finished",
+      resultStatus: status,
+      errorSummary: "[REDACTED] provider detail",
+      endedAt: expect.any(String),
+    });
+    expect(() => repository.finishAgentInvocation(
+      invocation.id,
+      claim.run.id,
+      claim.run.attemptToken,
+      { status },
+    )).toThrow("Agent invocation is already settled");
+    expect(JSON.stringify(database.prepare("SELECT * FROM agent_invocations").all()))
+      .not.toContain("installation-secret");
+    expect(JSON.stringify(database.prepare("SELECT data_json FROM events").all()))
+      .not.toContain("installation-secret");
+  });
+
+  it("recovers the open invocation under the replacement token without changing provenance", () => {
+    const repository = createRepository();
+    const claimedAt = new Date("2026-08-11T12:00:00.000Z");
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "invocation-recovery" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake", leaseMs: 1_000, now: claimedAt })!;
+    repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      "prepare",
+      "running",
+      {},
+      claimedAt,
+    );
+    repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      "prepare",
+      "passed",
+      {},
+      claimedAt,
+    );
+    repository.transitionRunStage(
+      claim.run.id,
+      claim.run.attemptToken,
+      "execute",
+      "running",
+      {},
+      claimedAt,
+    );
+    const invocation = repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id),
+      claimedAt,
+    );
+    const recoveryAt = new Date("2026-08-11T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(claim.run, recoveryAt)!;
+
+    expect(() => repository.recoverOpenAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      { status: "failed", errorSummary: "Worker lease expired" },
+      recoveryAt,
+    )).toThrow(RunAttemptNotActiveError);
+    const recovered = repository.recoverOpenAgentInvocation(
+      claim.run.id,
+      recovery.recoveryToken,
+      { status: "failed", errorSummary: "Worker lease expired" },
+      recoveryAt,
+    );
+
+    expect(recovered).toMatchObject({
+      id: invocation.id,
+      status: "finished",
+      resultStatus: "failed",
+      errorSummary: "Worker lease expired",
+      profileId: invocation.profileId,
+      profileVersion: invocation.profileVersion,
+      profileHash: invocation.profileHash,
+      adapter: invocation.adapter,
+      providerFamily: invocation.providerFamily,
+      modelId: invocation.modelId,
+      executionLocation: invocation.executionLocation,
+    });
   });
 
   it("upgrades version-3 stage rows with attempt counts matching their status", () => {

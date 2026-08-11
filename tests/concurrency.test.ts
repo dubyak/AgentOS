@@ -24,13 +24,15 @@ interface ContenderResult {
   runId?: string;
   attemptNumber?: number;
   attemptToken?: string;
+  sequence?: number;
 }
 
 const contenderSource = String.raw`
   (async () => {
-    const [{ openDatabase }, { AgentRepository }] = await Promise.all([
+    const [{ openDatabase }, { AgentRepository }, { defaultProfileRegistry }] = await Promise.all([
       import(process.env.AGENTOS_DATABASE_MODULE),
       import(process.env.AGENTOS_REPOSITORY_MODULE),
+      import(process.env.AGENTOS_PROFILE_REGISTRY_MODULE),
     ]);
     const gate = new Promise((resolve) => process.once("message", resolve));
     process.send({ type: "ready" });
@@ -40,6 +42,12 @@ const contenderSource = String.raw`
     try {
       const repository = new AgentRepository(database);
       const envelope = JSON.parse(process.env.AGENTOS_TEST_ENVELOPE);
+      const resolvedProfile = defaultProfileRegistry.resolve({
+        role: "executor",
+        requiredCapabilities: ["testing"],
+        classification: "internal",
+        requestedEngine: "fake",
+      }, { fake: { status: "ready" } });
       const planContinuation = process.env.AGENTOS_TEST_OPERATION === "plan_continue"
         ? repository.claimPlanContinuation()
         : undefined;
@@ -47,6 +55,13 @@ const contenderSource = String.raw`
         ? { opened: true }
         : process.env.AGENTOS_TEST_OPERATION === "ingest"
           ? { id: repository.ingest(envelope).id }
+          : process.env.AGENTOS_TEST_OPERATION === "invocation_start"
+            ? repository.startAgentInvocation(envelope.runId, envelope.attemptToken, {
+                workItemId: envelope.workItemId,
+                stageKey: envelope.stageKey,
+                role: "executor",
+                resolvedProfile,
+              })
           : process.env.AGENTOS_TEST_OPERATION === "plan_continue"
             ? {
                 claimed: planContinuation !== undefined,
@@ -71,17 +86,19 @@ const contenderSource = String.raw`
 
 async function runContenders(
   path: string,
-  operation: "open" | "ingest" | "claim" | "continue" | "plan_continue",
+  operation: "open" | "ingest" | "claim" | "continue" | "plan_continue" | "invocation_start",
   envelope: typeof slackEnvelope | Record<string, unknown> = slackEnvelope,
 ): Promise<ContenderResult[]> {
   const databaseUrl = new URL("../src/db/database.ts", import.meta.url).href;
   const repositoryUrl = new URL("../src/db/repository.ts", import.meta.url).href;
+  const profileRegistryUrl = new URL("../src/runner/profile-registry.ts", import.meta.url).href;
   const children = ["codex", "claude"].map((engine) =>
     spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", contenderSource], {
       env: {
         ...process.env,
         AGENTOS_DATABASE_MODULE: databaseUrl,
         AGENTOS_REPOSITORY_MODULE: repositoryUrl,
+        AGENTOS_PROFILE_REGISTRY_MODULE: profileRegistryUrl,
         AGENTOS_TEST_DATABASE: path,
         AGENTOS_TEST_ENGINE: engine,
         AGENTOS_TEST_ENVELOPE: JSON.stringify(envelope),
@@ -146,6 +163,7 @@ describe("SQLite repository coordination", () => {
           { version: 4 },
           { version: 5 },
           { version: 6 },
+          { version: 7 },
         ]);
         verificationDatabase.close();
       }
@@ -185,6 +203,7 @@ describe("SQLite repository coordination", () => {
         { version: 4 },
         { version: 5 },
         { version: 6 },
+        { version: 7 },
       ]);
       expect(verificationRepository.getWorkItem(item.id)).toMatchObject({ state: "running" });
       expect(verificationRepository.listRuns(item.id)).toEqual([
@@ -372,6 +391,51 @@ describe("SQLite repository coordination", () => {
       ]);
       expect(verificationRepo.events(item.id).filter((event) => event.type === "run.continued"))
         .toHaveLength(1);
+      verificationDatabase.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("assigns monotonic invocation sequences under concurrent writers", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-invocation-concurrency-"));
+    const path = join(directory, "agentos.sqlite");
+
+    try {
+      const database = openDatabase(path);
+      const repository = new AgentRepository(database);
+      const item = repository.ingest({
+        ...slackEnvelope,
+        source_event_id: "invocation-sequence-race",
+        workflow: "general",
+        mode: "direct",
+      });
+      repository.transition(item.id, "ready");
+      const claim = repository.claimNext({ engine: "fake" })!;
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+      database.close();
+
+      const invocations = await runContenders(path, "invocation_start", {
+        runId: claim.run.id,
+        attemptToken: claim.run.attemptToken,
+        workItemId: item.id,
+        stageKey: "execute",
+      });
+      expect(invocations.map(({ sequence }) => sequence).sort()).toEqual([1, 2]);
+      expect(new Set(invocations.map(({ id }) => id))).toHaveProperty("size", 2);
+
+      const verificationDatabase = openDatabase(path);
+      const verificationRepository = new AgentRepository(verificationDatabase);
+      expect(verificationRepository.listAgentInvocations(item.id, claim.run.id).map((invocation) => ({
+        sequence: invocation.sequence,
+        stageKey: invocation.stageKey,
+        profileHash: invocation.profileHash,
+      }))).toEqual([
+        { sequence: 1, stageKey: "execute", profileHash: expect.any(String) },
+        { sequence: 2, stageKey: "execute", profileHash: expect.any(String) },
+      ]);
       verificationDatabase.close();
     } finally {
       rmSync(directory, { recursive: true, force: true });

@@ -1,6 +1,11 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { parseIntakeEnvelope, workItemSchema } from "../src/core/schema.js";
+import { openDatabase } from "../src/db/database.js";
 
 const validSlack = {
   source: "slack",
@@ -47,5 +52,48 @@ describe("workItemSchema", () => {
       created_at: "2026-08-09T12:00:00.000Z",
       updated_at: "2026-08-09T12:00:00.000Z",
     }).state).toBe("needs_input");
+  });
+});
+
+describe("agent invocation schema", () => {
+  it("stores immutable provenance and constrained lifecycle fields", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-invocation-schema-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    try {
+      expect(database.prepare("PRAGMA table_info(agent_invocations)").all().map((row) => row.name)).toEqual([
+        "id",
+        "work_item_id",
+        "run_id",
+        "stage_key",
+        "role",
+        "sequence",
+        "profile_id",
+        "profile_version",
+        "profile_hash",
+        "adapter",
+        "provider_family",
+        "model_id",
+        "execution_location",
+        "status",
+        "started_at",
+        "ended_at",
+        "result_status",
+        "error_summary",
+      ]);
+      const sql = String(database.prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'agent_invocations'",
+      ).get()?.sql);
+      expect(sql).toContain("UNIQUE(run_id, stage_key, sequence)");
+      expect(sql).toContain("'completed','needs_input','failed','cancelled','timed_out','unsupported'");
+      expect(database.prepare("PRAGMA foreign_key_list(agent_invocations)").all()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ table: "runs", from: "run_id", to: "id", on_delete: "CASCADE" }),
+          expect.objectContaining({ table: "work_items", from: "work_item_id", to: "id", on_delete: "CASCADE" }),
+        ]),
+      );
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

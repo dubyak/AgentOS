@@ -21,6 +21,8 @@ import {
 } from "../core/schema.js";
 import { assertTransition } from "../core/transitions.js";
 import type { AgentQuestion } from "../runner/adapter.js";
+import type { ResolvedAgentProfile } from "../runner/profile-registry.js";
+import { parseAgentProfile, profileHash } from "../runner/profile.js";
 import {
   parseWorkflowDefinition,
   type WorkflowDefinition,
@@ -53,6 +55,15 @@ const inputGateRequestSchema = z.strictObject({
   reason: z.string().max(4_000).refine((reason) => reason.trim().length > 0),
   suggestedAssumptions: z.array(z.string().max(2_000)).max(10),
 });
+
+const agentInvocationResultStatusSchema = z.enum([
+  "completed",
+  "needs_input",
+  "failed",
+  "cancelled",
+  "timed_out",
+  "unsupported",
+]);
 
 const inputGateResponseSchema = z.strictObject({ response: z.string() });
 
@@ -179,6 +190,47 @@ export interface RunStageRecord {
 
 export interface RunStageResult {
   output?: string;
+  errorSummary?: string;
+}
+
+export type AgentInvocationResultStatus =
+  | "completed"
+  | "needs_input"
+  | "failed"
+  | "cancelled"
+  | "timed_out"
+  | "unsupported";
+
+export interface AgentInvocationRecord {
+  id: string;
+  workItemId: string;
+  runId: string;
+  stageKey: string;
+  role: string;
+  sequence: number;
+  profileId: string;
+  profileVersion: string;
+  profileHash: string;
+  adapter: string;
+  providerFamily: string;
+  modelId?: string;
+  executionLocation: string;
+  status: "running" | "finished";
+  startedAt: string;
+  endedAt?: string;
+  resultStatus?: AgentInvocationResultStatus;
+  errorSummary?: string;
+}
+
+export interface StartAgentInvocationInput {
+  workItemId: string;
+  stageKey: string;
+  role: string;
+  resolvedProfile: ResolvedAgentProfile;
+}
+
+export interface FinishAgentInvocationInput {
+  status: AgentInvocationResultStatus;
   errorSummary?: string;
 }
 
@@ -454,6 +506,29 @@ function mapRunStage(row: Row): RunStageRecord {
   };
 }
 
+function mapAgentInvocation(row: Row): AgentInvocationRecord {
+  return {
+    id: value(row, "id"),
+    workItemId: value(row, "work_item_id"),
+    runId: value(row, "run_id"),
+    stageKey: value(row, "stage_key"),
+    role: value(row, "role"),
+    sequence: numberValue(row, "sequence"),
+    profileId: value(row, "profile_id"),
+    profileVersion: value(row, "profile_version"),
+    profileHash: value(row, "profile_hash"),
+    adapter: value(row, "adapter"),
+    providerFamily: value(row, "provider_family"),
+    modelId: optionalString(row, "model_id"),
+    executionLocation: value(row, "execution_location"),
+    status: value(row, "status") as AgentInvocationRecord["status"],
+    startedAt: value(row, "started_at"),
+    endedAt: optionalString(row, "ended_at"),
+    resultStatus: optionalString(row, "result_status") as AgentInvocationResultStatus | undefined,
+    errorSummary: optionalString(row, "error_summary"),
+  };
+}
+
 function mapReview(row: Row): ReviewRecord {
   return {
     id: value(row, "id"),
@@ -662,6 +737,148 @@ export class AgentRepository {
       .prepare("SELECT * FROM run_stages WHERE run_id = ? ORDER BY position")
       .all(runId)
       .map(mapRunStage);
+  }
+
+  listAgentInvocations(workItemId?: string, runId?: string): AgentInvocationRecord[] {
+    const rows = workItemId !== undefined && runId !== undefined
+      ? this.database.prepare(`
+          SELECT * FROM agent_invocations
+          WHERE work_item_id = ? AND run_id = ?
+          ORDER BY started_at, run_id, stage_key, sequence, id
+        `).all(workItemId, runId)
+      : workItemId !== undefined
+        ? this.database.prepare(`
+            SELECT * FROM agent_invocations
+            WHERE work_item_id = ?
+            ORDER BY started_at, run_id, stage_key, sequence, id
+          `).all(workItemId)
+        : runId !== undefined
+          ? this.database.prepare(`
+              SELECT * FROM agent_invocations
+              WHERE run_id = ?
+              ORDER BY started_at, run_id, stage_key, sequence, id
+            `).all(runId)
+          : this.database.prepare(`
+              SELECT * FROM agent_invocations
+              ORDER BY started_at, run_id, stage_key, sequence, id
+            `).all();
+    return rows.map(mapAgentInvocation);
+  }
+
+  startAgentInvocation(
+    runId: string,
+    attemptToken: string,
+    input: StartAgentInvocationInput,
+    now = new Date(),
+  ): AgentInvocationRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (input.workItemId !== run.workItemId) {
+        throw new Error("Invocation work item does not match run");
+      }
+      const stageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = ?")
+        .get(run.id, input.stageKey);
+      if (!stageRow) throw new Error(`Run stage not found: ${input.stageKey}`);
+      const stage = mapRunStage(stageRow);
+      if (stage.kind !== "agent" || stage.status !== "running") {
+        throw new Error(`Run stage is not active for agent invocation: ${input.stageKey}`);
+      }
+
+      const profile = parseAgentProfile(input.resolvedProfile.profile);
+      if (profileHash(profile) !== input.resolvedProfile.profileHash) {
+        throw new Error("Agent profile hash mismatch");
+      }
+      const role = input.role.trim();
+      if (role.length === 0) throw new Error("Invocation role is required");
+      for (const [storedValue, label] of [
+        [input.workItemId, "work item id"],
+        [input.stageKey, "stage key"],
+        [role, "invocation role"],
+        [profile.id, "profile id"],
+        [profile.version, "profile version"],
+        [profile.adapter, "profile adapter"],
+        [profile.providerFamily, "provider family"],
+        [profile.executionLocation, "execution location"],
+      ] as const) {
+        this.controlValue(storedValue, label);
+      }
+      if (profile.modelId !== undefined) this.controlValue(profile.modelId, "model id");
+
+      const sequenceRow = this.database.prepare(`
+        SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence
+        FROM agent_invocations
+        WHERE run_id = ? AND stage_key = ?
+      `).get(run.id, stage.stageKey);
+      if (!sequenceRow) throw new Error("Failed to allocate agent invocation sequence");
+      const sequence = numberValue(sequenceRow, "next_sequence");
+      const id = randomUUID();
+      this.database.prepare(`
+        INSERT INTO agent_invocations (
+          id, work_item_id, run_id, stage_key, role, sequence,
+          profile_id, profile_version, profile_hash, adapter, provider_family,
+          model_id, execution_location, status, started_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+      `).run(
+        id,
+        run.workItemId,
+        run.id,
+        stage.stageKey,
+        role,
+        sequence,
+        profile.id,
+        profile.version,
+        input.resolvedProfile.profileHash,
+        profile.adapter,
+        profile.providerFamily,
+        profile.modelId ?? null,
+        profile.executionLocation,
+        timestamp,
+      );
+      return mapAgentInvocation(
+        this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?").get(id)!,
+      );
+    });
+  }
+
+  finishAgentInvocation(
+    invocationId: string,
+    runId: string,
+    attemptToken: string,
+    result: FinishAgentInvocationInput,
+    now = new Date(),
+  ): AgentInvocationRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      const row = this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?").get(invocationId);
+      if (!row) throw new Error(`Agent invocation not found: ${invocationId}`);
+      const invocation = mapAgentInvocation(row);
+      if (invocation.runId !== runId) throw new Error("Agent invocation does not belong to run");
+      if (invocation.status !== "running") throw new Error("Agent invocation is already settled");
+      return this.settleAgentInvocation(invocation, result, timestamp);
+    });
+  }
+
+  recoverOpenAgentInvocation(
+    runId: string,
+    recoveryToken: string,
+    outcome: FinishAgentInvocationInput,
+    now = new Date(),
+  ): AgentInvocationRecord | undefined {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      this.requireActiveRecoveryRun(runId, recoveryToken, timestamp);
+      const row = this.database.prepare(`
+        SELECT * FROM agent_invocations
+        WHERE run_id = ? AND status = 'running'
+        ORDER BY started_at DESC, sequence DESC, id DESC
+        LIMIT 1
+      `).get(runId);
+      if (!row) return undefined;
+      return this.settleAgentInvocation(mapAgentInvocation(row), outcome, timestamp);
+    });
   }
 
   listHumanGates(workItemId?: string): HumanGateRecord[] {
@@ -3096,6 +3313,26 @@ export class AgentRepository {
     const snapshot = frozenPlanLimitSchema.safeParse(JSON.parse(run.policySnapshot));
     if (!snapshot.success) throw new Error("Run has no frozen plan revision limit");
     return snapshot.data.policy.limits.planRevisions;
+  }
+
+  private settleAgentInvocation(
+    invocation: AgentInvocationRecord,
+    result: FinishAgentInvocationInput,
+    endedAt: string,
+  ): AgentInvocationRecord {
+    const status = agentInvocationResultStatusSchema.parse(result.status);
+    const errorSummary = result.errorSummary === undefined
+      ? undefined
+      : String(this.redact(result.errorSummary));
+    const updated = this.database.prepare(`
+      UPDATE agent_invocations
+      SET status = 'finished', ended_at = ?, result_status = ?, error_summary = ?
+      WHERE id = ? AND status = 'running'
+    `).run(endedAt, status, errorSummary ?? null, invocation.id);
+    if (updated.changes !== 1) throw new Error("Agent invocation is already settled");
+    return mapAgentInvocation(
+      this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?").get(invocation.id)!,
+    );
   }
 
   private requireWorkItem(id: string): WorkItem {
