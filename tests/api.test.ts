@@ -11,6 +11,7 @@ import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { startAgentOS } from "../src/main.js";
 import type { AgentAdapter } from "../src/runner/adapter.js";
+import { AGENT_PROFILES, canonicalProfileBytes, parseAgentProfile, profileHash } from "../src/runner/profile.js";
 import { Worker } from "../src/runner/worker.js";
 
 const envelope = {
@@ -706,6 +707,10 @@ describe("local API", () => {
 
   it("returns ordered agent invocation provenance and an empty legacy history", async () => {
     const { database, repository, server } = createApi();
+    const codexProfile = parseAgentProfile({
+      ...AGENT_PROFILES.find(({ id }) => id === "codex_local")!,
+      modelId: "gpt-5.6",
+    });
     const item = repository.ingest({
       ...envelope,
       source_event_id: "api-agent-invocations",
@@ -718,8 +723,9 @@ describe("local API", () => {
       INSERT INTO agent_invocations (
         id, work_item_id, run_id, stage_key, role, sequence,
         profile_id, profile_version, profile_hash, adapter, provider_family,
-        model_id, execution_location, status, started_at, ended_at, result_status, result_json
-      ) VALUES (?, ?, ?, 'execute', ?, ?, ?, ?, ?, ?, ?, ?, 'local', 'finished', ?, ?, 'completed', ?)
+        model_id, execution_location, profile_json, status, started_at, ended_at,
+        result_status, result_json
+      ) VALUES (?, ?, ?, 'execute', ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, 'finished', ?, ?, 'completed', ?)
     `);
     insertInvocation.run(
       "invocation-executor",
@@ -729,10 +735,11 @@ describe("local API", () => {
       2,
       "codex_local",
       "1.0.0",
-      "b".repeat(64),
+      profileHash(codexProfile),
       "codex_cli",
       "openai",
       "gpt-5.6",
+      canonicalProfileBytes(codexProfile),
       "2026-08-11T12:00:02.000Z",
       "2026-08-11T12:00:03.000Z",
       JSON.stringify({ status: "completed", output: "Executed", artifacts: [] }),
@@ -748,6 +755,7 @@ describe("local API", () => {
       "a".repeat(64),
       "claude_code_cli",
       "anthropic",
+      null,
       null,
       "2026-08-11T12:00:00.000Z",
       "2026-08-11T12:00:01.000Z",
@@ -798,6 +806,7 @@ describe("local API", () => {
         startedAt: "2026-08-11T12:00:02.000Z",
       }),
     ]);
+    expect(response.json().agentInvocations[1]).not.toHaveProperty("profileSnapshot");
     expect(legacyResponse.statusCode).toBe(200);
     expect(legacyResponse.json().agentInvocations).toEqual([]);
   });

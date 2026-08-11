@@ -290,6 +290,13 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE agent_invocations ADD COLUMN result_json TEXT;
     `,
   },
+  {
+    version: 9,
+    sql: `
+      ALTER TABLE agent_invocations ADD COLUMN profile_json TEXT
+        CHECK (profile_json IS NULL OR json_valid(profile_json));
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

@@ -324,7 +324,10 @@ export async function registerApiRoutes(
       runs,
       reviews,
       artifacts,
-      agentInvocations: options.repository.listAgentInvocations(item.id),
+      agentInvocations: options.repository.listAgentInvocations(item.id).map(({
+        profileSnapshot: _profileSnapshot,
+        ...invocation
+      }) => invocation),
       humanGates: options.repository.listHumanGates(item.id),
       planning: planningDetail(item, runs, reviews, artifacts),
     };

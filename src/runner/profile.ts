@@ -5,21 +5,23 @@ import { z } from "zod";
 import { CLASSIFICATIONS, classificationSchema, type Classification } from "../core/schema.js";
 
 const semanticVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
-const sensitiveValue = /(?:\b(?:api[_-]?key|token|secret|password|credential)\b|\b(?:bearer|sk)-|[?&](?:key|token|secret)=)/i;
+const safeIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
+const sensitiveValue = /(?:\b(?:api[_-]?key|token|secret|password|credential)\b|\b(?:bearer|sk)-|\b(?:xox[baprs]-|ghp_|github_pat_|AKIA|ya29\.)|[?&](?:key|token|secret)=)/i;
 
-const identifierSchema = z.string().trim().min(1).refine((value) => !sensitiveValue.test(value), {
-  message: "Persisted profile fields cannot contain sensitive data",
-});
+const identifierSchema = z.string().trim().regex(safeIdentifier).refine(
+  (value) => !sensitiveValue.test(value),
+  { message: "Persisted profile fields cannot contain sensitive data" },
+);
 
 export const agentProfileSchema = z.object({
   id: identifierSchema,
-  version: z.string().regex(semanticVersion),
+  version: z.string().max(100).regex(semanticVersion),
   adapter: identifierSchema,
   providerFamily: identifierSchema,
   authMode: z.enum(["none", "subscription", "fixture"]),
   executionLocation: z.literal("local"),
-  capabilities: z.array(identifierSchema).min(1),
-  classifications: z.array(classificationSchema).min(1),
+  capabilities: z.array(identifierSchema).min(1).max(100),
+  classifications: z.array(classificationSchema).min(1).max(CLASSIFICATIONS.length),
   modelId: identifierSchema.optional(),
   fixtureOnly: z.boolean(),
 }).strict().superRefine((profile, context) => {

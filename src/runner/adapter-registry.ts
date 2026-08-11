@@ -35,7 +35,7 @@ export class AdapterRegistry {
         availability = { status: "unavailable", reason: `Adapter ${profile.adapter} is not registered` };
       } else {
         try {
-          availability = profileAvailabilitySchema.parse(await adapter.availability()) as ProfileAvailability;
+          availability = profileAvailabilitySchema.parse(await adapter.availability(profile)) as ProfileAvailability;
         } catch {
           availability = { status: "unavailable", reason: `Adapter ${profile.adapter} availability probe failed` };
         }

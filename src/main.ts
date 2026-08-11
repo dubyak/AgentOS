@@ -7,6 +7,7 @@ import { buildServer } from "./api/server.js";
 import { CANONICAL_ORIGIN, DEFAULT_HOST, DEFAULT_PORT, ensureRuntime } from "./config.js";
 import { openDatabase } from "./db/database.js";
 import { AgentRepository } from "./db/repository.js";
+import { defaultProfileRegistry, ProfileRegistry } from "./runner/profile-registry.js";
 import { Worker, type WorkerOptions } from "./runner/worker.js";
 
 export interface StartOptions {
@@ -34,10 +35,19 @@ export async function startAgentOS(options: StartOptions = {}): Promise<RunningA
     runtimeDirectory: options.runtimeDirectory,
     secret: options.secret,
   });
+  const profileRegistry = options.worker?.profileRegistry
+    ?? (options.worker?.profiles === undefined
+      ? defaultProfileRegistry
+      : new ProfileRegistry(options.worker.profiles));
   const database: DatabaseSync = openDatabase(config.databasePath);
-  const repository = new AgentRepository(database, { sensitiveValues: [config.secret] });
+  const repository = new AgentRepository(database, {
+    sensitiveValues: [config.secret],
+    profileRegistry,
+  });
   const worker = new Worker(repository, {
     ...options.worker,
+    profileRegistry,
+    profiles: profileRegistry.profiles,
     runtimeDirectory: options.worker?.runtimeDirectory ?? config.runtimeDirectory,
     article: options.worker?.article,
     onError: options.worker?.onError ?? (options.logger

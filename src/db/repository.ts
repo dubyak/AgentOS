@@ -26,7 +26,13 @@ import {
   type ProfileRegistry,
   type ResolvedAgentProfile,
 } from "../runner/profile-registry.js";
-import { canonicalProfileBytes, parseAgentProfile, profileHash } from "../runner/profile.js";
+import {
+  canonicalProfileBytes,
+  parseAgentProfile,
+  profileHash,
+  type AgentProfile,
+} from "../runner/profile.js";
+import { parseAgentResult } from "../runner/result-contract.js";
 import {
   parseWorkflowDefinition,
   type WorkflowDefinition,
@@ -69,44 +75,8 @@ const agentInvocationResultStatusSchema = z.enum([
   "unsupported",
 ]);
 
-const agentInvocationResultSchema = z.discriminatedUnion("status", [
-  z.strictObject({
-    status: z.literal("completed"),
-    output: z.string(),
-    artifacts: z.array(z.strictObject({
-      kind: z.string(),
-      content: z.string().optional(),
-    })),
-    exitCode: z.number().int().optional(),
-    diagnostics: z.array(z.string()).optional(),
-  }),
-  z.strictObject({
-    status: z.literal("needs_input"),
-    questions: z.array(z.strictObject({ id: z.string(), prompt: z.string() })),
-    reason: z.string(),
-    suggestedAssumptions: z.array(z.string()),
-  }),
-  z.strictObject({
-    status: z.literal("failed"),
-    output: z.string(),
-    error: z.string(),
-    transient: z.boolean(),
-    exitCode: z.number().int().optional(),
-    diagnostics: z.array(z.string()).optional(),
-  }),
-  z.strictObject({
-    status: z.enum(["cancelled", "timed_out", "unsupported"]),
-    output: z.string(),
-    error: z.string().optional(),
-    exitCode: z.number().int().optional(),
-    transient: z.boolean().optional(),
-    truncated: z.boolean().optional(),
-    diagnostics: z.array(z.string()).optional(),
-  }),
-]);
-
 export function parseAgentInvocationResult(value: unknown): AgentResult {
-  return agentInvocationResultSchema.parse(value) as AgentResult;
+  return parseAgentResult(value);
 }
 
 const inputGateResponseSchema = z.strictObject({ response: z.string() });
@@ -255,6 +225,7 @@ export interface AgentInvocationRecord {
   profileId: string;
   profileVersion: string;
   profileHash: string;
+  profileSnapshot?: AgentProfile;
   adapter: string;
   providerFamily: string;
   modelId?: string;
@@ -555,6 +526,23 @@ function mapRunStage(row: Row): RunStageRecord {
 
 function mapAgentInvocation(row: Row): AgentInvocationRecord {
   const resultJson = optionalString(row, "result_json");
+  const profileJson = optionalString(row, "profile_json");
+  let profileSnapshot: AgentProfile | undefined;
+  if (profileJson !== undefined) {
+    profileSnapshot = parseAgentProfile(JSON.parse(profileJson));
+    if (
+      canonicalProfileBytes(profileSnapshot) !== profileJson
+      || profileHash(profileSnapshot) !== value(row, "profile_hash")
+      || profileSnapshot.id !== value(row, "profile_id")
+      || profileSnapshot.version !== value(row, "profile_version")
+      || profileSnapshot.adapter !== value(row, "adapter")
+      || profileSnapshot.providerFamily !== value(row, "provider_family")
+      || profileSnapshot.modelId !== optionalString(row, "model_id")
+      || profileSnapshot.executionLocation !== value(row, "execution_location")
+    ) {
+      throw new Error("Persisted agent profile snapshot is invalid");
+    }
+  }
   return {
     id: value(row, "id"),
     workItemId: value(row, "work_item_id"),
@@ -565,6 +553,7 @@ function mapAgentInvocation(row: Row): AgentInvocationRecord {
     profileId: value(row, "profile_id"),
     profileVersion: value(row, "profile_version"),
     profileHash: value(row, "profile_hash"),
+    profileSnapshot,
     adapter: value(row, "adapter"),
     providerFamily: value(row, "provider_family"),
     modelId: optionalString(row, "model_id"),
@@ -878,12 +867,14 @@ export class AgentRepository {
       const profile = this.profileRegistry.profiles.find(({ id }) => id === suppliedProfile.id);
       if (!profile) throw new Error(`Agent profile is not registered: ${suppliedProfile.id}`);
       const registeredHash = profileHash(profile);
+      const profileBytes = canonicalProfileBytes(profile);
       if (
         canonicalProfileBytes(suppliedProfile) !== canonicalProfileBytes(profile)
         || input.resolvedProfile.profileHash !== registeredHash
       ) {
         throw new Error("Agent profile hash mismatch");
       }
+      this.controlValue(profileBytes, "Agent profile");
       const role = input.role.trim();
       if (role.length === 0) throw new Error("Invocation role is required");
       for (const [storedValue, label] of [
@@ -912,8 +903,8 @@ export class AgentRepository {
         INSERT INTO agent_invocations (
           id, work_item_id, run_id, stage_key, role, sequence,
           profile_id, profile_version, profile_hash, adapter, provider_family,
-          model_id, execution_location, status, started_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+          model_id, execution_location, profile_json, status, started_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
       `).run(
         id,
         run.workItemId,
@@ -928,6 +919,7 @@ export class AgentRepository {
         profile.providerFamily,
         profile.modelId ?? null,
         profile.executionLocation,
+        profileBytes,
         timestamp,
       );
       return mapAgentInvocation(
@@ -3474,13 +3466,29 @@ export class AgentRepository {
     result: FinishAgentInvocationInput,
     endedAt: string,
   ): AgentInvocationRecord {
-    const status = agentInvocationResultStatusSchema.parse(result.status);
-    const errorSummary = result.errorSummary === undefined
+    let status = agentInvocationResultStatusSchema.parse(result.status);
+    let errorSummary = result.errorSummary === undefined
       ? undefined
       : String(this.redact(result.errorSummary));
-    const checkpoint = result.result === undefined
-      ? undefined
-      : parseAgentInvocationResult(this.redact(result.result));
+    let checkpoint: AgentResult | undefined;
+    if (result.result !== undefined) {
+      const originalCheckpoint = parseAgentInvocationResult(result.result);
+      if (originalCheckpoint.status !== status) {
+        throw new Error("Agent invocation result status mismatch");
+      }
+      try {
+        checkpoint = parseAgentInvocationResult(this.redact(originalCheckpoint));
+      } catch {
+        status = "failed";
+        errorSummary = "Agent result was invalid after redaction";
+        checkpoint = parseAgentInvocationResult({
+          status: "failed",
+          output: "",
+          error: errorSummary,
+          transient: false,
+        });
+      }
+    }
     if (checkpoint !== undefined && checkpoint.status !== status) {
       throw new Error("Agent invocation result status mismatch");
     }

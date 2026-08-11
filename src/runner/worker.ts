@@ -23,7 +23,6 @@ import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redact
 import { decideSideEffect } from "../core/side-effect-policy.js";
 import {
   AgentRepository,
-  parseAgentInvocationResult,
   RunAttemptNotActiveError,
   type ClaimedRun,
   type AgentInvocationRecord,
@@ -38,6 +37,7 @@ import { buildInvocationContext } from "./context-pack.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import type { AgentProfile } from "./profile.js";
 import { profileHash } from "./profile.js";
+import { MAX_AGENT_ERROR_LENGTH, parseAgentResult } from "./result-contract.js";
 import {
   defaultProfileRegistry,
   ProfileRegistry,
@@ -180,17 +180,22 @@ function articleFinishInput(
 
 function failedAgentResult(error: unknown, transient: boolean): AgentResult {
   const unsupported = error instanceof UnsupportedAdapterError || error instanceof ProfileSelectionError;
-  return {
+  const rawError = error instanceof Error ? error.message : String(error);
+  const trimmedError = rawError.trim();
+  const errorMessage = trimmedError.length === 0
+    ? "Agent invocation failed"
+    : trimmedError.slice(0, MAX_AGENT_ERROR_LENGTH);
+  return parseAgentResult({
     status: unsupported ? "unsupported" : "failed",
     output: "",
-    error: error instanceof Error ? error.message : String(error),
+    error: errorMessage,
     transient: !unsupported && transient,
-  };
+  });
 }
 
 function normalizedAgentResult(value: unknown): AgentResult {
   try {
-    return parseAgentInvocationResult(value);
+    return parseAgentResult(value);
   } catch {
     return failedAgentResult("Agent adapter returned a malformed result", false);
   }
@@ -368,7 +373,7 @@ export class Worker {
       ?? (options.adapters === undefined ? defaultAdapterRegistry : new AdapterRegistry(options.adapters));
     this.profileRegistry = options.profileRegistry
       ?? (options.profiles === undefined ? defaultProfileRegistry : new ProfileRegistry(options.profiles));
-    this.profiles = options.profiles ?? this.profileRegistry.profiles;
+    this.profiles = this.profileRegistry.profiles;
     this.pollMs = options.pollMs ?? DEFAULT_POLL_MS;
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
@@ -988,12 +993,16 @@ export class Worker {
                   invocationResult = { status: "cancelled", output: "" };
                 } else {
                   const adapter = this.adapterRegistry.resolve(profile.profile);
-                  invocationResult = normalizedAgentResult(await adapter.start(request, controller.signal));
+                  invocationResult = normalizedAgentResult(await adapter.start(
+                    request,
+                    controller.signal,
+                    profile,
+                  ));
                 }
               } catch (error) {
                 invocationResult = failedAgentResult(error, true);
               }
-              this.repository.finishAgentInvocation(
+              const settledInvocation = this.repository.finishAgentInvocation(
                 invocation.id,
                 claim.run.id,
                 claim.run.attemptToken,
@@ -1003,7 +1012,10 @@ export class Worker {
                   result: invocationResult,
                 },
               );
-              return invocationResult;
+              if (settledInvocation.result === undefined) {
+                throw new Error("Settled agent invocation has no result checkpoint");
+              }
+              return settledInvocation.result;
             };
             const startRecordedInvocation = async (
               spec: { readonly stageKey: string; readonly role: string; readonly requiredCapabilities: readonly string[] },
@@ -1014,7 +1026,8 @@ export class Worker {
               if (invocation.stageKey !== spec.stageKey || invocation.role !== spec.role) {
                 throw new Error("Recovered invocation does not match the active workflow role");
               }
-              const profile = this.profileRegistry.profiles.find(({ id }) => id === invocation.profileId);
+              const profile = invocation.profileSnapshot
+                ?? this.profileRegistry.profiles.find(({ id }) => id === invocation.profileId);
               if (
                 profile === undefined
                 || profile.version !== invocation.profileVersion

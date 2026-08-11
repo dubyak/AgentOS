@@ -5,65 +5,115 @@ import type {
   AgentCompletedResult,
   AgentFailedResult,
   AgentNeedsInputResult,
+  AgentResult,
 } from "./adapter.js";
 
-const MAX_OUTPUT_BYTES = 1024 * 1024;
+export const MAX_AGENT_OUTPUT_BYTES = 1024 * 1024;
+export const MAX_AGENT_ERROR_LENGTH = 4_000;
 
 const nonBlankString = (maxLength: number) => z.string()
   .max(maxLength)
   .refine((value) => value.trim().length > 0);
 
+const boundedOutput = z.string().superRefine((value, context) => {
+  if (Buffer.byteLength(value) > MAX_AGENT_OUTPUT_BYTES) {
+    context.addIssue({ code: "custom", message: "Output exceeds the maximum size" });
+  }
+});
+
+const diagnosticsSchema = z.array(z.string().max(4_000)).max(100).readonly().optional();
+
+const artifactsSchema = z.array(z.strictObject({
+  kind: nonBlankString(200),
+  content: boundedOutput.optional(),
+})).max(100);
+
+const questionsSchema = z.array(z.strictObject({
+  id: nonBlankString(200),
+  prompt: nonBlankString(4_000),
+})).min(1).max(5).superRefine((questions, context) => {
+  const ids = new Set<string>();
+  for (const [index, question] of questions.entries()) {
+    const id = question.id.trim();
+    if (ids.has(id)) {
+      context.addIssue({
+        code: "custom",
+        message: "Question IDs must be unique",
+        path: [index, "id"],
+      });
+    }
+    ids.add(id);
+  }
+});
+
+const assumptionsSchema = z.array(nonBlankString(2_000)).max(10);
+
 const completedResultSchema = z.strictObject({
   status: z.literal("completed"),
-  output: z.string().superRefine((value, context) => {
-    if (Buffer.byteLength(value) > MAX_OUTPUT_BYTES) {
-      context.addIssue({ code: "custom", message: "Output exceeds the maximum size" });
-    }
-  }),
-  artifacts: z.array(z.strictObject({
-    kind: z.string(),
-    content: z.string().optional(),
-  })),
+  output: boundedOutput,
+  artifacts: artifactsSchema,
   exitCode: z.number().int().optional(),
-  diagnostics: z.array(z.string()).readonly().optional(),
+  diagnostics: diagnosticsSchema,
 });
 
-const needsInputResultSchema = z.strictObject({
+const needsInputEnvelopeSchema = z.strictObject({
   status: z.literal("needs_input"),
-  questions: z.array(z.strictObject({
-    id: z.string().refine((value) => value.trim().length > 0),
-    prompt: z.string().max(4_000),
-  })).max(5).superRefine((questions, context) => {
-    const ids = new Set<string>();
-    for (const [index, question] of questions.entries()) {
-      if (ids.has(question.id)) {
-        context.addIssue({
-          code: "custom",
-          message: "Question IDs must be unique",
-          path: [index, "id"],
-        });
-      }
-      ids.add(question.id);
-    }
-  }),
+  questions: questionsSchema,
   reason: nonBlankString(4_000),
-  suggested_assumptions: z.array(z.string().max(2_000)).max(10),
+  suggested_assumptions: assumptionsSchema,
 });
 
-const failedResultSchema = z.strictObject({
+const failedEnvelopeSchema = z.strictObject({
   status: z.literal("failed"),
-  output: z.string().default(""),
-  error: z.string(),
+  output: boundedOutput.default(""),
+  error: nonBlankString(MAX_AGENT_ERROR_LENGTH),
   retryable: z.boolean(),
   exitCode: z.number().int().optional(),
-  diagnostics: z.array(z.string()).readonly().optional(),
+  diagnostics: diagnosticsSchema,
 });
 
 const agentResultEnvelopeSchema = z.discriminatedUnion("status", [
   completedResultSchema,
+  needsInputEnvelopeSchema,
+  failedEnvelopeSchema,
+]);
+
+const needsInputResultSchema = z.strictObject({
+  status: z.literal("needs_input"),
+  questions: questionsSchema,
+  reason: nonBlankString(4_000),
+  suggestedAssumptions: assumptionsSchema,
+});
+
+const failedResultSchema = z.strictObject({
+  status: z.literal("failed"),
+  output: boundedOutput,
+  error: nonBlankString(MAX_AGENT_ERROR_LENGTH),
+  transient: z.boolean(),
+  exitCode: z.number().int().optional(),
+  diagnostics: diagnosticsSchema,
+});
+
+const operationalResultSchema = z.strictObject({
+  status: z.enum(["cancelled", "timed_out", "unsupported"]),
+  output: boundedOutput,
+  error: nonBlankString(MAX_AGENT_ERROR_LENGTH).optional(),
+  exitCode: z.number().int().optional(),
+  transient: z.boolean().optional(),
+  truncated: z.boolean().optional(),
+  diagnostics: diagnosticsSchema,
+});
+
+export const agentResultSchema = z.discriminatedUnion("status", [
+  completedResultSchema,
   needsInputResultSchema,
   failedResultSchema,
+  operationalResultSchema,
 ]);
+
+export function parseAgentResult(value: unknown): AgentResult {
+  return agentResultSchema.parse(value) as AgentResult;
+}
 
 export function parseAgentResultEnvelope(
   text: string,
@@ -73,23 +123,23 @@ export function parseAgentResultEnvelope(
     const parsed = agentResultEnvelopeSchema.parse(value);
     switch (parsed.status) {
       case "completed":
-        return parsed;
+        return parseAgentResult(parsed) as AgentCompletedResult;
       case "needs_input":
-        return {
+        return parseAgentResult({
           status: parsed.status,
           questions: parsed.questions,
           reason: parsed.reason,
           suggestedAssumptions: parsed.suggested_assumptions,
-        };
+        }) as AgentNeedsInputResult;
       case "failed":
-        return {
+        return parseAgentResult({
           status: parsed.status,
           output: parsed.output,
           error: parsed.error,
           transient: parsed.retryable,
           ...(parsed.exitCode === undefined ? {} : { exitCode: parsed.exitCode }),
           ...(parsed.diagnostics === undefined ? {} : { diagnostics: parsed.diagnostics }),
-        };
+        }) as AgentFailedResult;
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

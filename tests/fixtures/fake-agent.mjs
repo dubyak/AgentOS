@@ -113,6 +113,25 @@ if (mode === "success") {
     process.stdout.write("--json --ephemeral -C --sandbox --ask-for-approval --config --skip-git-repo-check --ignore-user-config --ignore-rules --strict-config\n");
   } else {
     await readStdin();
+    if (
+      process.argv[3]?.endsWith(".json")
+      && process.argv.includes("login")
+      && process.argv.includes("status")
+    ) {
+      writeFileSync(`${process.argv[3]}.availability.json`, JSON.stringify({
+        OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      }));
+    }
+    if (process.argv[3]?.endsWith(".json") && process.argv.includes("exec") && process.argv.includes("--json")) {
+      writeFileSync(process.argv[3], JSON.stringify({
+        args: process.argv.slice(4),
+        env: {
+          HOME: process.env.HOME,
+          CODEX_HOME: process.env.CODEX_HOME,
+          OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+        },
+      }));
+    }
     if (mode === "probe-codex-no-final") {
       process.stdout.write(completedEnvelope("must not parse") + "\n");
       process.exit();
@@ -233,10 +252,27 @@ if (mode === "success") {
     process.exitCode = 7;
   }
 } else if (mode === "probe-claude") {
-  if (process.argv.includes("--help")) {
+  if (process.argv.includes("auth") && process.argv.includes("status")) {
+    if (process.argv[3]?.endsWith(".json")) {
+      writeFileSync(`${process.argv[3]}.availability.json`, JSON.stringify({
+        ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      }));
+    }
+    process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai" }) + "\n");
+  } else if (process.argv.includes("--help")) {
     process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
   } else {
     await readStdin();
+    if (process.argv[3]?.endsWith(".json")) {
+      writeFileSync(process.argv[3], JSON.stringify({
+        args: process.argv.slice(4),
+        env: {
+          HOME: process.env.HOME,
+          CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+          ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+        },
+      }));
+    }
     process.stdout.write(JSON.stringify({ type: "result", result: completedEnvelope("claude complete") }) + "\n");
   }
 } else if ([
@@ -248,7 +284,9 @@ if (mode === "success") {
   "probe-claude-secret-output",
   "probe-claude-planning",
 ].includes(mode)) {
-  if (process.argv.includes("--help")) {
+  if (process.argv.includes("auth") && process.argv.includes("status")) {
+    process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai" }) + "\n");
+  } else if (process.argv.includes("--help")) {
     process.stdout.write("--print --output-format --input-format --verbose --no-session-persistence --safe-mode --strict-mcp-config --mcp-config --tools --disable-slash-commands --setting-sources --permission-mode\n");
   } else {
     await readStdin();

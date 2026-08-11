@@ -40,6 +40,15 @@ describe("agent profiles", () => {
   it("rejects credential metadata and secret-shaped model identifiers", () => {
     expect(() => parseAgentProfile({ ...validProfile, authMetadata: { token: "secret" } })).toThrow();
     expect(() => parseAgentProfile({ ...validProfile, modelId: "sk-live-secret" })).toThrow();
+    expect(() => parseAgentProfile({
+      ...validProfile,
+      capabilities: ["ghp_0123456789abcdef"],
+    })).toThrow();
+  });
+
+  it("rejects flag-like and unbounded persisted identifiers", () => {
+    expect(() => parseAgentProfile({ ...validProfile, modelId: "--danger" })).toThrow();
+    expect(() => parseAgentProfile({ ...validProfile, providerFamily: "x".repeat(201) })).toThrow();
   });
 
   it("keeps fake, Cursor, and OpenRouter profiles fixture-only", () => {

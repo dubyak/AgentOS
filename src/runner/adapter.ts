@@ -1,3 +1,6 @@
+import type { AgentProfile } from "./profile.js";
+import type { ResolvedAgentProfile } from "./profile-registry.js";
+
 export type AgentName = "fake" | "codex" | "claude" | "cursor_fixture" | "openrouter_fixture";
 export type AdapterId = "fake" | "codex_cli" | "claude_code_cli" | "cursor_fixture" | "openrouter_fixture";
 
@@ -71,6 +74,10 @@ export type AgentResult =
 export interface AgentAdapter {
   readonly name: AgentName;
   readonly id: AdapterId;
-  availability(): Promise<AdapterAvailability>;
-  start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult>;
+  availability(profile?: AgentProfile): Promise<AdapterAvailability>;
+  start(
+    request: AgentRequest,
+    signal: AbortSignal,
+    resolvedProfile?: ResolvedAgentProfile,
+  ): Promise<AgentResult>;
 }

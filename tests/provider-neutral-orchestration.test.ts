@@ -6,8 +6,10 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { ensureRuntime } from "../src/config.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository, type AgentInvocationRecord } from "../src/db/repository.js";
+import { startAgentOS, type RunningAgentOS } from "../src/main.js";
 import type { AgentAdapter, AgentRequest, AgentResult } from "../src/runner/adapter.js";
 import { AdapterRegistry } from "../src/runner/adapter-registry.js";
 import { ClaudeAdapter } from "../src/runner/claude-adapter.js";
@@ -66,17 +68,85 @@ class CountingAdapter implements AgentAdapter {
     this.name = delegate.name;
   }
 
-  availability() {
-    return this.delegate.availability();
+  availability(profile?: Parameters<AgentAdapter["availability"]>[0]) {
+    return this.delegate.availability(profile);
   }
 
-  start(request: AgentRequest, signal: AbortSignal) {
+  start(
+    request: AgentRequest,
+    signal: AbortSignal,
+    profile?: Parameters<AgentAdapter["start"]>[2],
+  ) {
     this.starts += 1;
-    return this.delegate.start(request, signal);
+    return this.delegate.start(request, signal, profile);
   }
 }
 
 describe("provider-neutral orchestration acceptance", () => {
+  it("threads one custom profile registry through service startup, persistence, and execution", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-provider-neutral-startup-"));
+    const databasePath = join(runtimeDirectory, "agentos.sqlite");
+    const secret = "provider-neutral-startup-secret";
+    const profiles = new ProfileRegistry([parseAgentProfile({
+      id: "custom_fake",
+      version: "4.2.0",
+      adapter: "fake",
+      providerFamily: "custom-test",
+      authMode: "fixture",
+      executionLocation: "local",
+      capabilities: ["execution"],
+      classifications: ["internal"],
+      fixtureOnly: true,
+    })]);
+    let running: RunningAgentOS | undefined;
+    let database: ReturnType<typeof openDatabase> | undefined;
+
+    try {
+      ensureRuntime({ runtimeDirectory, secret });
+      database = openDatabase(databasePath);
+      const seedRepository = new AgentRepository(database);
+      const item = seedRepository.ingest({
+        source: "acceptance",
+        source_event_id: "provider-neutral-custom-startup",
+        title: "Use the configured runtime profile",
+        workflow: "general",
+        mode: "direct",
+        classification: "internal",
+        payload: { prompt: "Run with the custom fixture profile." },
+        requested_engine: "custom_fake",
+      });
+      seedRepository.transition(item.id, "ready");
+      database.close();
+      database = undefined;
+
+      running = await startAgentOS({
+        runtimeDirectory,
+        secret,
+        worker: {
+          profileRegistry: profiles,
+          adapterRegistry: new AdapterRegistry([new FakeAdapter([completed("custom result")])]),
+          pollMs: 10,
+        },
+      });
+      database = openDatabase(databasePath);
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+
+      await expect.poll(() => repository.getWorkItem(item.id)?.state, { timeout: 2_000 })
+        .toBe("needs_review");
+      expect(repository.listAgentInvocations(item.id)).toEqual([
+        expect.objectContaining({
+          profileId: "custom_fake",
+          profileVersion: "4.2.0",
+          resultStatus: "completed",
+        }),
+      ]);
+    } finally {
+      database?.close();
+      await running?.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
   it("runs one persisted Direct General definition unchanged across five profiles and legacy aliases", async () => {
     const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-provider-neutral-direct-"));
     const databasePath = join(runtimeDirectory, "agentos.sqlite");
@@ -235,6 +305,7 @@ describe("provider-neutral orchestration acceptance", () => {
             "modelId",
             "profileHash",
             "profileId",
+            "profileSnapshot",
             "profileVersion",
             "providerFamily",
             "result",
@@ -327,6 +398,8 @@ describe("provider-neutral orchestration acceptance", () => {
     const databasePath = join(runtimeDirectory, "agentos.sqlite");
     const codexKey = "planner-acceptance-api-key";
     const claudeKey = "executor-acceptance-api-key";
+    const codexLaunchPath = join(runtimeDirectory, "codex-launch.json");
+    const claudeLaunchPath = join(runtimeDirectory, "claude-launch.json");
     const profiles = new ProfileRegistry([
       parseAgentProfile({
         id: "codex_planner",
@@ -355,12 +428,12 @@ describe("provider-neutral orchestration acceptance", () => {
     ]);
     const plannerAdapter = new CountingAdapter(new CodexAdapter({
       command: process.execPath,
-      commandPrefix: [processFixture, "probe-codex-planning"],
+      commandPrefix: [processFixture, "probe-codex-planning", codexLaunchPath],
       apiKey: codexKey,
     }));
     const executorAdapter = new CountingAdapter(new ClaudeAdapter({
       command: process.execPath,
-      commandPrefix: [processFixture, "probe-claude"],
+      commandPrefix: [processFixture, "probe-claude", claudeLaunchPath],
       apiKey: claudeKey,
     }));
     const adapters = new AdapterRegistry([plannerAdapter, executorAdapter]);
@@ -391,6 +464,17 @@ describe("provider-neutral orchestration acceptance", () => {
       }).tick()).toBe(true);
       expect(plannerAdapter.starts).toBe(1);
       expect(executorAdapter.starts).toBe(0);
+      const codexLaunch = JSON.parse(readFileSync(codexLaunchPath, "utf8"));
+      const codexModelIndex = codexLaunch.args.indexOf("--model");
+      expect(codexLaunch.args.slice(codexModelIndex, codexModelIndex + 2)).toEqual([
+        "--model",
+        "codex-planner-fixture-model",
+      ]);
+      expect(codexLaunch.env).not.toHaveProperty("OPENAI_API_KEY");
+      expect(JSON.parse(readFileSync(`${codexLaunchPath}.availability.json`, "utf8")))
+        .not.toHaveProperty("OPENAI_API_KEY");
+      expect(JSON.parse(readFileSync(`${claudeLaunchPath}.availability.json`, "utf8")))
+        .not.toHaveProperty("ANTHROPIC_API_KEY");
 
       const planReview = repository.listReviews(item.id)[0]!;
       const acceptedPlanner = repository.listAgentInvocations(item.id)[0]!;
@@ -429,6 +513,13 @@ describe("provider-neutral orchestration acceptance", () => {
       }).tick()).toBe(true);
       expect(plannerAdapter.starts).toBe(1);
       expect(executorAdapter.starts).toBe(1);
+      const claudeLaunch = JSON.parse(readFileSync(claudeLaunchPath, "utf8"));
+      const claudeModelIndex = claudeLaunch.args.indexOf("--model");
+      expect(claudeLaunch.args.slice(claudeModelIndex, claudeModelIndex + 2)).toEqual([
+        "--model",
+        "claude-executor-fixture-model",
+      ]);
+      expect(claudeLaunch.env).not.toHaveProperty("ANTHROPIC_API_KEY");
 
       const invocations = repository.listAgentInvocations(item.id);
       expect(invocations[0]).toEqual(acceptedPlanner);

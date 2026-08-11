@@ -11,11 +11,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import {
   AgentRepository,
+  parseAgentInvocationResult,
   RunAttemptNotActiveError,
   type StagedRecoveryResult,
 } from "../src/db/repository.js";
-import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
-import { parseAgentProfile, profileHash } from "../src/runner/profile.js";
+import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-registry.js";
+import { canonicalProfileBytes, parseAgentProfile, profileHash } from "../src/runner/profile.js";
 import { GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
 const slackEnvelope = {
@@ -243,6 +244,7 @@ describe("AgentRepository", () => {
       { version: 6 },
       { version: 7 },
       { version: 8 },
+      { version: 9 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -404,6 +406,7 @@ describe("AgentRepository", () => {
       { version: 6 },
       { version: 7 },
       { version: 8 },
+      { version: 9 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -430,6 +433,8 @@ describe("AgentRepository", () => {
     const databasePath = join(directory, "agentos.sqlite");
     const legacyDatabase = openDatabase(databasePath);
     legacyDatabase.exec(`
+      DELETE FROM schema_migrations WHERE version = 9;
+      ALTER TABLE agent_invocations DROP COLUMN profile_json;
       DELETE FROM schema_migrations WHERE version = 8;
       ALTER TABLE agent_invocations DROP COLUMN result_json;
       INSERT INTO work_items (
@@ -472,7 +477,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 8 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 9 }, (_, index) => ({ version: index + 1 })));
     expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
       expect.objectContaining({
         id: "legacy-v7-invocation",
@@ -572,6 +577,7 @@ describe("AgentRepository", () => {
       { version: 6 },
       { version: 7 },
       { version: 8 },
+      { version: 9 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -604,6 +610,8 @@ describe("AgentRepository", () => {
     legacyDatabase.exec(`
       DROP TABLE IF EXISTS agent_invocations;
       DELETE FROM schema_migrations WHERE version = 7;
+      DELETE FROM schema_migrations WHERE version = 8;
+      DELETE FROM schema_migrations WHERE version = 9;
       INSERT INTO work_items (
         id, source, source_event_id, title, workflow, payload_json, state, created_at, updated_at
       ) VALUES (
@@ -675,6 +683,7 @@ describe("AgentRepository", () => {
       { version: 6 },
       { version: 7 },
       { version: 8 },
+      { version: 9 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);
@@ -688,7 +697,7 @@ describe("AgentRepository", () => {
   });
 
   it("starts an invocation only for the active run, work item, stage, and exact profile hash", () => {
-    const repository = createRepository();
+    const { database, repository } = createRepositoryFixture();
     const { item, claim } = claimExecutingGeneralRun(repository, "invocation-start-fences");
 
     expect(() => repository.startAgentInvocation(
@@ -729,6 +738,7 @@ describe("AgentRepository", () => {
       profileId: "fake",
       profileVersion: "1.0.0",
       profileHash: resolvedFakeProfile.profileHash,
+      profileSnapshot: resolvedFakeProfile.profile,
       adapter: "fake",
       providerFamily: "test",
       modelId: undefined,
@@ -737,6 +747,14 @@ describe("AgentRepository", () => {
       resultStatus: undefined,
       endedAt: undefined,
     });
+    expect(database.prepare(
+      "SELECT profile_json FROM agent_invocations WHERE id = ?",
+    ).get(invocation.id)).toEqual({
+      profile_json: canonicalProfileBytes(resolvedFakeProfile.profile),
+    });
+    expect(canonicalProfileBytes(invocation.profileSnapshot!)).not.toMatch(
+      /api[_-]?key|token|secret|password|credential/i,
+    );
   });
 
   it("rejects a self-consistent profile that is absent from the active registry", () => {
@@ -758,6 +776,35 @@ describe("AgentRepository", () => {
         },
       },
     )).toThrow("Agent profile is not registered: unregistered_fixture");
+    expect(repository.listAgentInvocations(item.id, claim.run.id)).toEqual([]);
+  });
+
+  it("rejects a profile snapshot containing a configured sensitive value", () => {
+    const profile = parseAgentProfile({
+      ...resolvedFakeProfile.profile,
+      id: "sensitive_fixture",
+      capabilities: ["opaque-profile-value"],
+    });
+    const directory = mkdtempSync(join(tmpdir(), "agentos-profile-sensitive-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const repository = new AgentRepository(database, {
+      profileRegistry: new ProfileRegistry([profile]),
+      sensitiveValues: ["opaque-profile-value"],
+    });
+    const { item, claim } = claimExecutingGeneralRun(repository, "invocation-sensitive-profile");
+
+    expect(() => repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      {
+        ...invocationInput(item.id),
+        resolvedProfile: { profile, profileHash: profileHash(profile) },
+      },
+    )).toThrow("Agent profile contains sensitive data");
     expect(repository.listAgentInvocations(item.id, claim.run.id)).toEqual([]);
   });
 
@@ -883,6 +930,33 @@ describe("AgentRepository", () => {
         result: { status: "completed", output: "bad", artifacts: [], diagnostics: "bad" },
       },
     )).toThrow();
+  });
+
+  it.each([
+    {
+      status: "needs_input",
+      questions: [
+        { id: "scope", prompt: "Which scope?" },
+        { id: "scope", prompt: "Which repository?" },
+      ],
+      reason: "Scope is required.",
+      suggestedAssumptions: [],
+    },
+    {
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "   " }],
+      reason: "Scope is required.",
+      suggestedAssumptions: [],
+    },
+    {
+      status: "needs_input",
+      questions: [],
+      reason: "Scope is required.",
+      suggestedAssumptions: [],
+    },
+    { status: "completed", output: "x".repeat(1024 * 1024 + 1), artifacts: [] },
+  ])("rejects an invalid canonical invocation result checkpoint", (result) => {
+    expect(() => parseAgentInvocationResult(result)).toThrow();
   });
 
   it("recovers the open invocation under the replacement token without changing provenance", () => {

@@ -11,6 +11,8 @@ import type {
 } from "./adapter.js";
 import { runCapabilityProbe, runProcess, type ProcessResult } from "./process.js";
 import { parseAgentResultEnvelope, redactAgentResult } from "./result-contract.js";
+import { profileHash, type AgentProfile } from "./profile.js";
+import type { ResolvedAgentProfile } from "./profile-registry.js";
 
 export interface ClaudeAdapterOptions {
   command?: string;
@@ -153,9 +155,14 @@ export class ClaudeAdapter implements AgentAdapter {
     this.authMode = options.authMode ?? "auto";
   }
 
-  async availability(): Promise<AdapterAvailability> {
+  async availability(profile?: AgentProfile): Promise<AdapterAvailability> {
     const apiKey = this.apiKey?.trim();
-    const selectedAuthMode = this.authMode === "auto"
+    if (profile !== undefined && (profile.adapter !== this.id || profile.authMode !== "subscription")) {
+      return { status: "unavailable", reason: `Claude profile ${profile.id} is incompatible with this adapter` };
+    }
+    const selectedAuthMode = profile !== undefined
+      ? "subscription"
+      : this.authMode === "auto"
       ? apiKey ? "api_key" : "subscription"
       : this.authMode;
     if (selectedAuthMode === "api_key" && !apiKey) {
@@ -205,10 +212,32 @@ export class ClaudeAdapter implements AgentAdapter {
     }
   }
 
-  async start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult> {
+  async start(
+    request: AgentRequest,
+    signal: AbortSignal,
+    resolvedProfile?: ResolvedAgentProfile,
+  ): Promise<AgentResult> {
     if (signal.aborted) return { status: "cancelled", output: "" };
     const apiKey = this.apiKey?.trim();
-    const selectedAuthMode = this.authMode === "auto"
+    const profile = resolvedProfile?.profile;
+    if (
+      profile !== undefined
+      && (
+        profile.adapter !== this.id
+        || profile.authMode !== "subscription"
+        || resolvedProfile?.profileHash !== profileHash(profile)
+      )
+    ) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: `Claude profile ${profile.id} is incompatible with this adapter`,
+        transient: false,
+      };
+    }
+    const selectedAuthMode = profile !== undefined
+      ? "subscription"
+      : this.authMode === "auto"
       ? apiKey ? "api_key" : "subscription"
       : this.authMode;
     if (selectedAuthMode === "api_key" && !apiKey) {
@@ -307,6 +336,7 @@ export class ClaudeAdapter implements AgentAdapter {
         command: this.command,
         args: [
           ...this.commandPrefix,
+          ...(profile?.modelId === undefined ? [] : ["--model", profile.modelId]),
           "--print",
           "--verbose",
           "--no-session-persistence",
