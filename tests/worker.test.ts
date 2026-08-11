@@ -466,6 +466,70 @@ describe("Worker", () => {
     });
   });
 
+  it("recovers a second needs-input checkpoint after one answered clarification without relaunching", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    await new Worker(repo, {
+      adapters: [new FakeAdapter([{
+        status: "needs_input",
+        questions: [{ id: "first", prompt: "First clarification?" }],
+        reason: "First answer required.",
+        suggestedAssumptions: [],
+      }])],
+      runtimeDirectory: directory,
+    }).tick();
+    const firstGate = repo.listHumanGates(item.id)[0]!;
+    repo.respondToInputGate(firstGate.id, firstGate.requestHash, "first answer");
+    const checkpointAt = new Date("2026-08-11T12:00:00.000Z");
+    const continuation = repo.claimInputContinuation({ leaseMs: 1, now: checkpointAt })!;
+    repo.continueRunStageAfterInput(
+      continuation.run.id,
+      continuation.run.attemptToken,
+      "execute",
+      firstGate.id,
+      checkpointAt,
+    );
+    const secondResult: AgentResult = {
+      status: "needs_input",
+      questions: [{ id: "second", prompt: "Second clarification?" }],
+      reason: "Second answer required.",
+      suggestedAssumptions: ["Use the default"],
+    };
+    const invocation = repo.startAgentInvocation(
+      continuation.run.id,
+      continuation.run.attemptToken,
+      {
+        workItemId: item.id,
+        stageKey: "execute",
+        role: "executor",
+        resolvedProfile: resolvedFakeProfile(["execution"]),
+      },
+      checkpointAt,
+    );
+    repo.finishAgentInvocation(
+      invocation.id,
+      continuation.run.id,
+      continuation.run.attemptToken,
+      { status: "needs_input", result: secondResult },
+      checkpointAt,
+    );
+    const adapter = new StubAdapter([{ status: "completed", output: "must not relaunch", artifacts: [] }]);
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_input");
+    expect(repo.listHumanGates(item.id).map(({ round, status, request }) => ({
+      round, status, reason: request.reason,
+    }))).toEqual([
+      { round: 1, status: "responded", reason: "First answer required." },
+      { round: 2, status: "pending", reason: "Second answer required." },
+    ]);
+    expect(repo.listAgentInvocations(item.id)).toHaveLength(2);
+  });
+
   it("claims a ready item and persists a redacted reviewable result", async () => {
     const repo = createRepository();
     const item = enqueue(repo);

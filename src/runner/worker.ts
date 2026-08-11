@@ -603,13 +603,27 @@ export class Worker {
         const activeAgentStages = new Set(this.repository.listRunStages(claimedRun.id)
           .filter((stage) => stage.status === "running" || stage.status === "retrying")
           .map(({ stageKey }) => stageKey));
-        const hasRespondedInput = this.repository.listHumanGates(claimedRun.workItemId)
-          .some((gate) => gate.runId === claimedRun.id && gate.status === "responded");
-        const checkpoint = this.repository.listAgentInvocations(claimedRun.workItemId, claimedRun.id)
+        const gates = this.repository.listHumanGates(claimedRun.workItemId)
+          .filter((gate) => gate.runId === claimedRun.id);
+        const invocationHistory = this.repository.listAgentInvocations(
+          claimedRun.workItemId,
+          claimedRun.id,
+        );
+        const checkpointApplied = (invocation: AgentInvocationRecord): boolean => {
+          if (invocation.result?.status !== "needs_input") return false;
+          const checkpointOrdinal = invocationHistory.filter((candidate) => (
+            candidate.stageKey === invocation.stageKey
+            && candidate.sequence <= invocation.sequence
+            && candidate.resultStatus === "needs_input"
+          )).length;
+          const appliedGates = gates.filter(({ stageKey }) => stageKey === invocation.stageKey).length;
+          return appliedGates >= checkpointOrdinal;
+        };
+        const checkpoint = invocationHistory
           .filter((invocation) => (
             invocation.status === "finished"
             && invocation.result !== undefined
-            && !(invocation.result.status === "needs_input" && hasRespondedInput)
+            && !checkpointApplied(invocation)
             && activeAgentStages.has(invocation.stageKey)
           ))
           .at(-1);

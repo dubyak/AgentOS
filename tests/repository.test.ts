@@ -242,6 +242,7 @@ describe("AgentRepository", () => {
       { version: 5 },
       { version: 6 },
       { version: 7 },
+      { version: 8 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -402,6 +403,7 @@ describe("AgentRepository", () => {
       { version: 5 },
       { version: 6 },
       { version: 7 },
+      { version: 8 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -421,6 +423,65 @@ describe("AgentRepository", () => {
     ]);
     expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+  });
+
+  it("upgrades a populated version-7 invocation table without changing provenance", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-migration-8-upgrade-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    const legacyDatabase = openDatabase(databasePath);
+    legacyDatabase.exec(`
+      DELETE FROM schema_migrations WHERE version = 8;
+      ALTER TABLE agent_invocations DROP COLUMN result_json;
+      INSERT INTO work_items (
+        id, source, source_event_id, title, workflow, payload_json, state, created_at, updated_at
+      ) VALUES (
+        'legacy-v7-work', 'test', 'legacy-v7-event', 'Legacy v7', 'general', '{}',
+        'completed', '2026-08-11T00:00:00.000Z', '2026-08-11T00:02:00.000Z'
+      );
+      INSERT INTO runs (
+        id, work_item_id, status, engine, attempt_number, attempt_token, started_at, ended_at,
+        created_at, updated_at
+      ) VALUES (
+        'legacy-v7-run', 'legacy-v7-work', 'completed', 'fake', 1, 'legacy-v7-token',
+        '2026-08-11T00:00:00.000Z', '2026-08-11T00:02:00.000Z',
+        '2026-08-11T00:00:00.000Z', '2026-08-11T00:02:00.000Z'
+      );
+      INSERT INTO run_stages (
+        id, run_id, stage_key, kind, position, status, attempt_count, started_at, ended_at
+      ) VALUES (
+        'legacy-v7-stage', 'legacy-v7-run', 'execute', 'agent', 0, 'passed', 1,
+        '2026-08-11T00:00:00.000Z', '2026-08-11T00:01:00.000Z'
+      );
+      INSERT INTO agent_invocations (
+        id, work_item_id, run_id, stage_key, role, sequence, profile_id, profile_version,
+        profile_hash, adapter, provider_family, execution_location, status, started_at,
+        ended_at, result_status
+      ) VALUES (
+        'legacy-v7-invocation', 'legacy-v7-work', 'legacy-v7-run', 'execute', 'executor', 1,
+        'fake', '1.0.0', '${"a".repeat(64)}', 'fake', 'test', 'local', 'finished',
+        '2026-08-11T00:00:00.000Z', '2026-08-11T00:01:00.000Z', 'completed'
+      );
+    `);
+    legacyDatabase.close();
+
+    const database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const repository = new AgentRepository(database);
+
+    expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
+      .toEqual(Array.from({ length: 8 }, (_, index) => ({ version: index + 1 })));
+    expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
+      expect.objectContaining({
+        id: "legacy-v7-invocation",
+        profileId: "fake",
+        resultStatus: "completed",
+        result: undefined,
+      }),
+    ]);
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
   it("preserves populated version-5 rows and foreign keys while adding frozen policy fields", () => {
@@ -510,6 +571,7 @@ describe("AgentRepository", () => {
       { version: 5 },
       { version: 6 },
       { version: 7 },
+      { version: 8 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -612,6 +674,7 @@ describe("AgentRepository", () => {
       { version: 5 },
       { version: 6 },
       { version: 7 },
+      { version: 8 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);
