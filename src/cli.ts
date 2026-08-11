@@ -27,6 +27,8 @@ import {
   codexPermissionProfileProbeArgs,
 } from "./runner/codex-adapter.js";
 import { runCapabilityProbe } from "./runner/process.js";
+import { defaultAdapterRegistry } from "./runner/adapter-registry.js";
+import { defaultProfileRegistry } from "./runner/profile-registry.js";
 
 export interface CliIo {
   stdout: Pick<NodeJS.WriteStream, "write">;
@@ -271,9 +273,10 @@ async function doctor(io: CliIo): Promise<number> {
     } catch {}
   }
   const port = await portCheck(DEFAULT_HOST, DEFAULT_PORT, installSecret);
-  const [codexStatus, claudeStatus] = await Promise.all([
+  const [codexStatus, claudeStatus, profileAvailability] = await Promise.all([
     adapterStatus("codex"),
     adapterStatus("claude"),
+    defaultAdapterRegistry.availabilitySnapshot(defaultProfileRegistry.profiles),
   ]);
   const availableAdapters: Record<string, boolean> = {
     fake: true,
@@ -293,7 +296,23 @@ async function doctor(io: CliIo): Promise<number> {
       claude: claudeStatus,
     },
   };
-  const result = { database, secret, port, adapters };
+  const profiles = defaultProfileRegistry.profiles.map((profile) => {
+    const availability = profileAvailability[profile.id]
+      ?? { status: "unavailable" as const, reason: "no availability status" };
+    return {
+      id: profile.id,
+      version: profile.version,
+      readiness: availability.status,
+      ...(availability.status === "unavailable" ? { reason: availability.reason } : {}),
+      capabilities: profile.capabilities,
+      providerFamily: profile.providerFamily,
+      executionLocation: profile.executionLocation,
+      adapter: profile.adapter,
+      authMode: profile.authMode,
+      fixtureOnly: profile.fixtureOnly,
+    };
+  });
+  const result = { database, secret, port, adapters, profiles };
   writeJson(io, result);
   return database.ok && secret.ok && port.ok && adapters.ok ? 0 : 1;
 }

@@ -704,6 +704,104 @@ describe("local API", () => {
     expect(response.body).not.toContain(claim.run.attemptToken);
   });
 
+  it("returns ordered agent invocation provenance and an empty legacy history", async () => {
+    const { database, repository, server } = createApi();
+    const item = repository.ingest({
+      ...envelope,
+      source_event_id: "api-agent-invocations",
+      workflow: "general",
+      mode: "direct",
+    });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "codex" })!;
+    const insertInvocation = database.prepare(`
+      INSERT INTO agent_invocations (
+        id, work_item_id, run_id, stage_key, role, sequence,
+        profile_id, profile_version, profile_hash, adapter, provider_family,
+        model_id, execution_location, status, started_at, ended_at, result_status, result_json
+      ) VALUES (?, ?, ?, 'execute', ?, ?, ?, ?, ?, ?, ?, ?, 'local', 'finished', ?, ?, 'completed', ?)
+    `);
+    insertInvocation.run(
+      "invocation-executor",
+      item.id,
+      claim.run.id,
+      "executor",
+      2,
+      "codex_local",
+      "1.0.0",
+      "b".repeat(64),
+      "codex_cli",
+      "openai",
+      "gpt-5.6",
+      "2026-08-11T12:00:02.000Z",
+      "2026-08-11T12:00:03.000Z",
+      JSON.stringify({ status: "completed", output: "Executed", artifacts: [] }),
+    );
+    insertInvocation.run(
+      "invocation-planner",
+      item.id,
+      claim.run.id,
+      "planner",
+      1,
+      "claude_local",
+      "1.0.0",
+      "a".repeat(64),
+      "claude_code_cli",
+      "anthropic",
+      null,
+      "2026-08-11T12:00:00.000Z",
+      "2026-08-11T12:00:01.000Z",
+      JSON.stringify({ status: "completed", output: "Planned", artifacts: [] }),
+    );
+    const legacy = repository.ingest({
+      ...envelope,
+      source_event_id: "api-legacy-without-agent-invocations",
+      title: "Legacy item",
+    });
+
+    const response = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${item.id}`,
+      headers: readHeaders,
+    });
+    const legacyResponse = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${legacy.id}`,
+      headers: readHeaders,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json().agentInvocations).toEqual([
+      expect.objectContaining({
+        id: "invocation-planner",
+        role: "planner",
+        sequence: 1,
+        profileId: "claude_local",
+        profileVersion: "1.0.0",
+        profileHash: "a".repeat(64),
+        adapter: "claude_code_cli",
+        providerFamily: "anthropic",
+        executionLocation: "local",
+        status: "finished",
+        resultStatus: "completed",
+        startedAt: "2026-08-11T12:00:00.000Z",
+        endedAt: "2026-08-11T12:00:01.000Z",
+      }),
+      expect.objectContaining({
+        id: "invocation-executor",
+        role: "executor",
+        sequence: 2,
+        profileId: "codex_local",
+        profileVersion: "1.0.0",
+        modelId: "gpt-5.6",
+        providerFamily: "openai",
+        startedAt: "2026-08-11T12:00:02.000Z",
+      }),
+    ]);
+    expect(legacyResponse.statusCode).toBe(200);
+    expect(legacyResponse.json().agentInvocations).toEqual([]);
+  });
+
   it("projects ordered input gates and fences response and cancellation mutations", async () => {
     const { repository, server } = createApi();
     const item = repository.ingest({

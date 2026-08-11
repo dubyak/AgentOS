@@ -526,6 +526,32 @@ function renderDetail(detail, events) {
   if (view.empty.runs) runsList.append(textElement("p", "empty-lane", view.empty.runs));
   runsSection.append(runsList);
 
+  const agentInvocationsSection = detailSection(view.sections.agentInvocations);
+  const agentInvocationsList = document.createElement("div");
+  agentInvocationsList.className = "detail-records";
+  for (const invocation of view.agentInvocations) {
+    const record = document.createElement("article");
+    record.className = "detail-record";
+    record.dataset.agentInvocation = invocation.id;
+    const profile = [invocation.profileLabel, invocation.providerFamily, invocation.modelId]
+      .filter(Boolean)
+      .join(" · ");
+    const timestamps = [
+      `Started ${formatTime(invocation.startedAt)}`,
+      invocation.endedAt ? `Ended ${formatTime(invocation.endedAt)}` : undefined,
+    ].filter(Boolean).join(" · ");
+    record.append(
+      textElement("h4", "", invocation.role),
+      textElement("p", "detail-label", profile),
+      textElement("p", "record-meta", `${invocation.status} · ${timestamps}`),
+    );
+    agentInvocationsList.append(record);
+  }
+  if (view.empty.agentInvocations) {
+    agentInvocationsList.append(textElement("p", "empty-lane", view.empty.agentInvocations));
+  }
+  agentInvocationsSection.append(agentInvocationsList);
+
   const outputSection = detailSection(view.sections.outputs);
   for (const output of view.outputs) {
     const record = document.createElement("article");
@@ -598,7 +624,7 @@ function renderDetail(detail, events) {
     plansSection.append(plans);
     detailContent.append(plansSection);
   }
-  detailContent.append(outputSection, artifactsSection, payloadSection, runsSection, reviewsSection);
+  detailContent.append(agentInvocationsSection, outputSection, artifactsSection, payloadSection, runsSection, reviewsSection);
 
   const timelineSection = detailSection("Event timeline");
   const timeline = document.createElement("ol");

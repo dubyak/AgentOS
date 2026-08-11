@@ -185,6 +185,7 @@ describe("Kanban UI view models", () => {
       outputs: "Output",
       reviews: "Reviews",
       artifacts: "Artifacts",
+      agentInvocations: "Agent invocations",
     });
     expect(view.runs).toEqual([expect.objectContaining({ id: "run-1", output: "Persisted launch draft" })]);
     expect(view.outputs).toEqual([{ runId: "run-1", attemptNumber: 1, text: "Persisted launch draft" }]);
@@ -198,6 +199,63 @@ describe("Kanban UI view models", () => {
       label: "Launch draft",
       href: "/api/artifacts/artifact-1",
     })]);
+  });
+
+  it("distinguishes planner and executor invocation provenance", () => {
+    const view = detailViewModel({
+      ...detail,
+      agentInvocations: [
+        {
+          id: "invocation-planner",
+          role: "planner",
+          profileId: "claude_local",
+          profileVersion: "1.0.0",
+          providerFamily: "anthropic",
+          status: "finished",
+          resultStatus: "completed",
+          startedAt: "2026-08-11T12:00:00.000Z",
+          endedAt: "2026-08-11T12:00:01.000Z",
+        },
+        {
+          id: "invocation-executor",
+          role: "executor",
+          profileId: "codex_local",
+          profileVersion: "1.0.0",
+          providerFamily: "openai",
+          modelId: "gpt-5.6",
+          status: "running",
+          startedAt: "2026-08-11T12:00:02.000Z",
+        },
+      ],
+    });
+
+    expect(view.sections.agentInvocations).toBe("Agent invocations");
+    expect(view.agentInvocations).toEqual([
+      {
+        id: "invocation-planner",
+        role: "planner",
+        profileId: "claude_local",
+        profileVersion: "1.0.0",
+        profileLabel: "claude_local@1.0.0",
+        providerFamily: "anthropic",
+        status: "completed",
+        startedAt: "2026-08-11T12:00:00.000Z",
+        endedAt: "2026-08-11T12:00:01.000Z",
+      },
+      {
+        id: "invocation-executor",
+        role: "executor",
+        profileId: "codex_local",
+        profileVersion: "1.0.0",
+        profileLabel: "codex_local@1.0.0",
+        providerFamily: "openai",
+        modelId: "gpt-5.6",
+        status: "running",
+        startedAt: "2026-08-11T12:00:02.000Z",
+      },
+    ]);
+    expect(detailViewModel(detail).agentInvocations).toEqual([]);
+    expect(detailViewModel(detail).empty.agentInvocations).toBe("No agent invocations recorded.");
   });
 
   it("labels completed article publication activity and Obsidian artifact links", () => {
@@ -244,6 +302,7 @@ describe("Kanban UI view models", () => {
       outputs: "No run output yet.",
       reviews: "No reviews requested.",
       artifacts: "No artifacts recorded.",
+      agentInvocations: "No agent invocations recorded.",
     });
   });
 

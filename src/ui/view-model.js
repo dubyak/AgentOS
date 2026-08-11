@@ -206,6 +206,18 @@ export function detailViewModel(detail) {
   const pendingInput = [...humanGates].reverse().find((gate) => gate.status === "pending");
   const runs = Array.isArray(detail.runs) ? detail.runs : [];
   const artifacts = (Array.isArray(detail.artifacts) ? detail.artifacts : []).map(artifactViewModel);
+  const agentInvocations = (Array.isArray(detail.agentInvocations) ? detail.agentInvocations : []).map((invocation) => ({
+    id: invocation.id,
+    role: invocation.role,
+    profileId: invocation.profileId,
+    profileVersion: invocation.profileVersion,
+    profileLabel: `${invocation.profileId}@${invocation.profileVersion}`,
+    providerFamily: invocation.providerFamily,
+    ...(typeof invocation.modelId === "string" ? { modelId: invocation.modelId } : {}),
+    status: invocation.resultStatus ?? invocation.status,
+    startedAt: invocation.startedAt,
+    ...(typeof invocation.endedAt === "string" ? { endedAt: invocation.endedAt } : {}),
+  }));
   const pendingPlanReview = reviews.find((review) => review.status === "pending" && review.action === "agent.plan");
   const pendingPlanAction = pendingPlanReview && {
     reviewId: pendingPlanReview.id,
@@ -303,11 +315,13 @@ export function detailViewModel(detail) {
       outputs: "Output",
       reviews: "Reviews",
       artifacts: "Artifacts",
+      agentInvocations: "Agent invocations",
     },
     runs,
     outputs,
     reviews,
     artifacts,
+    agentInvocations,
     planning,
     pendingPlanAction,
     actions,
@@ -317,6 +331,7 @@ export function detailViewModel(detail) {
       outputs: outputs.length === 0 ? "No run output yet." : undefined,
       reviews: reviews.length === 0 ? "No reviews requested." : undefined,
       artifacts: artifacts.length === 0 ? "No artifacts recorded." : undefined,
+      agentInvocations: agentInvocations.length === 0 ? "No agent invocations recorded." : undefined,
     },
   };
 }

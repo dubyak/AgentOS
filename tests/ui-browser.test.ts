@@ -83,6 +83,45 @@ describe("operational Kanban browser", () => {
       JSON.stringify({ label: "Persisted browser output", media_type: "text/markdown" }),
       new Date().toISOString(),
     );
+    const insertInvocation = database.prepare(`
+      INSERT INTO agent_invocations (
+        id, work_item_id, run_id, stage_key, role, sequence,
+        profile_id, profile_version, profile_hash, adapter, provider_family,
+        model_id, execution_location, status, started_at, ended_at, result_status, result_json
+      ) VALUES (?, ?, ?, 'execute', ?, ?, ?, ?, ?, ?, ?, ?, 'local', 'finished', ?, ?, 'completed', ?)
+    `);
+    insertInvocation.run(
+      "browser-planner-invocation",
+      reviewItem.id,
+      reviewRun.run.id,
+      "planner",
+      1,
+      "claude_local",
+      "1.0.0",
+      "a".repeat(64),
+      "claude_code_cli",
+      "anthropic",
+      null,
+      "2026-08-11T12:00:00.000Z",
+      "2026-08-11T12:00:01.000Z",
+      JSON.stringify({ status: "completed", output: "browser-secret-fixture", artifacts: [] }),
+    );
+    insertInvocation.run(
+      "browser-executor-invocation",
+      reviewItem.id,
+      reviewRun.run.id,
+      "executor",
+      2,
+      "codex_local",
+      "1.0.0",
+      "b".repeat(64),
+      "codex_cli",
+      "openai",
+      "gpt-5.6",
+      "2026-08-11T12:00:02.000Z",
+      "2026-08-11T12:00:03.000Z",
+      JSON.stringify({ status: "completed", output: "Executed", artifacts: [] }),
+    );
 
     const completedItem = repository.ingest({
       source: "manual",
@@ -340,6 +379,7 @@ describe("operational Kanban browser", () => {
     expect(await page.locator("#detail-content .detail-section > h3").allTextContents()).toEqual([
       "Execution",
       "Available actions",
+      "Agent invocations",
       "Output",
       "Artifacts",
       "Instructions",
@@ -358,6 +398,17 @@ describe("operational Kanban browser", () => {
     const engineFact = page.locator(".detail-fact").filter({ hasText: "Engine" });
     await expect(engineFact.locator(".detail-value").textContent()).resolves.toBe("codex");
     await expect(page.locator(".output").last().textContent()).resolves.toBe("Actual persisted browser output");
+    const invocationRecords = page.locator("[data-agent-invocation]");
+    await expect(invocationRecords.count()).resolves.toBe(2);
+    await expect(invocationRecords.nth(0).textContent()).resolves.toContain("planner");
+    await expect(invocationRecords.nth(0).textContent()).resolves.toContain("claude_local@1.0.0");
+    await expect(invocationRecords.nth(0).textContent()).resolves.toContain("anthropic");
+    await expect(invocationRecords.nth(0).textContent()).resolves.not.toContain("gpt-5.6");
+    await expect(invocationRecords.nth(1).textContent()).resolves.toContain("executor");
+    await expect(invocationRecords.nth(1).textContent()).resolves.toContain("codex_local@1.0.0");
+    await expect(invocationRecords.nth(1).textContent()).resolves.toContain("openai");
+    await expect(invocationRecords.nth(1).textContent()).resolves.toContain("gpt-5.6");
+    await expect(page.locator("#detail-content").textContent()).resolves.not.toContain("browser-secret-fixture");
     await expect(page.locator(".review-payload").textContent()).resolves.toContain('"summary": "Publish browser output"');
     await expect(page.locator(".review-status").textContent()).resolves.toBe("pending");
     await expect(page.locator(".artifact-list a").textContent()).resolves.toBe("Persisted browser output · markdown");

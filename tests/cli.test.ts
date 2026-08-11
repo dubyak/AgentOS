@@ -652,6 +652,94 @@ fi
     expect(result.stdout).not.toContain("doctor-secret-key");
   });
 
+  it("preserves adapter health and reports credential-free profile readiness", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-readiness-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    openDatabase(config.databasePath).close();
+
+    const result = runCli(dataDirectory, ["doctor"], undefined, {
+      AGENTOS_REQUIRED_ADAPTERS: "fake",
+      OPENAI_API_KEY: "doctor-profile-secret",
+      PATH: "",
+    });
+    const output = JSON.parse(result.stdout);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(output.adapters).toMatchObject({
+      ok: true,
+      required: ["fake"],
+      missing: [],
+      fake: true,
+      details: { fake: { ok: true, status: "ready", authMode: "built_in" } },
+    });
+    expect(output.profiles).toEqual([
+      {
+        id: "fake",
+        version: "1.0.0",
+        readiness: "unavailable",
+        reason: "Adapter fake is not registered",
+        capabilities: ["testing", "planning", "synthesis", "coding", "execution"],
+        providerFamily: "test",
+        executionLocation: "local",
+        adapter: "fake",
+        authMode: "none",
+        fixtureOnly: true,
+      },
+      {
+        id: "codex_local",
+        version: "1.0.0",
+        readiness: "unavailable",
+        reason: "Codex CLI is unavailable",
+        capabilities: ["planning", "synthesis", "coding", "execution"],
+        providerFamily: "openai",
+        executionLocation: "local",
+        adapter: "codex_cli",
+        authMode: "subscription",
+        fixtureOnly: false,
+      },
+      {
+        id: "claude_local",
+        version: "1.0.0",
+        readiness: "unavailable",
+        reason: "Claude CLI is unavailable",
+        capabilities: ["planning", "synthesis", "coding", "execution"],
+        providerFamily: "anthropic",
+        executionLocation: "local",
+        adapter: "claude_code_cli",
+        authMode: "subscription",
+        fixtureOnly: false,
+      },
+      {
+        id: "cursor_fixture",
+        version: "1.0.0",
+        readiness: "unavailable",
+        reason: "Adapter cursor_fixture is not registered",
+        capabilities: ["planning", "coding", "execution"],
+        providerFamily: "cursor",
+        executionLocation: "local",
+        adapter: "cursor_fixture",
+        authMode: "fixture",
+        fixtureOnly: true,
+      },
+      {
+        id: "openrouter_fixture",
+        version: "1.0.0",
+        readiness: "unavailable",
+        reason: "Adapter openrouter_fixture is not registered",
+        capabilities: ["planning", "synthesis", "coding", "execution"],
+        providerFamily: "openrouter",
+        executionLocation: "local",
+        adapter: "openrouter_fixture",
+        authMode: "fixture",
+        fixtureOnly: true,
+      },
+    ]);
+    expect(result.stdout).not.toContain("doctor-profile-secret");
+    expect(output.profiles).not.toHaveProperty("environment");
+  });
+
   it("cancels an active run through the authenticated loopback API", async () => {
     const parent = mkdtempSync(join(tmpdir(), "agentos-cli-cancel-"));
     cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
