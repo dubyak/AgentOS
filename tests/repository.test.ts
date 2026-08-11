@@ -774,6 +774,54 @@ describe("AgentRepository", () => {
       .not.toContain("installation-secret");
   });
 
+  it("persists a strict sanitized invocation result checkpoint with settlement", () => {
+    const { database, repository } = createSensitiveRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "invocation-result-checkpoint");
+    const invocation = repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id),
+    );
+
+    const finished = repository.finishAgentInvocation(
+      invocation.id,
+      claim.run.id,
+      claim.run.attemptToken,
+      {
+        status: "completed",
+        result: {
+          status: "completed",
+          output: "installation-secret result",
+          artifacts: [],
+          diagnostics: ["installation-secret diagnostic"],
+        },
+      },
+    );
+
+    expect(finished.result).toEqual({
+      status: "completed",
+      output: "[REDACTED] result",
+      artifacts: [],
+      diagnostics: ["[REDACTED] diagnostic"],
+    });
+    expect(JSON.stringify(database.prepare("SELECT result_json FROM agent_invocations").all()))
+      .not.toContain("installation-secret");
+    const malformedInvocation = repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id),
+    );
+    expect(() => repository.finishAgentInvocation(
+      malformedInvocation.id,
+      claim.run.id,
+      claim.run.attemptToken,
+      {
+        status: "completed",
+        result: { status: "completed", output: "bad", artifacts: [], diagnostics: "bad" },
+      },
+    )).toThrow();
+  });
+
   it("recovers the open invocation under the replacement token without changing provenance", () => {
     const repository = createRepository();
     const claimedAt = new Date("2026-08-11T12:00:00.000Z");

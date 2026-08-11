@@ -20,7 +20,7 @@ import {
   workItemSchema,
 } from "../core/schema.js";
 import { assertTransition } from "../core/transitions.js";
-import type { AgentQuestion } from "../runner/adapter.js";
+import type { AgentQuestion, AgentResult } from "../runner/adapter.js";
 import {
   defaultProfileRegistry,
   type ProfileRegistry,
@@ -68,6 +68,46 @@ const agentInvocationResultStatusSchema = z.enum([
   "timed_out",
   "unsupported",
 ]);
+
+const agentInvocationResultSchema = z.discriminatedUnion("status", [
+  z.strictObject({
+    status: z.literal("completed"),
+    output: z.string(),
+    artifacts: z.array(z.strictObject({
+      kind: z.string(),
+      content: z.string().optional(),
+    })),
+    exitCode: z.number().int().optional(),
+    diagnostics: z.array(z.string()).optional(),
+  }),
+  z.strictObject({
+    status: z.literal("needs_input"),
+    questions: z.array(z.strictObject({ id: z.string(), prompt: z.string() })),
+    reason: z.string(),
+    suggestedAssumptions: z.array(z.string()),
+  }),
+  z.strictObject({
+    status: z.literal("failed"),
+    output: z.string(),
+    error: z.string(),
+    transient: z.boolean(),
+    exitCode: z.number().int().optional(),
+    diagnostics: z.array(z.string()).optional(),
+  }),
+  z.strictObject({
+    status: z.enum(["cancelled", "timed_out", "unsupported"]),
+    output: z.string(),
+    error: z.string().optional(),
+    exitCode: z.number().int().optional(),
+    transient: z.boolean().optional(),
+    truncated: z.boolean().optional(),
+    diagnostics: z.array(z.string()).optional(),
+  }),
+]);
+
+export function parseAgentInvocationResult(value: unknown): AgentResult {
+  return agentInvocationResultSchema.parse(value) as AgentResult;
+}
 
 const inputGateResponseSchema = z.strictObject({ response: z.string() });
 
@@ -224,6 +264,7 @@ export interface AgentInvocationRecord {
   endedAt?: string;
   resultStatus?: AgentInvocationResultStatus;
   errorSummary?: string;
+  result?: AgentResult;
 }
 
 export interface StartAgentInvocationInput {
@@ -236,6 +277,7 @@ export interface StartAgentInvocationInput {
 export interface FinishAgentInvocationInput {
   status: AgentInvocationResultStatus;
   errorSummary?: string;
+  result?: unknown;
 }
 
 export interface PersistedProcessIdentity {
@@ -512,6 +554,7 @@ function mapRunStage(row: Row): RunStageRecord {
 }
 
 function mapAgentInvocation(row: Row): AgentInvocationRecord {
+  const resultJson = optionalString(row, "result_json");
   return {
     id: value(row, "id"),
     workItemId: value(row, "work_item_id"),
@@ -531,6 +574,9 @@ function mapAgentInvocation(row: Row): AgentInvocationRecord {
     endedAt: optionalString(row, "ended_at"),
     resultStatus: optionalString(row, "result_status") as AgentInvocationResultStatus | undefined,
     errorSummary: optionalString(row, "error_summary"),
+    result: resultJson === undefined
+      ? undefined
+      : parseAgentInvocationResult(JSON.parse(resultJson)),
   };
 }
 
@@ -744,6 +790,40 @@ export class AgentRepository {
       .prepare("SELECT * FROM run_stages WHERE run_id = ? ORDER BY position")
       .all(runId)
       .map(mapRunStage);
+  }
+
+  ensureSyntheticAgentStage(
+    runId: string,
+    attemptToken: string,
+    now = new Date(),
+  ): RunStageRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (run.status === "cancelling") throw new RunAttemptNotActiveError();
+      if (run.workflowId !== undefined || run.workflowVersion !== undefined) {
+        throw new Error("Synthetic agent stages are only valid for unversioned runs");
+      }
+      const stages = this.listRunStages(run.id);
+      if (stages.length > 0) {
+        const stage = stages[0];
+        if (
+          stages.length !== 1
+          || stage?.stageKey !== "execute"
+          || stage.kind !== "agent"
+          || stage.position !== 0
+        ) {
+          throw new Error("Unversioned run has inconsistent synthetic stage state");
+        }
+        return stage;
+      }
+      const id = randomUUID();
+      this.database.prepare(`
+        INSERT INTO run_stages (id, run_id, stage_key, kind, position, status)
+        VALUES (?, ?, 'execute', 'agent', 0, 'pending')
+      `).run(id, run.id);
+      return mapRunStage(this.database.prepare("SELECT * FROM run_stages WHERE id = ?").get(id)!);
+    });
   }
 
   listAgentInvocations(workItemId?: string, runId?: string): AgentInvocationRecord[] {
@@ -962,10 +1042,7 @@ export class AgentRepository {
       }
       const allowed = stage.kind === "human_gate"
         ? stage.status === "pending" && status === "waiting_for_human"
-        : (stage.status === "pending" || (
-            (run.workflowId === "general" || run.workflowId === "coding")
-            && stage.status === "retrying"
-          )) && status === "running"
+        : (stage.status === "pending" || stage.status === "retrying") && status === "running"
           || stage.status === "running" && (status === "passed" || status === "failed" || status === "cancelled");
       const skipping = stage.status === "pending" && status === "skipped";
       if (!allowed && !skipping) {
@@ -1148,15 +1225,12 @@ export class AgentRepository {
       const round = priorGates.length + 1;
 
       let executeStage: RunStageRecord | undefined;
-      if (
-        (run.workflowId === "general" || run.workflowId === "coding")
-        && run.workflowVersion !== undefined
-      ) {
-        const row = this.database
-          .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'execute'")
-          .get(run.id);
-        if (!row) throw new Error("Versioned policy run has no execute stage");
-        executeStage = mapRunStage(row);
+      const executeStageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'execute'")
+        .get(run.id);
+      if (executeStageRow !== undefined) {
+        executeStage = mapRunStage(executeStageRow);
+        if (executeStage.kind !== "agent") throw new Error("Execute stage is not an agent stage");
         if (executeStage.status !== "running") {
           throw new Error(`Invalid stage transition: ${executeStage.status} -> waiting_for_human`);
         }
@@ -1964,6 +2038,22 @@ export class AgentRepository {
           throw new Error("YOLO completion has invalid stage state");
         }
         this.updateSettledStage(run, execute, "passed", now, { output, errorSummary });
+      } else if (
+        staged
+        && run.workflowId === undefined
+        && run.workflowVersion === undefined
+        && effectiveResult.state === "completed"
+      ) {
+        const stages = this.listRunStages(run.id);
+        const execute = stages.length === 1 ? stages[0] : undefined;
+        if (
+          execute?.stageKey !== "execute"
+          || execute.kind !== "agent"
+          || (execute.status !== "running" && execute.status !== "retrying")
+        ) {
+          throw new Error("Synthetic execution completion has invalid stage state");
+        }
+        this.updateSettledStage(run, execute, "passed", now, { output, errorSummary });
       } else if (effectiveResult.state === "needs_review") {
         this.settleRunStages(run, "review", now, { output, errorSummary });
       } else if (effectiveResult.state === "cancelled") {
@@ -2156,6 +2246,7 @@ export class AgentRepository {
     outcome: ProcessRecoveryOutcome,
     now = new Date(),
     expectedIdentity?: PersistedProcessIdentity,
+    checkpointStageKey?: string,
   ): StagedRecoveryResult {
     return transaction(this.database, () => {
       const timestamp = now.toISOString();
@@ -2169,7 +2260,13 @@ export class AgentRepository {
       const stages = this.listRunStages(run.id);
       if (run.workflowId === undefined && run.workflowVersion === undefined) {
         const recoveryLabel = item.workflow === "article" ? "Article" : "unversioned";
-        if (stages.length !== 0) {
+        const syntheticStage = stages.length === 1
+          && stages[0]?.stageKey === "execute"
+          && stages[0].kind === "agent"
+          && stages[0].position === 0
+          ? stages[0]
+          : undefined;
+        if (stages.length !== 0 && syntheticStage === undefined) {
           throw new Error(`Recovered ${recoveryLabel} run has inconsistent stage state: ${run.id}`);
         }
         const newestInputRow = this.database.prepare(`
@@ -2184,13 +2281,37 @@ export class AgentRepository {
         } catch {
           throw new Error(`Recovered ${recoveryLabel} run has inconsistent input gate state: ${run.id}`);
         }
-        if (
-          newestInput === undefined
-          || newestInput.stageKey !== undefined
-          || newestInput.status !== "responded"
-          || newestInput.response === undefined
-        ) {
-          throw new Error(`Recovered ${recoveryLabel} run has inconsistent input gate state: ${run.id}`);
+        if (syntheticStage === undefined) {
+          if (
+            newestInput === undefined
+            || newestInput.stageKey !== undefined
+            || newestInput.status !== "responded"
+            || newestInput.response === undefined
+          ) {
+            throw new Error(`Recovered ${recoveryLabel} run has inconsistent input gate state: ${run.id}`);
+          }
+        } else if (syntheticStage.status === "waiting_for_human") {
+          if (
+            newestInput === undefined
+            || newestInput.stageKey !== syntheticStage.stageKey
+            || newestInput.status !== "responded"
+            || newestInput.response === undefined
+          ) {
+            throw new Error(`Recovered ${recoveryLabel} run has inconsistent input gate state: ${run.id}`);
+          }
+        } else if (syntheticStage.status === "running") {
+          this.database.prepare(`
+            UPDATE run_stages
+            SET status = 'retrying', error_summary = ?,
+                attempt_count = attempt_count - ?, started_at = NULL
+            WHERE id = ? AND status = 'running'
+          `).run(
+            "Worker lease expired",
+            checkpointStageKey === syntheticStage.stageKey ? 1 : 0,
+            syntheticStage.id,
+          );
+        } else if (syntheticStage.status !== "pending" && syntheticStage.status !== "retrying") {
+          throw new Error(`Recovered ${recoveryLabel} run has inconsistent stage state: ${run.id}`);
         }
         const updatedRun = this.database.prepare(`
           UPDATE runs
@@ -2296,9 +2417,11 @@ export class AgentRepository {
       `).run(timestamp, run.id, recoveryToken);
 
       const stageDefinition = definition.stages[firstUnfinishedIndex]!;
+      const reusingCheckpoint = checkpointStageKey === firstUnfinished.stageKey;
       if (
         (firstUnfinished.status === "running" || firstUnfinished.status === "retrying")
         && firstUnfinished.attemptCount >= stageDefinition.maxAttempts
+        && !reusingCheckpoint
       ) {
         const errorSummary = `Stage attempt limit reached: ${firstUnfinished.stageKey}`;
         this.updateSettledStage(run, firstUnfinished, "failed", timestamp, { errorSummary });
@@ -2326,8 +2449,12 @@ export class AgentRepository {
 
       if (firstUnfinished.status === "running") {
         this.database
-          .prepare("UPDATE run_stages SET status = 'retrying' WHERE id = ?")
-          .run(firstUnfinished.id);
+          .prepare(`
+            UPDATE run_stages
+            SET status = 'retrying', attempt_count = attempt_count - ?, started_at = NULL
+            WHERE id = ?
+          `)
+          .run(reusingCheckpoint ? 1 : 0, firstUnfinished.id);
         this.appendEvent(run.workItemId, run.id, "stage.transitioned", {
           stage_key: firstUnfinished.stageKey,
           from: "running",
@@ -3173,6 +3300,19 @@ export class AgentRepository {
       if (stages.some((stage) => stage.status === "failed" || stage.status === "cancelled")) {
         throw new Error("Review outcome contradicts terminal stage history");
       }
+      if (
+        run.workflowId === undefined
+        && run.workflowVersion === undefined
+        && stages.length === 1
+        && stages[0]?.stageKey === "execute"
+        && stages[0].kind === "agent"
+        && (stages[0].status === "running" || stages[0].status === "passed")
+      ) {
+        if (stages[0].status === "running") {
+          this.updateSettledStage(run, stages[0], "passed", timestamp, result);
+        }
+        return;
+      }
       const execute = stages.find((stage) => stage.stageKey === "execute");
       const review = stages.find((stage) => stage.stageKey === "review");
       const executeIndex = stages.findIndex((stage) => stage.stageKey === "execute");
@@ -3338,11 +3478,23 @@ export class AgentRepository {
     const errorSummary = result.errorSummary === undefined
       ? undefined
       : String(this.redact(result.errorSummary));
+    const checkpoint = result.result === undefined
+      ? undefined
+      : parseAgentInvocationResult(this.redact(result.result));
+    if (checkpoint !== undefined && checkpoint.status !== status) {
+      throw new Error("Agent invocation result status mismatch");
+    }
     const updated = this.database.prepare(`
       UPDATE agent_invocations
-      SET status = 'finished', ended_at = ?, result_status = ?, error_summary = ?
+      SET status = 'finished', ended_at = ?, result_status = ?, error_summary = ?, result_json = ?
       WHERE id = ? AND status = 'running'
-    `).run(endedAt, status, errorSummary ?? null, invocation.id);
+    `).run(
+      endedAt,
+      status,
+      errorSummary ?? null,
+      checkpoint === undefined ? null : JSON.stringify(checkpoint),
+      invocation.id,
+    );
     if (updated.changes !== 1) throw new Error("Agent invocation is already settled");
     return mapAgentInvocation(
       this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?").get(invocation.id)!,

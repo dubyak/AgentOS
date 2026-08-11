@@ -95,7 +95,7 @@ export const AGENT_PROFILES: readonly AgentProfile[] = deepFreeze([
     providerFamily: "test",
     authMode: "none",
     executionLocation: "local",
-    capabilities: ["testing"],
+    capabilities: ["testing", "planning", "synthesis", "coding", "execution"],
     classifications: allClassifications,
     fixtureOnly: true,
   }),

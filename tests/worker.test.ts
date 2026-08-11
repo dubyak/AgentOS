@@ -18,7 +18,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { AdapterRegistry } from "../src/runner/adapter-registry.js";
-import { ProfileRegistry } from "../src/runner/profile-registry.js";
+import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-registry.js";
 import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.js";
 import { Worker } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
@@ -173,6 +173,15 @@ function completedPlanningResult(plan: string): AgentResult {
   };
 }
 
+function resolvedFakeProfile(requiredCapabilities: readonly string[]) {
+  return defaultProfileRegistry.resolve({
+    role: "executor",
+    requiredCapabilities,
+    classification: "internal",
+    requestedEngine: "fake",
+  }, { fake: { status: "ready" } });
+}
+
 describe("Worker", () => {
   it("routes planner and executor through different capability-matched profiles", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-profile-routing-"));
@@ -268,7 +277,7 @@ describe("Worker", () => {
     });
     const item = repo.ingest({
       source: "test", source_event_id: crypto.randomUUID(), title: "Strict preference",
-      workflow: "general", mode: "direct", classification: "internal",
+      workflow: "research", classification: "internal",
       requested_engine: "codex", payload: {},
     });
     repo.transition(item.id, "ready");
@@ -317,6 +326,144 @@ describe("Worker", () => {
         errorSummary: "Agent adapter returned a malformed result",
       }),
     ]);
+  });
+
+  it("settles malformed optional result fields without leaving an open invocation", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
+      name: "fake",
+      async start() {
+        return {
+          status: "completed",
+          output: "invalid",
+          artifacts: [],
+          diagnostics: "not-an-array",
+        } as unknown as AgentResult;
+      },
+    };
+
+    await new Worker(repo, { adapters: [adapter] }).tick();
+
+    expect(repo.listAgentInvocations(item.id)).toEqual([
+      expect.objectContaining({ status: "finished", resultStatus: "failed" }),
+    ]);
+    expect(repo.listAgentInvocations(item.id).some(({ status }) => status === "running")).toBe(false);
+  });
+
+  it("records an unversioned provider attempt through a synthetic execution stage", async () => {
+    const repo = createRepository();
+    const item = repo.ingest({
+      source: "test", source_event_id: crypto.randomUUID(), title: "Research",
+      workflow: "research", payload: { prompt: "Research" }, requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+
+    await new Worker(repo, {
+      adapters: [new StubAdapter([{ status: "completed", output: "researched", artifacts: [] }])],
+    }).tick();
+
+    const run = repo.listRuns(item.id)[0]!;
+    expect(repo.listRunStages(run.id)).toEqual([
+      expect.objectContaining({ stageKey: "execute", kind: "agent", status: "passed" }),
+    ]);
+    expect(repo.listAgentInvocations(item.id)).toEqual([
+      expect.objectContaining({ stageKey: "execute", role: "executor", resultStatus: "completed" }),
+    ]);
+  });
+
+  it("does not launch after cancellation wins between invocation start and adapter launch", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    let launches = 0;
+    let worker: Worker;
+    const originalStart = repo.startAgentInvocation.bind(repo);
+    repo.startAgentInvocation = (...args) => {
+      const invocation = originalStart(...args);
+      void worker.stop();
+      return invocation;
+    };
+    cleanups.push(() => { repo.startAgentInvocation = originalStart; });
+    const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
+      name: "fake",
+      async start() {
+        launches += 1;
+        return { status: "completed", output: "must not launch", artifacts: [] };
+      },
+    };
+
+    worker = new Worker(repo, { adapters: [adapter] });
+    await worker.tick();
+
+    expect(launches).toBe(0);
+    expect(repo.listAgentInvocations(item.id)).toEqual([
+      expect.objectContaining({ status: "finished", resultStatus: "cancelled" }),
+    ]);
+  });
+
+  it("recovers a completed planner checkpoint without relaunching", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueueMode(repo, "plan");
+    const claimedAt = new Date("2026-08-11T12:00:00.000Z");
+    const claim = repo.claimNext({ engine: "fake", leaseMs: 1, now: claimedAt })!;
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running", {}, claimedAt);
+    const invocation = repo.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+      workItemId: item.id,
+      stageKey: "plan",
+      role: "planner",
+      resolvedProfile: resolvedFakeProfile(["planning"]),
+    }, claimedAt);
+    const checkpoint = completedPlanningResult("# Checkpointed plan");
+    repo.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+      status: "completed",
+      result: checkpoint,
+    }, claimedAt);
+    createExistingRunDirectories(directory, claim.run.id);
+    const adapter = new StubAdapter([completedPlanningResult("# Duplicate plan")]);
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.listReviews(item.id)[0]).toMatchObject({ action: "agent.plan" });
+    expect(readFileSync(repo.listArtifacts(item.id)[0]!.path, "utf8")).toBe("# Checkpointed plan");
+  });
+
+  it("recovers a completed executor checkpoint without relaunching", async () => {
+    const { repo, directory } = createStore();
+    const item = enqueue(repo);
+    const claimedAt = new Date("2026-08-11T12:00:00.000Z");
+    const claim = repo.claimNext({ engine: "fake", leaseMs: 1, now: claimedAt })!;
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed", {}, claimedAt);
+    repo.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running", {}, claimedAt);
+    const invocation = repo.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+      workItemId: item.id,
+      stageKey: "execute",
+      role: "executor",
+      resolvedProfile: resolvedFakeProfile(["execution"]),
+    }, claimedAt);
+    repo.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+      status: "completed",
+      result: { status: "completed", output: "checkpointed output", artifacts: [] },
+    }, claimedAt);
+    createExistingRunDirectories(directory, claim.run.id);
+    const adapter = new StubAdapter([{ status: "completed", output: "duplicate", artifacts: [] }]);
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(adapter.calls).toBe(0);
+    expect(repo.listReviews(item.id)[0]).toMatchObject({
+      action: "agent.output",
+      payload: { output: "checkpointed output", exit_code: null },
+    });
   });
 
   it("claims a ready item and persists a redacted reviewable result", async () => {
@@ -979,13 +1126,15 @@ describe("Worker", () => {
 
       await worker.tick();
       const gate = repo.listHumanGates(item.id)[0]!;
-      expect(gate.stageKey).toBeUndefined();
+      expect(gate.stageKey).toBe("execute");
       repo.respondToInputGate(gate.id, gate.requestHash, "the durable path");
       await worker.tick();
 
       expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
       expect(repo.listRuns(item.id)).toHaveLength(1);
-      expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id)).toEqual([]);
+      expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id)).toEqual([
+        expect.objectContaining({ stageKey: "execute", kind: "agent", status: "passed" }),
+      ]);
       expect(repo.listArtifacts(item.id)).toHaveLength(1);
       expect(adapter.prompts[1]).toContain(`Workflow: ${workflow}`);
       expect(adapter.prompts[1]).toContain("Response: the durable path");
@@ -1356,11 +1505,13 @@ describe("Worker", () => {
     const repo = createRepository();
     const item = enqueue(repo);
     let adapterSawAbort = false;
+    let adapterStarted = false;
     const adapter: AgentAdapter = {
       ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) =>
         new Promise((resolve) => {
+          adapterStarted = true;
           signal.addEventListener(
             "abort",
             () => {
@@ -1381,9 +1532,12 @@ describe("Worker", () => {
     expect(await worker.cancel(item.id)).toBe(true);
     await tick;
 
-    expect(adapterSawAbort).toBe(true);
+    expect(adapterSawAbort || !adapterStarted).toBe(true);
     expect(repo.getWorkItem(item.id)?.state).toBe("cancelled");
     expect(repo.listRuns(item.id)[0]?.status).toBe("cancelled");
+    expect(repo.listAgentInvocations(item.id)).toEqual([
+      expect.objectContaining({ status: "finished", resultStatus: "cancelled" }),
+    ]);
     expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
       stageKey,
       status,

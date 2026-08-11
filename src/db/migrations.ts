@@ -271,11 +271,13 @@ const MIGRATIONS: readonly Migration[] = [
           'completed','needs_input','failed','cancelled','timed_out','unsupported'
         )),
         error_summary TEXT,
+        result_json TEXT,
         FOREIGN KEY (run_id, stage_key)
           REFERENCES run_stages(run_id, stage_key) ON DELETE CASCADE,
         UNIQUE(run_id, stage_key, sequence),
         CHECK (
-          (status = 'running' AND ended_at IS NULL AND result_status IS NULL AND error_summary IS NULL)
+          (status = 'running' AND ended_at IS NULL AND result_status IS NULL AND error_summary IS NULL
+            AND result_json IS NULL)
           OR (status = 'finished' AND ended_at IS NOT NULL AND result_status IS NOT NULL)
         )
       );

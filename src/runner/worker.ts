@@ -23,6 +23,7 @@ import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redact
 import { decideSideEffect } from "../core/side-effect-policy.js";
 import {
   AgentRepository,
+  parseAgentInvocationResult,
   RunAttemptNotActiveError,
   type ClaimedRun,
   type AgentInvocationRecord,
@@ -36,6 +37,7 @@ import { CodexAdapter } from "./codex-adapter.js";
 import { buildInvocationContext } from "./context-pack.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import type { AgentProfile } from "./profile.js";
+import { profileHash } from "./profile.js";
 import {
   defaultProfileRegistry,
   ProfileRegistry,
@@ -187,27 +189,11 @@ function failedAgentResult(error: unknown, transient: boolean): AgentResult {
 }
 
 function normalizedAgentResult(value: unknown): AgentResult {
-  if (value === null || typeof value !== "object") {
+  try {
+    return parseAgentInvocationResult(value);
+  } catch {
     return failedAgentResult("Agent adapter returned a malformed result", false);
   }
-  const candidate = value as Partial<AgentResult> & Record<string, unknown>;
-  const valid = candidate.status === "completed"
-    ? typeof candidate.output === "string" && Array.isArray(candidate.artifacts)
-    : candidate.status === "needs_input"
-      ? Array.isArray(candidate.questions)
-        && typeof candidate.reason === "string"
-        && Array.isArray(candidate.suggestedAssumptions)
-      : candidate.status === "failed"
-        ? typeof candidate.output === "string"
-          && typeof candidate.error === "string"
-          && typeof candidate.transient === "boolean"
-        : (candidate.status === "cancelled"
-          || candidate.status === "timed_out"
-          || candidate.status === "unsupported")
-          && typeof candidate.output === "string";
-  return valid
-    ? candidate as AgentResult
-    : failedAgentResult("Agent adapter returned a malformed result", false);
 }
 
 function invocationErrorSummary(result: AgentResult): string | undefined {
@@ -356,11 +342,9 @@ function withoutOutcome(value: unknown): unknown {
 }
 
 export class Worker {
-  private readonly adapters: Map<string, AgentAdapter>;
   private readonly adapterRegistry: AdapterRegistry;
   private readonly profileRegistry: ProfileRegistry;
   private readonly profiles: readonly AgentProfile[];
-  private readonly compatibilityAdapterInjection: boolean;
   private readonly pollMs: number;
   private readonly heartbeatMs: number;
   private readonly leaseMs: number;
@@ -380,16 +364,11 @@ export class Worker {
     private readonly repository: AgentRepository,
     options: WorkerOptions = {},
   ) {
-    this.adapters = new Map((options.adapters ?? []).map((adapter) => [adapter.name, adapter]));
     this.adapterRegistry = options.adapterRegistry
       ?? (options.adapters === undefined ? defaultAdapterRegistry : new AdapterRegistry(options.adapters));
     this.profileRegistry = options.profileRegistry
       ?? (options.profiles === undefined ? defaultProfileRegistry : new ProfileRegistry(options.profiles));
     this.profiles = options.profiles ?? this.profileRegistry.profiles;
-    this.compatibilityAdapterInjection = options.adapters !== undefined
-      && options.adapterRegistry === undefined
-      && options.profileRegistry === undefined
-      && options.profiles === undefined;
     this.pollMs = options.pollMs ?? DEFAULT_POLL_MS;
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
@@ -411,36 +390,15 @@ export class Worker {
     chmodSync(join(this.runtimeDirectory, "runs"), 0o700);
   }
 
-  private compatibilityCapabilities(
-    claim: ClaimedRun,
-    requiredCapabilities: readonly string[],
-  ): readonly string[] {
-    if (!this.compatibilityAdapterInjection) return requiredCapabilities;
-    const requestedProfileId = ({
-      fake: "fake",
-      codex: "codex_local",
-      claude: "claude_local",
-    } as const)[claim.workItem.requested_engine as "fake" | "codex" | "claude"];
-    const requested = this.profileRegistry.profiles.find(({ id }) => id === requestedProfileId);
-    if (requested !== undefined) return requested.capabilities;
-    if (this.adapters.size === 1) {
-      const adapter = [...this.adapters.values()][0]!;
-      const profile = this.profileRegistry.profiles.find(({ adapter: id }) => id === adapter.id);
-      if (profile !== undefined) return profile.capabilities;
-    }
-    return requiredCapabilities;
-  }
-
   private async startInvocation(
     claim: ClaimedRun,
     spec: { readonly stageKey: string; readonly role: string; readonly requiredCapabilities: readonly string[] },
   ): Promise<{ profile: ResolvedAgentProfile; invocation: AgentInvocationRecord }> {
-    const requiredCapabilities = this.compatibilityCapabilities(claim, spec.requiredCapabilities);
     const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
     try {
       const profile = this.profileRegistry.resolve({
         role: spec.role,
-        requiredCapabilities,
+        requiredCapabilities: spec.requiredCapabilities,
         classification: claim.workItem.classification ?? "internal",
         requestedEngine: claim.workItem.requested_engine,
       }, availability);
@@ -598,6 +556,7 @@ export class Worker {
 
   private async processNext(): Promise<boolean> {
     let resumedClaim: ClaimedRun | undefined;
+    let recoveredInvocation: AgentInvocationRecord | undefined;
     let recoveredArticleOutput = false;
     let recoveredPlanReview = false;
     for (const staleRun of this.repository.listStaleRuns()) {
@@ -641,6 +600,19 @@ export class Worker {
             ? { status: "cancelled", errorSummary: "Cancellation requested" }
             : { status: "failed", errorSummary: "Agent invocation interrupted before recovery" },
         );
+        const activeAgentStages = new Set(this.repository.listRunStages(claimedRun.id)
+          .filter((stage) => stage.status === "running" || stage.status === "retrying")
+          .map(({ stageKey }) => stageKey));
+        const hasRespondedInput = this.repository.listHumanGates(claimedRun.workItemId)
+          .some((gate) => gate.runId === claimedRun.id && gate.status === "responded");
+        const checkpoint = this.repository.listAgentInvocations(claimedRun.workItemId, claimedRun.id)
+          .filter((invocation) => (
+            invocation.status === "finished"
+            && invocation.result !== undefined
+            && !(invocation.result.status === "needs_input" && hasRespondedInput)
+            && activeAgentStages.has(invocation.stageKey)
+          ))
+          .at(-1);
         let inputContinuation = false;
         try {
           inputContinuation = this.repository.listHumanGates(claimedRun.workItemId)
@@ -662,6 +634,10 @@ export class Worker {
               && claimedRun.workflowVersion !== undefined
             )
             || inputContinuation
+            || checkpoint !== undefined
+            || this.repository.listRunStages(claimedRun.id).some((stage) => (
+              stage.stageKey === "execute" && stage.kind === "agent"
+            ))
           )
           && claimedRun.status !== "cancelling"
           && outcome !== "unverified"
@@ -700,9 +676,11 @@ export class Worker {
               outcome,
               new Date(),
               recoveryIdentity,
+              checkpoint?.stageKey,
             );
             if (recovered.kind === "resumed") {
               resumedClaim = recovered.claim;
+              recoveredInvocation = checkpoint;
               recoveredArticleOutput = preserveArticleOutput;
               break;
             }
@@ -769,6 +747,7 @@ export class Worker {
         || planContinuedClaim !== undefined,
       recovered: resumedClaim !== undefined,
       recoverArticleOutput: recoveredArticleOutput,
+      recoveredInvocation,
       interactionGateId: interactionGate?.id,
       continuationGateId: inputContinuedClaim !== undefined || recoveredWaitingForInput
         ? interactionGate?.id
@@ -782,6 +761,7 @@ export class Worker {
       reuseDirectory: boolean;
       recovered: boolean;
       recoverArticleOutput: boolean;
+      recoveredInvocation?: AgentInvocationRecord;
       interactionGateId?: string;
       continuationGateId?: string;
     },
@@ -866,6 +846,7 @@ export class Worker {
     let prepared: PreparedArticleWorkflow | undefined;
     let articleResult: CompletedArticleWorkflow | undefined;
     let preparationInput: FinishRunInput | undefined;
+    let recoveredInvocation = options.recoveredInvocation;
     try {
       if (claim.workItem.workflow === "article") {
         try {
@@ -952,31 +933,6 @@ export class Worker {
         }
         if (result === undefined) {
           try {
-            const startAdapter = async (prompt: string): Promise<AgentResult> => {
-              const request: AgentRequest = {
-                prompt,
-                cwd: runDirectory,
-                homeDirectory,
-                onProcessStarted: (identity) => {
-                  this.repository.recordProcessIdentity(
-                    claim.run.id,
-                    claim.run.attemptToken,
-                    identity,
-                  );
-                },
-                onProcessFinished: (identity) => {
-                  this.repository.clearProcessIdentity(
-                    claim.run.id,
-                    claim.run.attemptToken,
-                    identity,
-                  );
-                },
-                timeoutMs: this.timeoutMs,
-                maxOutputBytes: this.maxOutputBytes,
-              };
-              const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
-              return adapter.start(request, controller.signal);
-            };
             const startProfileAdapter = async (
               prompt: string,
               profile: ResolvedAgentProfile | undefined,
@@ -984,6 +940,12 @@ export class Worker {
             ): Promise<AgentResult> => {
               if (profile === undefined || invocation === undefined) {
                 throw new Error("Recorded agent invocation is required before adapter launch");
+              }
+              if (invocation.status === "finished") {
+                if (invocation.result === undefined) {
+                  throw new Error("Recovered agent invocation has no result checkpoint");
+                }
+                return invocation.result;
               }
               const request: AgentRequest = {
                 prompt,
@@ -1008,13 +970,10 @@ export class Worker {
               };
               let invocationResult: AgentResult;
               try {
-                const adapter = this.adapterRegistry.resolve(profile.profile);
                 if (controller.signal.aborted) {
-                  const cancelledController = new AbortController();
-                  const pending = adapter.start(request, cancelledController.signal);
-                  cancelledController.abort();
-                  invocationResult = normalizedAgentResult(await pending);
+                  invocationResult = { status: "cancelled", output: "" };
                 } else {
+                  const adapter = this.adapterRegistry.resolve(profile.profile);
                   invocationResult = normalizedAgentResult(await adapter.start(request, controller.signal));
                 }
               } catch (error) {
@@ -1027,15 +986,38 @@ export class Worker {
                 {
                   status: invocationResult.status,
                   errorSummary: invocationErrorSummary(invocationResult),
+                  result: invocationResult,
                 },
               );
               return invocationResult;
+            };
+            const startRecordedInvocation = async (
+              spec: { readonly stageKey: string; readonly role: string; readonly requiredCapabilities: readonly string[] },
+            ) => {
+              if (recoveredInvocation === undefined) return this.startInvocation(claim, spec);
+              const invocation = recoveredInvocation;
+              recoveredInvocation = undefined;
+              if (invocation.stageKey !== spec.stageKey || invocation.role !== spec.role) {
+                throw new Error("Recovered invocation does not match the active workflow role");
+              }
+              const profile = this.profileRegistry.profiles.find(({ id }) => id === invocation.profileId);
+              if (
+                profile === undefined
+                || profile.version !== invocation.profileVersion
+                || profileHash(profile) !== invocation.profileHash
+              ) {
+                throw new Error("Recovered invocation profile provenance is invalid");
+              }
+              return {
+                profile: { profile, profileHash: invocation.profileHash },
+                invocation,
+              };
             };
             if (versionedPolicyWorkflow) {
               const outcome = await executePlanningStages(this.repository, claim, {
                 runDirectory,
                 prepare: () => {},
-                startInvocation: (spec) => this.startInvocation(claim, spec),
+                startInvocation: startRecordedInvocation,
                 plan: startProfileAdapter,
                 execute: startProfileAdapter,
               }, options.continuationGateId === undefined
@@ -1049,7 +1031,7 @@ export class Worker {
             } else if (versionedStagedWorkflow) {
               result = await executeGeneralStages(this.repository, claim, {
                 prepare: () => { void invocationPrompt; },
-                startInvocation: (spec) => this.startInvocation(claim, spec),
+                startInvocation: startRecordedInvocation,
                 execute: (profile, invocation) => startProfileAdapter(
                   invocationPrompt!,
                   profile,
@@ -1057,7 +1039,48 @@ export class Worker {
                 ),
               }, options.continuationGateId);
             } else {
-              result = await startAdapter(prepared?.prompt ?? invocationPrompt!);
+              const stage = this.repository.ensureSyntheticAgentStage(
+                claim.run.id,
+                claim.run.attemptToken,
+              );
+              if (stage.status === "waiting_for_human") {
+                if (options.continuationGateId === undefined) {
+                  throw new Error("Continuation gate is required");
+                }
+                this.repository.continueRunStageAfterInput(
+                  claim.run.id,
+                  claim.run.attemptToken,
+                  stage.stageKey,
+                  options.continuationGateId,
+                );
+              } else {
+                if (options.continuationGateId !== undefined) {
+                  const legacyGate = this.repository.listHumanGates(claim.workItem.id)
+                    .find(({ id }) => id === options.continuationGateId);
+                  if (stage.status !== "pending" || legacyGate?.stageKey !== undefined) {
+                    throw new Error("Continuation gate requires a waiting execute stage");
+                  }
+                }
+                if (stage.status !== "pending" && stage.status !== "retrying") {
+                  throw new Error(`Synthetic execute stage cannot start from ${stage.status}`);
+                }
+                this.repository.transitionRunStage(
+                  claim.run.id,
+                  claim.run.attemptToken,
+                  stage.stageKey,
+                  "running",
+                );
+              }
+              const started = await startRecordedInvocation({
+                stageKey: "execute",
+                role: "executor",
+                requiredCapabilities: ["execution"],
+              });
+              result = await startProfileAdapter(
+                prepared?.prompt ?? invocationPrompt!,
+                started.profile,
+                started.invocation,
+              );
             }
           } catch (error) {
             result = failedAgentResult(error, !versionedStagedWorkflow);

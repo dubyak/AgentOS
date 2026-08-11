@@ -132,7 +132,9 @@ describe("conversational completion acceptance", () => {
         leaseExpiresAt: undefined,
       });
       expect(completedRun.attemptToken).not.toBe(waitingToken);
-      expect(repository.listRunStages(completedRun.id)).toEqual([]);
+      expect(repository.listRunStages(completedRun.id)).toEqual([
+        expect.objectContaining({ stageKey: "execute", kind: "agent", status: "passed" }),
+      ]);
       expect(adapter.prompts).toHaveLength(2);
       expect(adapter.prompts[1]).toContain(
         "Compare this harness with other agent orchestration systems.",
@@ -196,11 +198,15 @@ describe("conversational completion acceptance", () => {
         "work.ingested",
         "work.transitioned",
         "run.claimed",
+        "stage.transitioned",
+        "stage.transitioned",
         "gate.requested",
         "work.transitioned",
         "gate.responded",
         "work.transitioned",
         "run.continued",
+        "stage.transitioned",
+        "stage.transitioned",
         "run.finished",
         "review.requested",
         "artifact.created",

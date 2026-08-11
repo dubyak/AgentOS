@@ -145,6 +145,15 @@ describe("article pipeline end to end", () => {
       expect(readFileSync(join(wikiRoot, "index.md"), "utf8")).toContain(sourcePath);
       expect(repository.events(id).map(({ type }) => type)).toContain("obsidian.file_published");
       expect(repository.listArtifacts(id).some(({ kind }) => kind === "obsidian.markdown")).toBe(true);
+      expect(repository.listAgentInvocations(id)).toEqual([
+        expect.objectContaining({
+          stageKey: "execute",
+          role: "executor",
+          profileId: "fake",
+          status: "finished",
+          resultStatus: "completed",
+        }),
+      ]);
 
       await running.close();
       running = undefined;

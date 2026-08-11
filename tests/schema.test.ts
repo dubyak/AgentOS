@@ -79,6 +79,7 @@ describe("agent invocation schema", () => {
         "ended_at",
         "result_status",
         "error_summary",
+        "result_json",
       ]);
       const sql = String(database.prepare(
         "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'agent_invocations'",
