@@ -430,19 +430,6 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
       promptCount: 1,
     },
     {
-      label: "Deliberate reduced fallback",
-      mode: "deliberate" as const,
-      yolo: false,
-      results: [planned("# Reduced deliberate plan")],
-      state: "needs_review",
-      selectedMode: "deliberate",
-      resolvedMode: "plan",
-      reducedDeliberation: true,
-      actions: ["agent.plan"],
-      stages: ["passed", "passed", "waiting_for_human", "pending", "pending"],
-      promptCount: 1,
-    },
-    {
       label: "YOLO protected-action boundary",
       mode: "plan" as const,
       yolo: true,
@@ -528,6 +515,34 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
         status: "skipped",
       });
     }
+    store.close();
+  });
+
+  it("defers deliberate execution until multi-provider orchestration is installed", async () => {
+    const directory = runtime();
+    let store = openStore(directory);
+    const itemId = enqueue(store.repository, { mode: "deliberate" });
+
+    const adapter = await tick(store.repository, directory, [planned("# Must not run")]);
+
+    store = reopen(store, directory);
+    const run = store.repository.listRuns(itemId)[0]!;
+    expect(store.repository.getWorkItem(itemId)?.state).toBe("failed");
+    expect(run).toMatchObject({
+      workflowVersion: "3.0.0",
+      selectedMode: "deliberate",
+      resolvedMode: "deliberate",
+      reducedDeliberation: false,
+    });
+    expect(adapter.prompts).toEqual([]);
+    expect(stageStatuses(store.repository, run.id)).toEqual([
+      { stageKey: "prepare", status: "failed" },
+      { stageKey: "plan", status: "skipped" },
+      { stageKey: "synthesis", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
+      { stageKey: "execute", status: "skipped" },
+      { stageKey: "review", status: "skipped" },
+    ]);
     store.close();
   });
 });

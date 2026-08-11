@@ -3,7 +3,10 @@ import {
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
   CODING_WORKFLOW_V1,
+  GENERAL_WORKFLOW_V3,
+  CODING_WORKFLOW_V2,
   type WorkflowDefinition,
+  type WorkflowMode,
 } from "./definition.js";
 
 const definitions = [
@@ -11,6 +14,8 @@ const definitions = [
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
   CODING_WORKFLOW_V1,
+  GENERAL_WORKFLOW_V3,
+  CODING_WORKFLOW_V2,
 ] as const;
 const exact = new Map(definitions.map((definition) => [
   `${definition.id}@${definition.version}`,
@@ -30,4 +35,17 @@ export function workflowDefinition(
   version: string,
 ): WorkflowDefinition | undefined {
   return exact.get(`${workflowId}@${version}`);
+}
+
+export function workflowDefinitionForMode(
+  workflowId: string,
+  mode: WorkflowMode,
+): WorkflowDefinition | undefined {
+  if (mode === "deliberate") {
+    if (workflowId === "general") return GENERAL_WORKFLOW_V3;
+    if (workflowId === "coding") return CODING_WORKFLOW_V2;
+  }
+  if (workflowId === "general") return GENERAL_WORKFLOW_V2;
+  if (workflowId === "coding") return CODING_WORKFLOW_V1;
+  return undefined;
 }

@@ -9,7 +9,7 @@ import {
 
 export const resolvedWorkflowPolicySchema = z.object({
   selectedMode: workflowModeSchema,
-  resolvedMode: workflowModeSchema.exclude(["workflow_default", "deliberate"]),
+  resolvedMode: workflowModeSchema.exclude(["workflow_default"]),
   yolo: z.boolean(),
   reducedDeliberation: z.boolean(),
   snapshot: z.string(),
@@ -58,11 +58,8 @@ export function resolveWorkflowPolicy(
   if (requestedMode === "plan_only" && parsedSelection.yolo) {
     throw new Error("plan_only mode cannot be used with YOLO");
   }
-  const reducedDeliberation = requestedMode === "deliberate" && !parsedSelection.yolo;
-  if (reducedDeliberation && policy.fallback.insufficientPlanners !== "single_planner") {
-    throw new Error("Deliberate mode requires a single-planner fallback");
-  }
-  const resolvedMode = parsedSelection.yolo ? "direct" : requestedMode === "deliberate" ? "plan" : requestedMode;
+  const reducedDeliberation = false;
+  const resolvedMode = parsedSelection.yolo ? "direct" : requestedMode;
 
   const snapshot = canonicalJson({
     definition: { id: definition.id, version: definition.version },

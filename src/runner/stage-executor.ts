@@ -12,6 +12,7 @@ export interface AgentInvocationSpec {
   readonly stageKey: string;
   readonly role: string;
   readonly requiredCapabilities: readonly string[];
+  readonly resolvedProfile?: ResolvedAgentProfile;
 }
 
 export interface StartedAgentInvocation {

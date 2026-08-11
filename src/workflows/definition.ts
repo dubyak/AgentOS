@@ -34,6 +34,7 @@ export const workflowPolicySchema = z.object({
   }).strict(),
   roles: z.object({
     executor: selectorSetSchema,
+    synthesizer: selectorSetSchema.optional(),
   }).strict(),
   gates: z.object({
     plan: z.enum(["required", "not_required"]),
@@ -175,9 +176,41 @@ const codingPolicy = {
   },
 } as const;
 
+const deliberateGeneralPolicy = {
+  ...generalPolicy,
+  defaultMode: "deliberate",
+  planning: {
+    count: 2,
+    selectors: [{ capability: "planning" }],
+    diversityGroup: "provider_family",
+  },
+  roles: {
+    executor: { selectors: [{ capability: "execution" }] },
+    synthesizer: { selectors: [{ capability: "synthesis" }] },
+  },
+  fallback: { insufficientPlanners: "block" },
+} as const;
+
+const deliberateCodingPolicy = {
+  ...deliberateGeneralPolicy,
+  roles: {
+    executor: { selectors: [{ capability: "coding" }] },
+    synthesizer: { selectors: [{ capability: "synthesis" }] },
+  },
+} as const;
+
 const policyStages = [
   { key: "prepare", kind: "deterministic", maxAttempts: 1 },
   { key: "plan", kind: "agent", maxAttempts: 1 },
+  { key: "plan_review", kind: "human_gate", maxAttempts: 1 },
+  { key: "execute", kind: "agent", maxAttempts: 1 },
+  { key: "review", kind: "human_gate", maxAttempts: 1 },
+] as const;
+
+const deliberateStages = [
+  { key: "prepare", kind: "deterministic", maxAttempts: 1 },
+  { key: "plan", kind: "agent", maxAttempts: 1 },
+  { key: "synthesis", kind: "agent", maxAttempts: 1 },
   { key: "plan_review", kind: "human_gate", maxAttempts: 1 },
   { key: "execute", kind: "agent", maxAttempts: 1 },
   { key: "review", kind: "human_gate", maxAttempts: 1 },
@@ -197,4 +230,20 @@ export const CODING_WORKFLOW_V1 = parseWorkflowDefinition({
   stages: policyStages,
   completionGate: "review",
   policy: codingPolicy,
+});
+
+export const GENERAL_WORKFLOW_V3 = parseWorkflowDefinition({
+  id: "general",
+  version: "3.0.0",
+  stages: deliberateStages,
+  completionGate: "review",
+  policy: deliberateGeneralPolicy,
+});
+
+export const CODING_WORKFLOW_V2 = parseWorkflowDefinition({
+  id: "coding",
+  version: "2.0.0",
+  stages: deliberateStages,
+  completionGate: "review",
+  policy: deliberateCodingPolicy,
 });

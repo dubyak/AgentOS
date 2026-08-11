@@ -245,6 +245,7 @@ describe("AgentRepository", () => {
       { version: 7 },
       { version: 8 },
       { version: 9 },
+      { version: 10 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -407,6 +408,7 @@ describe("AgentRepository", () => {
       { version: 7 },
       { version: 8 },
       { version: 9 },
+      { version: 10 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -477,7 +479,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 9 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 10 }, (_, index) => ({ version: index + 1 })));
     expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
       expect.objectContaining({
         id: "legacy-v7-invocation",
@@ -578,6 +580,7 @@ describe("AgentRepository", () => {
       { version: 7 },
       { version: 8 },
       { version: 9 },
+      { version: 10 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -684,6 +687,7 @@ describe("AgentRepository", () => {
       { version: 7 },
       { version: 8 },
       { version: 9 },
+      { version: 10 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);
@@ -1488,7 +1492,7 @@ describe("AgentRepository", () => {
     ["workflow_default", "agent_selected", false, ["pending", "pending", "pending", "pending", "pending"]],
     ["direct", "direct", false, ["pending", "skipped", "skipped", "pending", "pending"]],
     ["plan", "plan", false, ["pending", "pending", "pending", "pending", "pending"]],
-    ["deliberate", "plan", true, ["pending", "pending", "pending", "pending", "pending"]],
+    ["deliberate", "deliberate", false, ["pending", "pending", "pending", "pending", "pending", "pending"]],
     ["agent_selected", "agent_selected", false, ["pending", "pending", "pending", "pending", "pending"]],
     ["plan_only", "plan_only", false, ["pending", "pending", "pending", "skipped", "skipped"]],
   ] as const)("freezes %s mode and materializes its stage applicability", (
@@ -1510,7 +1514,7 @@ describe("AgentRepository", () => {
     expect(claim.workItem).toMatchObject({ mode, yolo: false });
     expect(claim.run).toMatchObject({
       workflowId: "general",
-      workflowVersion: "2.0.0",
+      workflowVersion: mode === "deliberate" ? "3.0.0" : "2.0.0",
       selectedMode: mode,
       resolvedMode,
       yolo: false,

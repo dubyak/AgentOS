@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CODING_WORKFLOW_V2,
   GENERAL_WORKFLOW_V1,
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
+  GENERAL_WORKFLOW_V3,
   parseWorkflowDefinition,
 } from "../src/workflows/definition.js";
 
@@ -91,6 +93,25 @@ describe("workflow definitions", () => {
     expect(Object.isFrozen(GENERAL_WORKFLOW_V2.policy)).toBe(true);
     expect(Object.isFrozen(GENERAL_WORKFLOW_V2.policy!.planning.selectors)).toBe(true);
     expect(Object.isFrozen(GENERAL_WORKFLOW_V2.policy!.planning.selectors[0])).toBe(true);
+  });
+
+  it("defines immutable deliberate workflows with diverse planning and synthesis", () => {
+    for (const definition of [GENERAL_WORKFLOW_V3, CODING_WORKFLOW_V2]) {
+      expect(definition.stages.map(({ key }) => key)).toEqual([
+        "prepare",
+        "plan",
+        "synthesis",
+        "plan_review",
+        "execute",
+        "review",
+      ]);
+      expect(definition.policy).toMatchObject({
+        planning: { count: 2, diversityGroup: "provider_family" },
+        roles: { synthesizer: { selectors: [{ capability: "synthesis" }] } },
+      });
+      expect(Object.isFrozen(definition)).toBe(true);
+      expect(Object.isFrozen(definition.policy)).toBe(true);
+    }
   });
 
   it("rejects policy unknown keys, missing selectors, invalid limits, and plan gates without plan stages", () => {

@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 
 import { describe, expect, it } from "vitest";
 
-import { CODING_WORKFLOW_V1, GENERAL_WORKFLOW_V2, parseWorkflowDefinition } from "../src/workflows/definition.js";
+import {
+  CODING_WORKFLOW_V1,
+  GENERAL_WORKFLOW_V2,
+  GENERAL_WORKFLOW_V3,
+  parseWorkflowDefinition,
+} from "../src/workflows/definition.js";
 import { resolveWorkflowPolicy, resolvedWorkflowPolicySchema } from "../src/workflows/policy.js";
 
 describe("workflow policy resolution", () => {
@@ -20,11 +25,11 @@ describe("workflow policy resolution", () => {
       .toBe("plan");
   });
 
-  it("resolves deliberate to a reduced single-planner plan", () => {
-    const resolved = resolveWorkflowPolicy(GENERAL_WORKFLOW_V2, { mode: "deliberate", yolo: false });
+  it("freezes deliberate workflow policy without reducing it to a single planner", () => {
+    const resolved = resolveWorkflowPolicy(GENERAL_WORKFLOW_V3, { mode: "deliberate", yolo: false });
 
-    expect(resolved.resolvedMode).toBe("plan");
-    expect(resolved.reducedDeliberation).toBe(true);
+    expect(resolved.resolvedMode).toBe("deliberate");
+    expect(resolved.reducedDeliberation).toBe(false);
   });
 
   it("resolves plan plus YOLO to direct", () => {
@@ -34,7 +39,7 @@ describe("workflow policy resolution", () => {
     expect(resolved.yolo).toBe(true);
   });
 
-  it("rejects plan_only plus YOLO and deliberate when single-planner fallback is unavailable", () => {
+  it("rejects plan_only plus YOLO and leaves diverse-planner enforcement to profile selection", () => {
     expect(() => resolveWorkflowPolicy(GENERAL_WORKFLOW_V2, { mode: "plan_only", yolo: true })).toThrow();
 
     const noDeliberateFallback = parseWorkflowDefinition({
@@ -45,7 +50,8 @@ describe("workflow policy resolution", () => {
         fallback: { insufficientPlanners: "block" },
       },
     });
-    expect(() => resolveWorkflowPolicy(noDeliberateFallback, { mode: "deliberate", yolo: false })).toThrow();
+    expect(resolveWorkflowPolicy(noDeliberateFallback, { mode: "deliberate", yolo: false }))
+      .toMatchObject({ resolvedMode: "deliberate", reducedDeliberation: false });
   });
 
   it("rejects YOLO when the effective default mode is plan_only", () => {

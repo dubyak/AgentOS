@@ -4,6 +4,7 @@ interface Migration {
   version: number;
   sql: string;
   requiresForeignKeysOff?: boolean;
+  applies?(database: DatabaseSync): boolean;
 }
 
 const MIGRATIONS: readonly Migration[] = [
@@ -297,6 +298,81 @@ const MIGRATIONS: readonly Migration[] = [
         CHECK (profile_json IS NULL OR json_valid(profile_json));
     `,
   },
+  {
+    version: 10,
+    requiresForeignKeysOff: true,
+    applies: (database) => database.prepare("PRAGMA table_info(runs)")
+      .all()
+      .some((column) => column.name === "work_item_id"),
+    sql: `
+      DROP INDEX IF EXISTS one_active_run_per_work;
+
+      CREATE TABLE runs_new (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK (status IN (
+          'claimed', 'running', 'cancelling', 'completed', 'failed', 'cancelled'
+        )),
+        engine TEXT NOT NULL,
+        process_id INTEGER,
+        attempt_number INTEGER NOT NULL,
+        attempt_token TEXT NOT NULL UNIQUE,
+        lease_expires_at TEXT,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        exit_code INTEGER,
+        output_text TEXT,
+        error_summary TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        process_group_id INTEGER,
+        process_started_at TEXT,
+        process_ownership_token TEXT,
+        retry_consumed INTEGER NOT NULL DEFAULT 1 CHECK (retry_consumed IN (0, 1)),
+        workflow_id TEXT,
+        workflow_version TEXT,
+        selected_mode TEXT CHECK (selected_mode IS NULL OR selected_mode IN (
+          'workflow_default', 'direct', 'plan', 'deliberate', 'agent_selected', 'plan_only'
+        )),
+        resolved_mode TEXT CHECK (resolved_mode IS NULL OR resolved_mode IN (
+          'direct', 'plan', 'deliberate', 'agent_selected', 'plan_only'
+        )),
+        policy_snapshot_json TEXT,
+        policy_snapshot_hash TEXT CHECK (
+          (policy_snapshot_hash IS NULL AND policy_snapshot_json IS NULL)
+          OR (
+            policy_snapshot_json IS NOT NULL
+            AND policy_snapshot_hash IS NOT NULL
+            AND length(policy_snapshot_hash) = 64
+            AND policy_snapshot_hash NOT GLOB '*[^0-9a-f]*'
+          )
+        ),
+        yolo INTEGER NOT NULL DEFAULT 0 CHECK (yolo IN (0, 1)),
+        reduced_deliberation INTEGER NOT NULL DEFAULT 0 CHECK (reduced_deliberation IN (0, 1))
+      );
+
+      INSERT INTO runs_new (
+        id, work_item_id, status, engine, process_id, attempt_number, attempt_token, lease_expires_at,
+        started_at, ended_at, exit_code, output_text, error_summary, created_at, updated_at,
+        process_group_id, process_started_at, process_ownership_token, retry_consumed,
+        workflow_id, workflow_version, selected_mode, resolved_mode, policy_snapshot_json,
+        policy_snapshot_hash, yolo, reduced_deliberation
+      )
+      SELECT
+        id, work_item_id, status, engine, process_id, attempt_number, attempt_token, lease_expires_at,
+        started_at, ended_at, exit_code, output_text, error_summary, created_at, updated_at,
+        process_group_id, process_started_at, process_ownership_token, retry_consumed,
+        workflow_id, workflow_version, selected_mode, resolved_mode, policy_snapshot_json,
+        policy_snapshot_hash, yolo, reduced_deliberation
+      FROM runs;
+
+      DROP TABLE runs;
+      ALTER TABLE runs_new RENAME TO runs;
+
+      CREATE UNIQUE INDEX one_active_run_per_work
+      ON runs(work_item_id) WHERE status IN ('claimed','running','cancelling');
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {
@@ -322,8 +398,9 @@ export function migrate(database: DatabaseSync): void {
         .prepare("SELECT 1 AS applied FROM schema_migrations WHERE version = ?")
         .get(migration.version);
       if (!applied) {
-        database.exec(migration.sql);
-        if (migration.requiresForeignKeysOff) {
+        const applies = migration.applies?.(database) !== false;
+        if (applies) database.exec(migration.sql);
+        if (applies && migration.requiresForeignKeysOff) {
           const violations = database.prepare("PRAGMA foreign_key_check").all();
           if (violations.length > 0) throw new Error("Migration produced foreign key violations");
         }

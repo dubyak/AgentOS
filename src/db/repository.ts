@@ -39,7 +39,7 @@ import {
   type WorkflowMode,
   type WorkflowStageKind,
 } from "../workflows/definition.js";
-import { workflowDefinition } from "../workflows/registry.js";
+import { workflowDefinition, workflowDefinitionForMode } from "../workflows/registry.js";
 import { resolveWorkflowPolicy, type ResolvedWorkflowPolicy } from "../workflows/policy.js";
 
 type Row = Record<string, SQLOutputValue>;
@@ -620,16 +620,11 @@ function mapHumanGate(row: Row): HumanGateRecord {
   };
 }
 
-function claimWorkflowDefinition(workflowId: string): WorkflowDefinition | undefined {
-  const version = workflowId === "general"
-    ? "2.0.0"
-    : workflowId === "coding"
-      ? "1.0.0"
-      : undefined;
-  if (version === undefined) return undefined;
-  const definition = workflowDefinition(workflowId, version);
-  if (!definition) throw new Error(`Unknown workflow definition: ${workflowId}@${version}`);
-  return definition;
+function claimWorkflowDefinition(
+  workflowId: string,
+  mode: WorkflowMode,
+): WorkflowDefinition | undefined {
+  return workflowDefinitionForMode(workflowId, mode);
 }
 
 function isFrozenApplicabilitySkip(
@@ -1640,11 +1635,12 @@ export class AgentRepository {
         .get(workItemId);
       const attemptNumber = numberValue(attemptRow!, "attempts") + 1;
       const workflow = value(candidate, "workflow");
-      const definition = claimWorkflowDefinition(workflow);
+      const selectedMode = (optionalString(candidate, "mode_override") ?? "workflow_default") as WorkflowMode;
+      const definition = claimWorkflowDefinition(workflow, selectedMode);
       const policy = definition === undefined
         ? undefined
         : resolveWorkflowPolicy(definition, {
-            mode: (optionalString(candidate, "mode_override") ?? "workflow_default") as WorkflowMode,
+            mode: selectedMode,
             yolo: booleanValue(candidate, "yolo"),
           });
       if (definition) this.registerWorkflowDefinition(definition, now);

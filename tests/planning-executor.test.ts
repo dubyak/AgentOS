@@ -264,7 +264,7 @@ describe("executePlanningStages", () => {
       .toMatchObject({ status: "failed" });
   });
 
-  it("ends plan-only at approval and records one reduced deliberate fallback", async () => {
+  it("ends plan-only at approval", async () => {
     const planOnly = createClaim("plan_only");
     let planOnlyExecutorCalls = 0;
     const planOnlyOutcome = await executePlanningStages(
@@ -283,26 +283,6 @@ describe("executePlanningStages", () => {
     expect(planOnly.repository.getWorkItem(planOnly.item.id)?.state).toBe("completed");
     expect(planOnlyExecutorCalls).toBe(0);
 
-    const deliberate = createClaim("deliberate");
-    let plannerCalls = 0;
-    await executePlanningStages(
-      deliberate.repository,
-      deliberate.claim,
-      handlers(deliberate.runDirectory, {
-        plan: async (prompt) => {
-          plannerCalls += 1;
-          expect(prompt).toContain("## Mode\nplan");
-          return completed('{"decision":"plan","plan":"# Reduced plan"}');
-        },
-      }),
-    );
-    expect(plannerCalls).toBe(1);
-    expect(deliberate.claim.run.reducedDeliberation).toBe(true);
-    expect(deliberate.repository.listArtifacts(deliberate.item.id)[0]?.metadata).toMatchObject({
-      selected_mode: "deliberate",
-      mode: "plan",
-      reduced_deliberation: true,
-    });
   });
 
   it("recovers only the exact physical plan checkpoint", () => {

@@ -397,11 +397,16 @@ export class Worker {
 
   private async startInvocation(
     claim: ClaimedRun,
-    spec: { readonly stageKey: string; readonly role: string; readonly requiredCapabilities: readonly string[] },
+    spec: {
+      readonly stageKey: string;
+      readonly role: string;
+      readonly requiredCapabilities: readonly string[];
+      readonly resolvedProfile?: ResolvedAgentProfile;
+    },
   ): Promise<{ profile: ResolvedAgentProfile; invocation: AgentInvocationRecord }> {
     const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
     try {
-      const profile = this.profileRegistry.resolve({
+      const profile = spec.resolvedProfile ?? this.profileRegistry.resolve({
         role: spec.role,
         requiredCapabilities: spec.requiredCapabilities,
         classification: claim.workItem.classification ?? "internal",

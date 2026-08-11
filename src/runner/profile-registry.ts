@@ -40,7 +40,8 @@ export type ProfileSelectionErrorCode =
   | "unknown_requested_engine"
   | "requested_engine_unavailable"
   | "requested_engine_incompatible"
-  | "no_matching_profile";
+  | "no_matching_profile"
+  | "insufficient_provider_diversity";
 
 export class ProfileSelectionError extends Error {
   readonly code: ProfileSelectionErrorCode;
@@ -105,6 +106,32 @@ export class ProfileRegistry {
       throw new ProfileSelectionError("no_matching_profile", "No ready production profile matches the selection request");
     }
     return Object.freeze({ profile, profileHash: profileHash(profile) });
+  }
+
+  resolveDiverse(
+    request: ProfileSelectionRequest,
+    availability: ProfileAvailabilitySnapshot,
+    count: number,
+  ): readonly ResolvedAgentProfile[] {
+    const parsedRequest = profileSelectionRequestSchema.parse(request) as ProfileSelectionRequest;
+    const parsedAvailability = profileAvailabilitySnapshotSchema.parse(availability) as ProfileAvailabilitySnapshot;
+    if (!Number.isSafeInteger(count) || count < 1) {
+      throw new Error("Diverse profile selection count must be a positive integer");
+    }
+    const families = new Set<string>();
+    const selected: ResolvedAgentProfile[] = [];
+    for (const profile of this.profiles) {
+      const status = availabilityFor(profile.id, parsedAvailability);
+      if (profile.fixtureOnly || status.status !== "ready" || !matches(profile, parsedRequest)) continue;
+      if (families.has(profile.providerFamily)) continue;
+      families.add(profile.providerFamily);
+      selected.push(Object.freeze({ profile, profileHash: profileHash(profile) }));
+      if (selected.length === count) return Object.freeze(selected);
+    }
+    throw new ProfileSelectionError(
+      "insufficient_provider_diversity",
+      `Need ${count} ready provider families for ${parsedRequest.role}; found ${selected.length}`,
+    );
   }
 }
 

@@ -18,9 +18,13 @@ import { CursorFixtureAdapter } from "../src/runner/cursor-fixture-adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { OpenRouterFixtureAdapter } from "../src/runner/openrouter-fixture-adapter.js";
 import { AGENT_PROFILES, parseAgentProfile, profileHash } from "../src/runner/profile.js";
-import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-registry.js";
+import {
+  defaultProfileRegistry,
+  ProfileRegistry,
+  ProfileSelectionError,
+} from "../src/runner/profile-registry.js";
 import { Worker } from "../src/runner/worker.js";
-import { GENERAL_WORKFLOW_V2 } from "../src/workflows/definition.js";
+import { GENERAL_WORKFLOW_V2, GENERAL_WORKFLOW_V3 } from "../src/workflows/definition.js";
 
 const processFixture = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-agent.mjs");
 
@@ -83,6 +87,97 @@ class CountingAdapter implements AgentAdapter {
 }
 
 describe("provider-neutral orchestration acceptance", () => {
+  it("selects ready planner profiles from distinct provider families deterministically", () => {
+    const profiles = new ProfileRegistry([
+      parseAgentProfile({
+        id: "openai_planner_fixture",
+        version: "1.0.0",
+        adapter: "codex_cli",
+        providerFamily: "openai",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "anthropic_planner_fixture",
+        version: "1.0.0",
+        adapter: "claude_code_cli",
+        providerFamily: "anthropic",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+    ]);
+    const request = {
+      role: "planner",
+      requiredCapabilities: ["planning"],
+      classification: "internal" as const,
+    };
+    const availability = {
+      openai_planner_fixture: { status: "ready" as const },
+      anthropic_planner_fixture: { status: "ready" as const },
+    };
+
+    expect(profiles.resolveDiverse(request, availability, 2).map(({ profile }) => profile.providerFamily))
+      .toEqual(["openai", "anthropic"]);
+  });
+
+  it("rejects one-family planner selection before an adapter can launch", () => {
+    const profiles = new ProfileRegistry([parseAgentProfile({
+      id: "only_openai_planner",
+      version: "1.0.0",
+      adapter: "codex_cli",
+      providerFamily: "openai",
+      authMode: "fixture",
+      executionLocation: "local",
+      capabilities: ["planning"],
+      classifications: ["internal"],
+      fixtureOnly: false,
+    })]);
+
+    expect(() => profiles.resolveDiverse({
+      role: "planner",
+      requiredCapabilities: ["planning"],
+      classification: "internal",
+    }, { only_openai_planner: { status: "ready" } }, 2)).toThrow(
+      expect.objectContaining({ code: "insufficient_provider_diversity" } satisfies Partial<ProfileSelectionError>),
+    );
+  });
+
+  it("freezes an explicit deliberate intake on the deliberate workflow definition", () => {
+    const database = openDatabase(":memory:");
+    try {
+      const repository = new AgentRepository(database);
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "deliberate-definition-selection",
+        title: "Deliberate using distinct planners",
+        workflow: "general",
+        mode: "deliberate",
+        classification: "internal",
+        payload: { prompt: "Select the deliberate policy." },
+      });
+      repository.transition(item.id, "ready");
+
+      const claim = repository.claimNext();
+
+      expect(claim?.run).toMatchObject({
+        workflowId: "general",
+        workflowVersion: "3.0.0",
+        selectedMode: "deliberate",
+        resolvedMode: "deliberate",
+        reducedDeliberation: false,
+      });
+      expect(repository.getRunWorkflowDefinition(claim!.run.id)).toEqual(GENERAL_WORKFLOW_V3);
+    } finally {
+      database.close();
+    }
+  });
+
   it("threads one custom profile registry through service startup, persistence, and execution", async () => {
     const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-provider-neutral-startup-"));
     const databasePath = join(runtimeDirectory, "agentos.sqlite");
