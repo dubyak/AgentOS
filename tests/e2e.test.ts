@@ -229,6 +229,8 @@ describe("AgentOS end-to-end recovery", () => {
         "work.ingested",
         "work.transitioned",
         "run.claimed",
+        "stage.transitioned",
+        "stage.transitioned",
         "run.finished",
         "review.requested",
         "artifact.created",
