@@ -1,0 +1,82 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  AGENT_PROFILES,
+  canonicalProfileBytes,
+  parseAgentProfile,
+  profileHash,
+} from "../src/runner/profile.js";
+
+const validProfile = {
+  id: "test_profile",
+  version: "1.2.3",
+  adapter: "fake",
+  providerFamily: "test",
+  authMode: "none",
+  executionLocation: "local",
+  capabilities: ["testing"],
+  classifications: ["internal"],
+  fixtureOnly: true,
+};
+
+describe("agent profiles", () => {
+  it("rejects unknown persisted fields", () => {
+    expect(() => parseAgentProfile({ ...validProfile, credentials: "secret" })).toThrow();
+  });
+
+  it("rejects invalid semantic versions", () => {
+    expect(() => parseAgentProfile({ ...validProfile, version: "v1.2" })).toThrow();
+  });
+
+  it("rejects empty or duplicate capabilities", () => {
+    expect(() => parseAgentProfile({ ...validProfile, capabilities: [""] })).toThrow();
+    expect(() => parseAgentProfile({ ...validProfile, capabilities: ["testing", "testing"] })).toThrow();
+  });
+
+  it("rejects unsupported classifications", () => {
+    expect(() => parseAgentProfile({ ...validProfile, classifications: ["partner"] })).toThrow();
+  });
+
+  it("rejects credential metadata and secret-shaped model identifiers", () => {
+    expect(() => parseAgentProfile({ ...validProfile, authMetadata: { token: "secret" } })).toThrow();
+    expect(() => parseAgentProfile({ ...validProfile, modelId: "sk-live-secret" })).toThrow();
+  });
+
+  it("keeps fake, Cursor, and OpenRouter profiles fixture-only", () => {
+    expect(() => parseAgentProfile({ ...validProfile, fixtureOnly: false })).toThrow();
+    expect(() => parseAgentProfile({ ...validProfile, adapter: "cursor_fixture", providerFamily: "cursor", fixtureOnly: false })).toThrow();
+    expect(() => parseAgentProfile({ ...validProfile, adapter: "openrouter_fixture", providerFamily: "openrouter", fixtureOnly: false })).toThrow();
+  });
+
+  it("deeply freezes parsed profiles", () => {
+    const profile = parseAgentProfile(validProfile);
+
+    expect(Object.isFrozen(profile)).toBe(true);
+    expect(Object.isFrozen(profile.capabilities)).toBe(true);
+    expect(Object.isFrozen(profile.classifications)).toBe(true);
+  });
+
+  it("produces stable canonical bytes and sha256 hashes", () => {
+    const profile = parseAgentProfile({ ...validProfile, modelId: "fixture-model" });
+
+    expect(canonicalProfileBytes(profile)).toBe(
+      '{"adapter":"fake","authMode":"none","capabilities":["testing"],"classifications":["internal"],"executionLocation":"local","fixtureOnly":true,"id":"test_profile","modelId":"fixture-model","providerFamily":"test","version":"1.2.3"}',
+    );
+    expect(profileHash(profile)).toBe("1d08508ce52363b9b9ee3ff1270067a194994268eafb3e27c8f3365e36ef5880");
+  });
+
+  it("registers only credential-free built-in profile definitions", () => {
+    expect(AGENT_PROFILES.map((profile) => profile.id)).toEqual([
+      "fake",
+      "codex_local",
+      "claude_local",
+      "cursor_fixture",
+      "openrouter_fixture",
+    ]);
+    expect(AGENT_PROFILES.find((profile) => profile.id === "codex_local")).toMatchObject({
+      authMode: "subscription",
+      executionLocation: "local",
+      fixtureOnly: false,
+    });
+  });
+});

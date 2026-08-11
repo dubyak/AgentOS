@@ -1,0 +1,146 @@
+import { createHash } from "node:crypto";
+
+import { z } from "zod";
+
+import { CLASSIFICATIONS, classificationSchema, type Classification } from "../core/schema.js";
+
+const semanticVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const sensitiveValue = /(?:\b(?:api[_-]?key|token|secret|password|credential)\b|\b(?:bearer|sk)-|[?&](?:key|token|secret)=)/i;
+
+const identifierSchema = z.string().trim().min(1).refine((value) => !sensitiveValue.test(value), {
+  message: "Persisted profile fields cannot contain sensitive data",
+});
+
+export const agentProfileSchema = z.object({
+  id: identifierSchema,
+  version: z.string().regex(semanticVersion),
+  adapter: identifierSchema,
+  providerFamily: identifierSchema,
+  authMode: z.enum(["none", "subscription", "fixture"]),
+  executionLocation: z.literal("local"),
+  capabilities: z.array(identifierSchema).min(1),
+  classifications: z.array(classificationSchema).min(1),
+  modelId: identifierSchema.optional(),
+  fixtureOnly: z.boolean(),
+}).strict().superRefine((profile, context) => {
+  for (const [key, values] of [
+    ["capabilities", profile.capabilities],
+    ["classifications", profile.classifications],
+  ] as const) {
+    if (new Set(values).size !== values.length) {
+      context.addIssue({
+        code: "custom",
+        message: `Duplicate ${key}`,
+        path: [key],
+      });
+    }
+  }
+  if (["fake", "cursor_fixture", "openrouter_fixture"].includes(profile.adapter) && !profile.fixtureOnly) {
+    context.addIssue({
+      code: "custom",
+      message: "Fixture adapters require fixtureOnly",
+      path: ["fixtureOnly"],
+    });
+  }
+});
+
+export interface AgentProfile {
+  readonly id: string;
+  readonly version: string;
+  readonly adapter: string;
+  readonly providerFamily: string;
+  readonly authMode: "none" | "subscription" | "fixture";
+  readonly executionLocation: "local";
+  readonly capabilities: readonly string[];
+  readonly classifications: readonly Classification[];
+  readonly modelId?: string;
+  readonly fixtureOnly: boolean;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const nested of Object.values(value)) deepFreeze(nested);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export function parseAgentProfile(input: unknown): AgentProfile {
+  return deepFreeze(agentProfileSchema.parse(input)) as AgentProfile;
+}
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, nested]) => [key, canonicalize(nested)]));
+  }
+  return value;
+}
+
+export function canonicalProfileBytes(profile: AgentProfile): string {
+  return JSON.stringify(canonicalize(profile));
+}
+
+export function profileHash(profile: AgentProfile): string {
+  return createHash("sha256").update(canonicalProfileBytes(profile), "utf8").digest("hex");
+}
+
+const allClassifications = [...CLASSIFICATIONS];
+
+export const AGENT_PROFILES: readonly AgentProfile[] = deepFreeze([
+  parseAgentProfile({
+    id: "fake",
+    version: "1.0.0",
+    adapter: "fake",
+    providerFamily: "test",
+    authMode: "none",
+    executionLocation: "local",
+    capabilities: ["testing"],
+    classifications: allClassifications,
+    fixtureOnly: true,
+  }),
+  parseAgentProfile({
+    id: "codex_local",
+    version: "1.0.0",
+    adapter: "codex_cli",
+    providerFamily: "openai",
+    authMode: "subscription",
+    executionLocation: "local",
+    capabilities: ["planning", "synthesis", "coding", "execution"],
+    classifications: allClassifications,
+    fixtureOnly: false,
+  }),
+  parseAgentProfile({
+    id: "claude_local",
+    version: "1.0.0",
+    adapter: "claude_code_cli",
+    providerFamily: "anthropic",
+    authMode: "subscription",
+    executionLocation: "local",
+    capabilities: ["planning", "synthesis", "coding", "execution"],
+    classifications: allClassifications,
+    fixtureOnly: false,
+  }),
+  parseAgentProfile({
+    id: "cursor_fixture",
+    version: "1.0.0",
+    adapter: "cursor_fixture",
+    providerFamily: "cursor",
+    authMode: "fixture",
+    executionLocation: "local",
+    capabilities: ["planning", "coding", "execution"],
+    classifications: allClassifications,
+    fixtureOnly: true,
+  }),
+  parseAgentProfile({
+    id: "openrouter_fixture",
+    version: "1.0.0",
+    adapter: "openrouter_fixture",
+    providerFamily: "openrouter",
+    authMode: "fixture",
+    executionLocation: "local",
+    capabilities: ["planning", "synthesis", "coding", "execution"],
+    classifications: allClassifications,
+    fixtureOnly: true,
+  }),
+]);
