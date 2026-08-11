@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { redactForPersistence } from "../core/redaction.js";
 import type {
   AdapterAvailability,
+  AgentAdapter,
   AgentRequest,
   AgentResult,
-  ProfileAwareAgentAdapter,
 } from "./adapter.js";
 import { runCapabilityProbe, runProcess, type ProcessResult } from "./process.js";
 import { parseAgentResultEnvelope, redactAgentResult } from "./result-contract.js";
@@ -169,7 +169,7 @@ function parseFinalCodexResult(
   }
 }
 
-export class CodexAdapter implements ProfileAwareAgentAdapter {
+export class CodexAdapter implements AgentAdapter {
   readonly id = "codex_cli";
   readonly name = "codex";
   private readonly command: string;

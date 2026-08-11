@@ -1,11 +1,11 @@
 import type {
   AdapterAvailability,
+  AgentAdapter,
   AgentRequest,
   AgentResult,
-  ProfileAwareAgentAdapter,
 } from "./adapter.js";
 
-export class FakeAdapter implements ProfileAwareAgentAdapter {
+export class FakeAdapter implements AgentAdapter {
   readonly id = "fake";
   readonly name = "fake";
   private nextScriptedResult = 0;

@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { redactForPersistence } from "../core/redaction.js";
 import type {
   AdapterAvailability,
+  AgentAdapter,
   AgentRequest,
   AgentResult,
-  ProfileAwareAgentAdapter,
 } from "./adapter.js";
 import { runCapabilityProbe, runProcess, type ProcessResult } from "./process.js";
 import { parseAgentResultEnvelope, redactAgentResult } from "./result-contract.js";
@@ -138,7 +138,7 @@ function parseFinalClaudeResult(
   }
 }
 
-export class ClaudeAdapter implements ProfileAwareAgentAdapter {
+export class ClaudeAdapter implements AgentAdapter {
   readonly id = "claude_code_cli";
   readonly name = "claude";
   private readonly command: string;

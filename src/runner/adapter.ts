@@ -70,12 +70,7 @@ export type AgentResult =
 
 export interface AgentAdapter {
   readonly name: AgentName;
-  readonly id?: string;
-  availability?(): Promise<AdapterAvailability>;
-  start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult>;
-}
-
-export interface ProfileAwareAgentAdapter extends AgentAdapter {
-  readonly id: string;
+  readonly id: AdapterId;
   availability(): Promise<AdapterAvailability>;
+  start(request: AgentRequest, signal: AbortSignal): Promise<AgentResult>;
 }

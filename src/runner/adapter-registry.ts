@@ -1,4 +1,4 @@
-import type { ProfileAwareAgentAdapter } from "./adapter.js";
+import type { AgentAdapter } from "./adapter.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
 import { AGENT_PROFILES, type AgentProfile } from "./profile.js";
@@ -9,9 +9,9 @@ import {
 } from "./profile-registry.js";
 
 export class AdapterRegistry {
-  private readonly adapters: ReadonlyMap<string, ProfileAwareAgentAdapter>;
+  private readonly adapters: ReadonlyMap<string, AgentAdapter>;
 
-  constructor(adapters: readonly ProfileAwareAgentAdapter[]) {
+  constructor(adapters: readonly AgentAdapter[]) {
     const entries = adapters.map((adapter) => [adapter.id, adapter] as const);
     const ids = new Set(entries.map(([id]) => id));
     if (ids.size !== entries.length) {
@@ -21,7 +21,7 @@ export class AdapterRegistry {
     this.adapters = new Map(entries);
   }
 
-  resolve(profile: AgentProfile): ProfileAwareAgentAdapter {
+  resolve(profile: AgentProfile): AgentAdapter {
     const adapter = this.adapters.get(profile.adapter);
     if (!adapter) throw new Error(`Adapter ${profile.adapter} is not registered`);
     return adapter;

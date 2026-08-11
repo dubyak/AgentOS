@@ -25,6 +25,10 @@ const rawBasename = `test-article--${sourceEventId.slice("url:".length, "url:".l
 const sourcePath = `wiki/sources/${rawBasename}`;
 const originalIndex = "# Index\n\nExisting knowledge.\n";
 const updatedIndex = `${originalIndex}\n- [Test article](${sourcePath})\n`;
+const readyFakeAdapter = {
+  id: "fake" as const,
+  async availability() { return { status: "ready" as const }; },
+};
 
 function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
@@ -37,6 +41,7 @@ function writeFile(path: string, content: string): void {
 
 function manifestAdapter(): AgentAdapter {
   return {
+    ...readyFakeAdapter,
     name: "fake",
     async start() {
       return {

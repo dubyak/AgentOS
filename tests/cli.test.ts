@@ -22,6 +22,11 @@ const envelope = {
   payload: { channel: "C123", text: "Draft the launch update" },
 };
 
+const readyFakeAdapter = {
+  id: "fake" as const,
+  async availability() { return { status: "ready" as const }; },
+};
+
 const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
@@ -662,6 +667,7 @@ fi
     let markStarted!: () => void;
     const started = new Promise<void>((resolve) => (markStarted = resolve));
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) =>
         new Promise((resolve) => {

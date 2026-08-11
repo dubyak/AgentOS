@@ -28,7 +28,20 @@ function request(maxOutputBytes?: number): AgentRequest {
   };
 }
 
+async function inspectAdapter(adapter: AgentAdapter) {
+  return { id: adapter.id, availability: await adapter.availability() };
+}
+
 describe("AdapterRegistry", () => {
+  it("exposes identity and availability through the central AgentAdapter contract", async () => {
+    const adapter: AgentAdapter = new CursorFixtureAdapter([]);
+
+    await expect(inspectAdapter(adapter)).resolves.toEqual({
+      id: "cursor_fixture",
+      availability: { status: "ready" },
+    });
+  });
+
   it("reports fake unavailable by default and ready only when explicitly injected", async () => {
     const fakeProfile = profile("fake");
 

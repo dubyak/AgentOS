@@ -1,12 +1,12 @@
 import type {
   AdapterAvailability,
+  AgentAdapter,
   AgentRequest,
   AgentResult,
-  ProfileAwareAgentAdapter,
 } from "./adapter.js";
 import { parseAgentResultEnvelope } from "./result-contract.js";
 
-export class CursorFixtureAdapter implements ProfileAwareAgentAdapter {
+export class CursorFixtureAdapter implements AgentAdapter {
   readonly id = "cursor_fixture";
   readonly name = "cursor_fixture";
   private readonly serializedEnvelopes: readonly string[];

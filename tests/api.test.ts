@@ -21,6 +21,11 @@ const envelope = {
   payload: { channel: "C123", text: "Draft the launch update" },
 };
 
+const readyFakeAdapter = {
+  id: "fake" as const,
+  async availability() { return { status: "ready" as const }; },
+};
+
 const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
@@ -1086,6 +1091,7 @@ describe("local API", () => {
     repository.transition(item.id, "ready");
     let adapterSawAbort = false;
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) =>
         new Promise((resolve) => {

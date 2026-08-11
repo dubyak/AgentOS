@@ -25,6 +25,10 @@ import { decideSideEffect } from "../src/core/side-effect-policy.js";
 import { GENERAL_WORKFLOW_V1, GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
 const cleanups: Array<() => void> = [];
+const readyFakeAdapter = {
+  id: "fake" as const,
+  async availability() { return { status: "ready" as const }; },
+};
 
 afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
@@ -122,7 +126,9 @@ function useLegacyGeneralWorkflow(
 }
 
 class StubAdapter implements AgentAdapter {
+  readonly id = readyFakeAdapter.id;
   readonly name = "fake";
+  readonly availability = readyFakeAdapter.availability;
   calls = 0;
 
   constructor(private readonly results: AgentResult[]) {}
@@ -559,6 +565,7 @@ describe("Worker", () => {
     const item = enqueue(repo);
     let request: Parameters<AgentAdapter["start"]>[0] | undefined;
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       async start(actualRequest) {
         request = actualRequest;
@@ -914,6 +921,7 @@ describe("Worker", () => {
       started = resolve;
     });
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) => new Promise((resolve) => {
         started();
@@ -1123,6 +1131,7 @@ describe("Worker", () => {
     const item = enqueue(repo);
     let release!: (result: AgentResult) => void;
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) =>
         new Promise((resolve) => {
@@ -1177,6 +1186,7 @@ describe("Worker", () => {
     const item = enqueue(repo);
     let adapterSawAbort = false;
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) =>
         new Promise((resolve) => {
@@ -1220,6 +1230,7 @@ describe("Worker", () => {
     const { repo, directory } = createStore();
     const item = enqueue(repo);
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) => new Promise((resolve) => {
         signal.addEventListener(
@@ -1279,6 +1290,7 @@ describe("Worker", () => {
     const { repo, directory } = createStore();
     const item = enqueue(repo);
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       async start(request) {
         request.onProcessStarted({
@@ -1514,6 +1526,7 @@ describe("Worker", () => {
     let adapterCalls = 0;
     const worker = new Worker(repo, {
       adapters: [{
+        ...readyFakeAdapter,
         name: "fake",
         async start() {
           adapterCalls += 1;
@@ -1544,6 +1557,7 @@ describe("Worker", () => {
     let adapterCalls = 0;
     const worker = new Worker(repo, {
       adapters: [{
+        ...readyFakeAdapter,
         name: "fake",
         async start() {
           adapterCalls += 1;
@@ -1637,6 +1651,7 @@ describe("Worker", () => {
     let adapterCalls = 0;
     const worker = new Worker(repo, {
       adapters: [{
+        ...readyFakeAdapter,
         name: "fake",
         async start() {
           adapterCalls += 1;
@@ -1949,6 +1964,7 @@ describe("Worker", () => {
     });
     const worker = new Worker(repo, {
       adapters: [{
+        ...readyFakeAdapter,
         name: "fake",
         async start() {
           expect(() => process.kill(-processHandle.pid, 0)).toThrow();
@@ -2042,6 +2058,7 @@ describe("Worker", () => {
     let adapterCalls = 0;
     const worker = new Worker(repo, {
       adapters: [{
+        ...readyFakeAdapter,
         name: "fake",
         async start() {
           adapterCalls += 1;
@@ -2106,6 +2123,7 @@ describe("Worker", () => {
       repo.heartbeat = originalHeartbeat;
     });
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) => new Promise((resolve) => {
         signal.addEventListener(
@@ -2157,6 +2175,7 @@ describe("Worker", () => {
     const repo = createRepository();
     const item = enqueue(repo);
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) =>
         new Promise((resolve) => {
@@ -2236,6 +2255,7 @@ describe("Worker", () => {
     const item = enqueue(repo);
     let calls = 0;
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       async start() {
         calls += 1;

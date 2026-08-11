@@ -1,12 +1,12 @@
 import type {
   AdapterAvailability,
+  AgentAdapter,
   AgentRequest,
   AgentResult,
-  ProfileAwareAgentAdapter,
 } from "./adapter.js";
 import { parseAgentResultEnvelope } from "./result-contract.js";
 
-export class OpenRouterFixtureAdapter implements ProfileAwareAgentAdapter {
+export class OpenRouterFixtureAdapter implements AgentAdapter {
   readonly id = "openrouter_fixture";
   readonly name = "openrouter_fixture";
   private readonly serializedEnvelopes: readonly string[];

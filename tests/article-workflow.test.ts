@@ -31,6 +31,10 @@ const SOURCE_PATH = `wiki/sources/${RAW_BASENAME}`;
 const ORIGINAL_INDEX = "# Index\n\nExisting entries.\n";
 const UPDATED_INDEX = `# Index\n\n- [Article](${SOURCE_PATH})\n`;
 const SOURCE_CONTENT = `# Article\n\nRaw: \`../../raw/${RAW_BASENAME}\`\n`;
+const readyFakeAdapter = {
+  id: "fake" as const,
+  async availability() { return { status: "ready" as const }; },
+};
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -136,7 +140,9 @@ class StubAdapter extends FakeAdapter {
 }
 
 class SerializedEnvelopeAdapter implements AgentAdapter {
+  readonly id = readyFakeAdapter.id;
   readonly name = "fake";
+  readonly availability = readyFakeAdapter.availability;
   calls = 0;
   requests: Parameters<AgentAdapter["start"]>[0][] = [];
 
@@ -859,6 +865,7 @@ describe("article workflow orchestration", () => {
   it("does not record a missing snapshot when snapshot creation fails after commit", async () => {
     const fixture = createFixture();
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       async start(request) {
         mkdirSync(join(request.cwd, "published", SOURCE_PATH), { recursive: true });
@@ -908,6 +915,7 @@ describe("article workflow orchestration", () => {
     let started!: () => void;
     const adapterStarted = new Promise<void>((resolve) => { started = resolve; });
     const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
       name: "fake",
       start: (_request, signal) => new Promise((resolve) => {
         started();
