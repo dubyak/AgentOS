@@ -6,7 +6,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../src/db/database.js";
-import { AgentRepository, type ClaimedRun } from "../src/db/repository.js";
+import {
+  AgentRepository,
+  type AgentInvocationRecord,
+  type ClaimedRun,
+} from "../src/db/repository.js";
+import type { ResolvedAgentProfile } from "../src/runner/profile-registry.js";
 import { executeGeneralStages } from "../src/runner/stage-executor.js";
 import { GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
@@ -98,6 +103,36 @@ function useLegacyGeneralStages(
 }
 
 describe("executeGeneralStages", () => {
+  it("starts the executor invocation after the execute stage becomes active", async () => {
+    const { repository, claim } = createClaim();
+    const profile = { profile: { id: "executor" }, profileHash: "hash" } as ResolvedAgentProfile;
+    const invocation = { id: "invocation" } as AgentInvocationRecord;
+    const calls: string[] = [];
+
+    await executeGeneralStages(repository, claim, {
+      prepare: () => {},
+      startInvocation: async (spec) => {
+        expect(repository.listRunStages(claim.run.id)
+          .find(({ stageKey }) => stageKey === "execute")?.status).toBe("running");
+        expect(spec).toEqual({
+          stageKey: "execute",
+          role: "executor",
+          requiredCapabilities: ["execution"],
+        });
+        calls.push("start");
+        return { profile, invocation };
+      },
+      execute: async (receivedProfile, receivedInvocation) => {
+        calls.push("launch");
+        expect(receivedProfile).toBe(profile);
+        expect(receivedInvocation).toBe(invocation);
+        return { status: "completed", artifacts: [], output: "draft", exitCode: 0 };
+      },
+    });
+
+    expect(calls).toEqual(["start", "launch"]);
+  });
+
   it("runs prepare before starting execute", async () => {
     const { repository, claim } = createClaim();
     const calls: string[] = [];

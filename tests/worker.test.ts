@@ -17,6 +17,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
+import { AdapterRegistry } from "../src/runner/adapter-registry.js";
+import { ProfileRegistry } from "../src/runner/profile-registry.js";
 import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.js";
 import { Worker } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
@@ -172,6 +174,151 @@ function completedPlanningResult(plan: string): AgentResult {
 }
 
 describe("Worker", () => {
+  it("routes planner and executor through different capability-matched profiles", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-profile-routing-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    const profiles = new ProfileRegistry([
+      {
+        id: "planner_local", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "planner-provider", authMode: "subscription", executionLocation: "local",
+        capabilities: ["planning"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "executor_local", version: "1.0.0", adapter: "claude_code_cli",
+        providerFamily: "executor-provider", authMode: "subscription", executionLocation: "local",
+        capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+      },
+    ]);
+    const launches: string[] = [];
+    const adapters: AgentAdapter[] = [
+      {
+        id: "codex_cli", name: "codex", availability: async () => ({ status: "ready" }),
+        start: async () => {
+          expect(repo.listAgentInvocations(item.id).at(-1)).toMatchObject({
+            role: "planner", status: "running",
+          });
+          launches.push("planner");
+          return completedPlanningResult("# Routed plan");
+        },
+      },
+      {
+        id: "claude_code_cli", name: "claude", availability: async () => ({ status: "ready" }),
+        start: async () => {
+          expect(repo.listAgentInvocations(item.id).at(-1)).toMatchObject({
+            role: "executor", status: "running",
+          });
+          launches.push("executor");
+          return { status: "completed", output: "routed", artifacts: [] };
+        },
+      },
+    ];
+    const repo = new AgentRepository(database, { profileRegistry: profiles });
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const item = repo.ingest({
+      source: "test", source_event_id: crypto.randomUUID(), title: "Route roles",
+      workflow: "general", mode: "plan", yolo: false, classification: "internal",
+      payload: { prompt: "Route roles" },
+    });
+    repo.transition(item.id, "ready");
+    const worker = new Worker(repo, {
+      profileRegistry: profiles,
+      profiles: profiles.profiles,
+      adapterRegistry: new AdapterRegistry(adapters),
+      runtimeDirectory: directory,
+    });
+
+    await worker.tick();
+    const review = repo.listReviews(item.id)[0]!;
+    repo.approvePlanReview(review.id, review.payloadHash);
+    await worker.tick();
+
+    expect(launches).toEqual(["planner", "executor"]);
+    expect(repo.listAgentInvocations(item.id).map(({ role, profileId, resultStatus }) => ({
+      role, profileId, resultStatus,
+    }))).toEqual([
+      { role: "planner", profileId: "planner_local", resultStatus: "completed" },
+      { role: "executor", profileId: "executor_local", resultStatus: "completed" },
+    ]);
+  });
+
+  it("blocks an unavailable explicit profile before launch and records the selection failure", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-profile-unavailable-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    const profiles = new ProfileRegistry([{
+      id: "codex_local", version: "1.0.0", adapter: "codex_cli",
+      providerFamily: "openai", authMode: "subscription", executionLocation: "local",
+      capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+    }]);
+    let launches = 0;
+    const adapter: AgentAdapter = {
+      id: "codex_cli", name: "codex",
+      availability: async () => ({ status: "unavailable", reason: "not signed in" }),
+      start: async () => {
+        launches += 1;
+        return { status: "completed", output: "must not launch", artifacts: [] };
+      },
+    };
+    const repo = new AgentRepository(database, { profileRegistry: profiles });
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const item = repo.ingest({
+      source: "test", source_event_id: crypto.randomUUID(), title: "Strict preference",
+      workflow: "general", mode: "direct", classification: "internal",
+      requested_engine: "codex", payload: {},
+    });
+    repo.transition(item.id, "ready");
+
+    await new Worker(repo, {
+      profileRegistry: profiles,
+      profiles: profiles.profiles,
+      adapterRegistry: new AdapterRegistry([adapter]),
+      runtimeDirectory: directory,
+    }).tick();
+
+    expect(launches).toBe(0);
+    expect(repo.getWorkItem(item.id)?.state).toBe("blocked");
+    expect(repo.listAgentInvocations(item.id)).toEqual([]);
+    expect(repo.events(item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "agent.profile_selection_failed",
+        data: {
+          stage_key: "execute",
+          role: "executor",
+          code: "requested_engine_unavailable",
+          requested_engine: "codex",
+        },
+      }),
+    ]));
+  });
+
+  it("settles a malformed adapter result as a failed invocation", async () => {
+    const repo = createRepository();
+    const item = enqueue(repo);
+    const adapter: AgentAdapter = {
+      ...readyFakeAdapter,
+      name: "fake",
+      async start() {
+        return {} as AgentResult;
+      },
+    };
+
+    await new Worker(repo, { adapters: [adapter] }).tick();
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listAgentInvocations(item.id)).toEqual([
+      expect.objectContaining({
+        status: "finished",
+        resultStatus: "failed",
+        errorSummary: "Agent adapter returned a malformed result",
+      }),
+    ]);
+  });
+
   it("claims a ready item and persists a redacted reviewable result", async () => {
     const repo = createRepository();
     const item = enqueue(repo);
@@ -240,6 +387,12 @@ describe("Worker", () => {
     expect(planReview.action).toBe("agent.plan");
     expect(repo.listArtifacts(item.id)).toHaveLength(1);
     expect(adapter.prompts).toHaveLength(1);
+    expect(repo.listAgentInvocations(item.id)).toEqual([
+      expect.objectContaining({
+        stageKey: "plan", role: "planner", sequence: 1,
+        status: "finished", resultStatus: "completed",
+      }),
+    ]);
     const waitingRestart = new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
     expect(await waitingRestart.tick()).toBe(false);
     expect(adapter.prompts).toHaveLength(1);
@@ -268,6 +421,12 @@ describe("Worker", () => {
     ]);
     expect(adapter.prompts).toHaveLength(2);
     expect(adapter.prompts[1]).toContain("## Approved plan\n# Approved worker plan");
+    expect(repo.listAgentInvocations(item.id).map(({ stageKey, role, sequence, resultStatus }) => ({
+      stageKey, role, sequence, resultStatus,
+    }))).toEqual([
+      { stageKey: "plan", role: "planner", sequence: 1, resultStatus: "completed" },
+      { stageKey: "execute", role: "executor", sequence: 1, resultStatus: "completed" },
+    ]);
   });
 
   it("uses YOLO for direct execution without bypassing a protected-action review", async () => {
@@ -650,6 +809,12 @@ describe("Worker", () => {
     expect(repository.listReviews(item.id)).toEqual([]);
     expect(repository.listArtifacts(item.id)).toEqual([]);
     expect(repository.events(item.id).map((event) => event.type)).not.toContain("run.finished");
+    expect(repository.listAgentInvocations(item.id)).toEqual([
+      expect.objectContaining({
+        stageKey: "execute", role: "executor", sequence: 1,
+        status: "finished", resultStatus: "needs_input",
+      }),
+    ]);
     expect(repository.listRunStages(parkedRun.id).map(({ stageKey, status, attemptCount }) => ({
       stageKey,
       status,
@@ -709,6 +874,12 @@ describe("Worker", () => {
     expect(adapter.prompts[1]).toContain("### Clarification 1");
     expect(adapter.prompts[1]).toContain("Response: AgentOS");
     expect(adapter.prompts[1]).toContain("Continue the interrupted execution stage.");
+    expect(repository.listAgentInvocations(item.id).map(({ sequence, resultStatus }) => ({
+      sequence, resultStatus,
+    }))).toEqual([
+      { sequence: 1, resultStatus: "needs_input" },
+      { sequence: 2, resultStatus: "completed" },
+    ]);
   });
 
   it("claims a responded continuation before unrelated ready work", async () => {
@@ -2247,6 +2418,10 @@ describe("Worker", () => {
     expect(visible).not.toContain("opaque-worker-secret");
     expect(visible).toContain("malformed");
     expect(visible).toContain("[REDACTED]");
+    expect(JSON.stringify(database.prepare("SELECT * FROM agent_invocations").all()))
+      .not.toContain("opaque-worker-secret");
+    expect(JSON.stringify(database.prepare("SELECT data_json FROM events").all()))
+      .not.toContain("opaque-worker-secret");
     expect(repo.getWorkItem(item.id)?.state).toBe("failed");
   });
 

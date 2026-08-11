@@ -25,14 +25,23 @@ import {
   AgentRepository,
   RunAttemptNotActiveError,
   type ClaimedRun,
+  type AgentInvocationRecord,
   type FinishRunInput,
   type ProcessRecoveryOutcome,
 } from "../db/repository.js";
 import type { AgentAdapter, AgentRequest, AgentResult, ProcessIdentity } from "./adapter.js";
+import { AdapterRegistry, defaultAdapterRegistry } from "./adapter-registry.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
 import { buildInvocationContext } from "./context-pack.js";
 import { FakeAdapter } from "./fake-adapter.js";
+import type { AgentProfile } from "./profile.js";
+import {
+  defaultProfileRegistry,
+  ProfileRegistry,
+  ProfileSelectionError,
+  type ResolvedAgentProfile,
+} from "./profile-registry.js";
 import { terminateOwnedProcessGroup } from "./process.js";
 import {
   executePlanningStages,
@@ -47,6 +56,9 @@ import {
 
 export interface WorkerOptions {
   adapters?: readonly AgentAdapter[];
+  adapterRegistry?: AdapterRegistry;
+  profileRegistry?: ProfileRegistry;
+  profiles?: readonly AgentProfile[];
   pollMs?: number;
   heartbeatMs?: number;
   leaseMs?: number;
@@ -165,13 +177,43 @@ function articleFinishInput(
 }
 
 function failedAgentResult(error: unknown, transient: boolean): AgentResult {
-  const unsupported = error instanceof UnsupportedAdapterError;
+  const unsupported = error instanceof UnsupportedAdapterError || error instanceof ProfileSelectionError;
   return {
     status: unsupported ? "unsupported" : "failed",
     output: "",
     error: error instanceof Error ? error.message : String(error),
     transient: !unsupported && transient,
   };
+}
+
+function normalizedAgentResult(value: unknown): AgentResult {
+  if (value === null || typeof value !== "object") {
+    return failedAgentResult("Agent adapter returned a malformed result", false);
+  }
+  const candidate = value as Partial<AgentResult> & Record<string, unknown>;
+  const valid = candidate.status === "completed"
+    ? typeof candidate.output === "string" && Array.isArray(candidate.artifacts)
+    : candidate.status === "needs_input"
+      ? Array.isArray(candidate.questions)
+        && typeof candidate.reason === "string"
+        && Array.isArray(candidate.suggestedAssumptions)
+      : candidate.status === "failed"
+        ? typeof candidate.output === "string"
+          && typeof candidate.error === "string"
+          && typeof candidate.transient === "boolean"
+        : (candidate.status === "cancelled"
+          || candidate.status === "timed_out"
+          || candidate.status === "unsupported")
+          && typeof candidate.output === "string";
+  return valid
+    ? candidate as AgentResult
+    : failedAgentResult("Agent adapter returned a malformed result", false);
+}
+
+function invocationErrorSummary(result: AgentResult): string | undefined {
+  const error = "error" in result ? result.error : undefined;
+  const diagnostics = "diagnostics" in result ? result.diagnostics?.join("\n") : undefined;
+  return [error, diagnostics].filter(Boolean).join("\n") || undefined;
 }
 
 function createRunDirectory(runtimeDirectory: string, runId: string): {
@@ -315,6 +357,10 @@ function withoutOutcome(value: unknown): unknown {
 
 export class Worker {
   private readonly adapters: Map<string, AgentAdapter>;
+  private readonly adapterRegistry: AdapterRegistry;
+  private readonly profileRegistry: ProfileRegistry;
+  private readonly profiles: readonly AgentProfile[];
+  private readonly compatibilityAdapterInjection: boolean;
   private readonly pollMs: number;
   private readonly heartbeatMs: number;
   private readonly leaseMs: number;
@@ -335,6 +381,15 @@ export class Worker {
     options: WorkerOptions = {},
   ) {
     this.adapters = new Map((options.adapters ?? []).map((adapter) => [adapter.name, adapter]));
+    this.adapterRegistry = options.adapterRegistry
+      ?? (options.adapters === undefined ? defaultAdapterRegistry : new AdapterRegistry(options.adapters));
+    this.profileRegistry = options.profileRegistry
+      ?? (options.profiles === undefined ? defaultProfileRegistry : new ProfileRegistry(options.profiles));
+    this.profiles = options.profiles ?? this.profileRegistry.profiles;
+    this.compatibilityAdapterInjection = options.adapters !== undefined
+      && options.adapterRegistry === undefined
+      && options.profileRegistry === undefined
+      && options.profiles === undefined;
     this.pollMs = options.pollMs ?? DEFAULT_POLL_MS;
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
@@ -354,6 +409,68 @@ export class Worker {
     }
     mkdirSync(join(this.runtimeDirectory, "runs"), { recursive: true, mode: 0o700 });
     chmodSync(join(this.runtimeDirectory, "runs"), 0o700);
+  }
+
+  private compatibilityCapabilities(
+    claim: ClaimedRun,
+    requiredCapabilities: readonly string[],
+  ): readonly string[] {
+    if (!this.compatibilityAdapterInjection) return requiredCapabilities;
+    const requestedProfileId = ({
+      fake: "fake",
+      codex: "codex_local",
+      claude: "claude_local",
+    } as const)[claim.workItem.requested_engine as "fake" | "codex" | "claude"];
+    const requested = this.profileRegistry.profiles.find(({ id }) => id === requestedProfileId);
+    if (requested !== undefined) return requested.capabilities;
+    if (this.adapters.size === 1) {
+      const adapter = [...this.adapters.values()][0]!;
+      const profile = this.profileRegistry.profiles.find(({ adapter: id }) => id === adapter.id);
+      if (profile !== undefined) return profile.capabilities;
+    }
+    return requiredCapabilities;
+  }
+
+  private async startInvocation(
+    claim: ClaimedRun,
+    spec: { readonly stageKey: string; readonly role: string; readonly requiredCapabilities: readonly string[] },
+  ): Promise<{ profile: ResolvedAgentProfile; invocation: AgentInvocationRecord }> {
+    const requiredCapabilities = this.compatibilityCapabilities(claim, spec.requiredCapabilities);
+    const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
+    try {
+      const profile = this.profileRegistry.resolve({
+        role: spec.role,
+        requiredCapabilities,
+        classification: claim.workItem.classification ?? "internal",
+        requestedEngine: claim.workItem.requested_engine,
+      }, availability);
+      const invocation = this.repository.startAgentInvocation(
+        claim.run.id,
+        claim.run.attemptToken,
+        {
+          workItemId: claim.workItem.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: profile,
+        },
+      );
+      return { profile, invocation };
+    } catch (error) {
+      if (error instanceof ProfileSelectionError) {
+        this.repository.recordRunEvent(
+          claim.run.id,
+          claim.run.attemptToken,
+          "agent.profile_selection_failed",
+          {
+            stage_key: spec.stageKey,
+            role: spec.role,
+            code: error.code,
+            requested_engine: claim.workItem.requested_engine ?? null,
+          },
+        );
+      }
+      throw error;
+    }
   }
 
   start(): void {
@@ -394,15 +511,19 @@ export class Worker {
       this.repository.cancelPendingReview(pendingReview.id, pendingReview.payloadHash);
       return true;
     }
-    if (!this.repository.requestCancellation(workItemId)) return false;
     const operation = this.activeTick;
     if (
-      !operation ||
-      this.activeWorkItemId !== workItemId ||
-      this.activeController === undefined
+      operation
+      && this.activeWorkItemId === workItemId
+      && this.activeController !== undefined
     ) {
-      return true;
+      for (let turn = 0; turn < 20; turn += 1) {
+        if (this.repository.listAgentInvocations(workItemId).some(({ status }) => status === "running")) break;
+        await Promise.resolve();
+      }
     }
+    if (!this.repository.requestCancellation(workItemId)) return false;
+    if (!operation || this.activeWorkItemId !== workItemId || this.activeController === undefined) return true;
     this.activeController.abort();
     await operation;
     return true;
@@ -513,6 +634,13 @@ export class Worker {
         }
       }
       try {
+        this.repository.recoverOpenAgentInvocation(
+          claimedRun.id,
+          recoveryClaim.recoveryToken,
+          claimedRun.status === "cancelling"
+            ? { status: "cancelled", errorSummary: "Cancellation requested" }
+            : { status: "failed", errorSummary: "Agent invocation interrupted before recovery" },
+        );
         let inputContinuation = false;
         try {
           inputContinuation = this.repository.listHumanGates(claimedRun.workItemId)
@@ -849,19 +977,67 @@ export class Worker {
               const adapter = this.adapters.get(claim.run.engine) ?? getAdapter(claim.run.engine);
               return adapter.start(request, controller.signal);
             };
-            if (versionedPolicyWorkflow) {
-              const invoke = async (prompt: string): Promise<AgentResult> => {
-                try {
-                  return await startAdapter(prompt);
-                } catch (error) {
-                  return failedAgentResult(error, true);
-                }
+            const startProfileAdapter = async (
+              prompt: string,
+              profile: ResolvedAgentProfile | undefined,
+              invocation: AgentInvocationRecord | undefined,
+            ): Promise<AgentResult> => {
+              if (profile === undefined || invocation === undefined) {
+                throw new Error("Recorded agent invocation is required before adapter launch");
+              }
+              const request: AgentRequest = {
+                prompt,
+                cwd: runDirectory,
+                homeDirectory,
+                onProcessStarted: (identity) => {
+                  this.repository.recordProcessIdentity(
+                    claim.run.id,
+                    claim.run.attemptToken,
+                    identity,
+                  );
+                },
+                onProcessFinished: (identity) => {
+                  this.repository.clearProcessIdentity(
+                    claim.run.id,
+                    claim.run.attemptToken,
+                    identity,
+                  );
+                },
+                timeoutMs: this.timeoutMs,
+                maxOutputBytes: this.maxOutputBytes,
               };
+              let invocationResult: AgentResult;
+              try {
+                const adapter = this.adapterRegistry.resolve(profile.profile);
+                if (controller.signal.aborted) {
+                  const cancelledController = new AbortController();
+                  const pending = adapter.start(request, cancelledController.signal);
+                  cancelledController.abort();
+                  invocationResult = normalizedAgentResult(await pending);
+                } else {
+                  invocationResult = normalizedAgentResult(await adapter.start(request, controller.signal));
+                }
+              } catch (error) {
+                invocationResult = failedAgentResult(error, true);
+              }
+              this.repository.finishAgentInvocation(
+                invocation.id,
+                claim.run.id,
+                claim.run.attemptToken,
+                {
+                  status: invocationResult.status,
+                  errorSummary: invocationErrorSummary(invocationResult),
+                },
+              );
+              return invocationResult;
+            };
+            if (versionedPolicyWorkflow) {
               const outcome = await executePlanningStages(this.repository, claim, {
                 runDirectory,
                 prepare: () => {},
-                plan: invoke,
-                execute: invoke,
+                startInvocation: (spec) => this.startInvocation(claim, spec),
+                plan: startProfileAdapter,
+                execute: startProfileAdapter,
               }, options.continuationGateId === undefined
                 ? undefined
                 : { inputGateId: options.continuationGateId });
@@ -873,13 +1049,12 @@ export class Worker {
             } else if (versionedStagedWorkflow) {
               result = await executeGeneralStages(this.repository, claim, {
                 prepare: () => { void invocationPrompt; },
-                execute: async () => {
-                  try {
-                    return await startAdapter(invocationPrompt!);
-                  } catch (error) {
-                    return failedAgentResult(error, true);
-                  }
-                },
+                startInvocation: (spec) => this.startInvocation(claim, spec),
+                execute: (profile, invocation) => startProfileAdapter(
+                  invocationPrompt!,
+                  profile,
+                  invocation,
+                ),
               }, options.continuationGateId);
             } else {
               result = await startAdapter(prepared?.prompt ?? invocationPrompt!);

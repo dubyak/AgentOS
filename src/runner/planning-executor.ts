@@ -12,11 +12,13 @@ import {
   readVerifiedPlanFile,
   RunAttemptNotActiveError,
   type AgentRepository,
+  type AgentInvocationRecord,
   type ArtifactRecord,
   type ClaimedRun,
 } from "../db/repository.js";
 import type { WorkItem } from "../core/schema.js";
 import type { AgentResult } from "./adapter.js";
+import { ProfileSelectionError, type ResolvedAgentProfile } from "./profile-registry.js";
 import { buildInvocationContext } from "./context-pack.js";
 import {
   buildExecutionPrompt,
@@ -26,12 +28,22 @@ import {
   type PriorPlan,
 } from "./planning.js";
 import { executeGeneralStages } from "./stage-executor.js";
+import type { AgentInvocationSpec, StartedAgentInvocation } from "./stage-executor.js";
 
 export interface PlanningStageHandlers {
   readonly runDirectory: string;
   prepare(): void | Promise<void>;
-  plan(prompt: string): Promise<AgentResult>;
-  execute(prompt: string): Promise<AgentResult>;
+  startInvocation?(spec: AgentInvocationSpec): Promise<StartedAgentInvocation>;
+  plan(
+    prompt: string,
+    profile: ResolvedAgentProfile | undefined,
+    invocation: AgentInvocationRecord | undefined,
+  ): Promise<AgentResult>;
+  execute(
+    prompt: string,
+    profile: ResolvedAgentProfile | undefined,
+    invocation: AgentInvocationRecord | undefined,
+  ): Promise<AgentResult>;
 }
 
 export interface PlanningContinuation {
@@ -399,10 +411,19 @@ export async function executePlanningStages(
 ): Promise<PlanningStageOutcome> {
   frozenPolicy(claim);
   if (claim.run.resolvedMode === "direct") {
+    const policy = frozenPolicy(claim);
     const result = await executeGeneralStages(repository, claim, {
       prepare: handlers.prepare,
-      execute: () => handlers.execute(directPrompt(repository, claim, continuation)),
-    }, continuation?.inputGateId);
+      startInvocation: handlers.startInvocation,
+      execute: (profile, invocation) => handlers.execute(
+        directPrompt(repository, claim, continuation),
+        profile,
+        invocation,
+      ),
+    }, continuation?.inputGateId, {
+      role: "executor",
+      requiredCapabilities: policy.policy.roles.executor.selectors.map(({ capability }) => capability),
+    });
     return { kind: "result", result };
   }
 
@@ -421,12 +442,19 @@ export async function executePlanningStages(
     if (mode === "plan_only") throw new Error("Plan-only run cannot execute");
     const result = await executeGeneralStages(repository, claim, {
       prepare: handlers.prepare,
-      execute: () => handlers.execute(
+      startInvocation: handlers.startInvocation,
+      execute: (profile, invocation) => handlers.execute(
         planReview.status === "skipped"
           ? directPrompt(repository, claim, continuation)
           : plannedExecutionPrompt(repository, claim, handlers, continuation),
+        profile,
+        invocation,
       ),
-    }, continuation?.inputGateId);
+    }, continuation?.inputGateId, {
+      role: "executor",
+      requiredCapabilities: frozenPolicy(claim).policy.roles.executor.selectors
+        .map(({ capability }) => capability),
+    });
     return { kind: "result", result };
   }
   if (
@@ -443,13 +471,20 @@ export async function executePlanningStages(
   const policy = frozenPolicy(claim);
   let plannerResult: AgentResult;
   try {
-    plannerResult = await handlers.plan(buildPlanningPrompt({
+    const prompt = buildPlanningPrompt({
       workItem: safeWorkItem(repository, claim.workItem),
       mode: invocationMode,
       role: role(policy.policy.planning.selectors),
       priorPlans: history,
-    }));
+    });
+    const started = await handlers.startInvocation?.({
+      stageKey: "plan",
+      role: invocationMode === "agent_selected" ? "selector" : "planner",
+      requiredCapabilities: policy.policy.planning.selectors.map(({ capability }) => capability),
+    });
+    plannerResult = await handlers.plan(prompt, started?.profile, started?.invocation);
   } catch (error) {
+    if (error instanceof ProfileSelectionError || error instanceof RunAttemptNotActiveError) throw error;
     plannerResult = failedResult(repository, error);
   }
   if (plannerResult.status !== "completed") {
@@ -484,7 +519,15 @@ export async function executePlanningStages(
     repository.resolveAgentSelectedDirect(claim.run.id, claim.run.attemptToken);
     const result = await executeGeneralStages(repository, claim, {
       prepare: handlers.prepare,
-      execute: () => handlers.execute(directPrompt(repository, claim, continuation)),
+      startInvocation: handlers.startInvocation,
+      execute: (profile, invocation) => handlers.execute(
+        directPrompt(repository, claim, continuation),
+        profile,
+        invocation,
+      ),
+    }, undefined, {
+      role: "executor",
+      requiredCapabilities: policy.policy.roles.executor.selectors.map(({ capability }) => capability),
     });
     return { kind: "result", result };
   }

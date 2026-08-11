@@ -1,10 +1,31 @@
-import type { AgentRepository, ClaimedRun, RunStageRecord } from "../db/repository.js";
+import type {
+  AgentInvocationRecord,
+  AgentRepository,
+  ClaimedRun,
+  RunStageRecord,
+} from "../db/repository.js";
 import type { WorkflowDefinition } from "../workflows/definition.js";
 import type { AgentResult } from "./adapter.js";
+import type { ResolvedAgentProfile } from "./profile-registry.js";
+
+export interface AgentInvocationSpec {
+  readonly stageKey: string;
+  readonly role: string;
+  readonly requiredCapabilities: readonly string[];
+}
+
+export interface StartedAgentInvocation {
+  readonly profile: ResolvedAgentProfile;
+  readonly invocation: AgentInvocationRecord;
+}
 
 export interface GeneralStageHandlers {
   prepare(): void | Promise<void>;
-  execute(): Promise<AgentResult>;
+  startInvocation?(spec: AgentInvocationSpec): Promise<StartedAgentInvocation>;
+  execute(
+    profile: ResolvedAgentProfile | undefined,
+    invocation: AgentInvocationRecord | undefined,
+  ): Promise<AgentResult>;
 }
 
 function validateGeneralStages(
@@ -63,6 +84,7 @@ export async function executeGeneralStages(
   claim: ClaimedRun,
   handlers: GeneralStageHandlers,
   continuationGateId?: string,
+  invocationSpec?: Omit<AgentInvocationSpec, "stageKey">,
 ): Promise<AgentResult> {
   const definition = repository.getRunWorkflowDefinition(claim.run.id);
   const stages = repository.listRunStages(claim.run.id);
@@ -117,5 +139,12 @@ export async function executeGeneralStages(
       "running",
     );
   }
-  return handlers.execute();
+  const started = await handlers.startInvocation?.({
+    stageKey: execute.stageKey,
+    role: invocationSpec?.role ?? "executor",
+    requiredCapabilities: invocationSpec?.requiredCapabilities
+      ?? definition.policy?.roles.executor.selectors.map(({ capability }) => capability)
+      ?? ["execution"],
+  });
+  return handlers.execute(started?.profile, started?.invocation);
 }

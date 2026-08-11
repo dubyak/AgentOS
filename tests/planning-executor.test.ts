@@ -87,6 +87,28 @@ async function parkPlan(
 }
 
 describe("executePlanningStages", () => {
+  it("uses selector, planner, and executor role provenance from frozen capabilities", async () => {
+    for (const mode of ["agent_selected", "plan"] as const) {
+      const { repository, claim, runDirectory } = createClaim(mode);
+      const roles: string[] = [];
+      const outcome = await executePlanningStages(repository, claim, handlers(runDirectory, {
+        startInvocation: async (spec) => {
+          roles.push(`${spec.role}:${spec.requiredCapabilities.join(",")}`);
+          return { profile: {} as never, invocation: {} as never };
+        },
+        plan: async () => completed(mode === "agent_selected"
+          ? '{"decision":"direct"}'
+          : '{"decision":"plan","plan":"# Plan"}'),
+      }));
+
+      expect(roles[0]).toBe(mode === "agent_selected" ? "selector:planning" : "planner:planning");
+      if (mode === "agent_selected") {
+        expect(outcome.kind).toBe("result");
+        expect(roles[1]).toBe("executor:execution");
+      }
+    }
+  });
+
   it("preserves direct execution without invoking a planner", async () => {
     const { repository, claim, runDirectory } = createClaim("direct");
     const calls: string[] = [];
