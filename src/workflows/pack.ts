@@ -243,7 +243,7 @@ const presentationPackContract = workflowPackSchema.parse({
   outputReview: "required",
   resultArtifactKind: "presentation.deck_spec",
   rolePrompts: {
-    planner: `Plan only a structured presentation deck specification. Do not create slides or invoke Figma, Google Slides, PowerPoint, browser, or network capabilities. The completed output must use exactly ${PRESENTATION_RESULT_SHAPE}.`,
+    planner: "Plan a structured presentation deck specification in the markdown plan. Use the required planning result envelope. Do not create slides or invoke Figma, Google Slides, PowerPoint, browser, or network capabilities.",
     executor: `Produce only a structured presentation deck specification. Do not create slides or invoke Figma, Google Slides, PowerPoint, browser, or network capabilities. The completed output must use exactly ${PRESENTATION_RESULT_SHAPE}.`,
     direct: `Produce only a structured presentation deck specification. Do not create slides or invoke Figma, Google Slides, PowerPoint, browser, or network capabilities. The completed output must use exactly ${PRESENTATION_RESULT_SHAPE}.`,
   },

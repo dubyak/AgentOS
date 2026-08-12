@@ -410,7 +410,15 @@ describe("Presentation workflow pack", () => {
       approvedPlan: "# Approved deck narrative",
       workflowPack: PRESENTATION_WORKFLOW_PACK,
     });
+    const plannerPrompt = buildPlanningPrompt({
+      workItem: presentationWorkItem(),
+      mode: "plan",
+      role: "planner",
+      workflowPack: PRESENTATION_WORKFLOW_PACK,
+    });
     expect(prompt).toContain(PRESENTATION_RESULT_SHAPE);
+    expect(plannerPrompt).toContain('{\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}');
+    expect(plannerPrompt).not.toContain(PRESENTATION_RESULT_SHAPE);
     expect(parseWorkflowPackResult(PRESENTATION_WORKFLOW_PACK, JSON.stringify(fixturePresentationResult)))
       .toMatchObject({ title: "Launch Strategy" });
     expect(() => parseWorkflowPackResult(PRESENTATION_WORKFLOW_PACK, JSON.stringify({

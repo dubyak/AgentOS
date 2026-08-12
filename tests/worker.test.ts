@@ -26,6 +26,7 @@ import { openDatabase } from "../src/db/database.js";
 import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
 import { decideSideEffect } from "../src/core/side-effect-policy.js";
 import { GENERAL_WORKFLOW_V1, GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
+import { loadWorkflowPackContext } from "../src/workflows/pack-context.js";
 
 const cleanups: Array<() => void> = [];
 const readyFakeAdapter = {
@@ -1088,7 +1089,8 @@ describe("Worker", () => {
   });
 
   it("keeps completed Presentation planner, synthesis, and output-review checkpoints recoverable", async () => {
-    const { database, directory } = createStore();
+    const presentationSecret = "presentation-source-secret";
+    const { database, directory } = createStore([presentationSecret]);
     const profiles = new ProfileRegistry([
       {
         id: "presentation_planner_a", version: "1.0.0", adapter: "codex_cli",
@@ -1111,8 +1113,11 @@ describe("Worker", () => {
         capabilities: ["presentation"], classifications: ["internal"], fixtureOnly: false,
       },
     ]);
-    const repo = new AgentRepository(database, { profileRegistry: profiles });
-    const item = repo.ingest({
+    const profileRepository = new AgentRepository(database, {
+      profileRegistry: profiles,
+      sensitiveValues: [presentationSecret],
+    });
+    const item = profileRepository.ingest({
       source: "test",
       source_event_id: crypto.randomUUID(),
       title: "Create launch strategy presentation",
@@ -1120,11 +1125,11 @@ describe("Worker", () => {
       payload: {
         instructions: "Prepare a deck specification only.",
         work_item: "Present the launch strategy.",
-        source_material: ["unique-presentation-source-snapshot"],
+        source_material: [`unique-presentation-source-snapshot ${presentationSecret}`],
         brand_guidance: "Use the approved executive narrative.",
       },
     });
-    repo.transition(item.id, "ready");
+    profileRepository.transition(item.id, "ready");
     const codexResults: AgentResult[] = [
       completedPlanningResult("# Candidate A"),
       completedPlanningResult("# Approved presentation narrative"),
@@ -1133,7 +1138,7 @@ describe("Worker", () => {
           title: "Launch Strategy",
           slides: [{
             title: "Status",
-            body: ["Launch remains on schedule."],
+            body: [`Launch remains on schedule. ${presentationSecret}`],
             speaker_notes: "State the decision needed.",
           }],
           review_checklist: ["Verify source claims."],
@@ -1141,7 +1146,7 @@ describe("Worker", () => {
       },
     ];
     const codexPrompts: string[] = [];
-    const worker = () => new Worker(repo, {
+    const worker = () => new Worker(profileRepository, {
       profileRegistry: profiles,
       profiles: profiles.profiles,
       adapterRegistry: new AdapterRegistry([
@@ -1158,38 +1163,103 @@ describe("Worker", () => {
         },
       ]),
       runtimeDirectory: directory,
+      heartbeatMs: 60_000,
+      recoverProcess: async () => "not_running",
     });
 
+    const originalFinishInvocation = profileRepository.finishAgentInvocation.bind(profileRepository);
+    let crashStage: "plan" | "synthesis" | undefined = "plan";
+    profileRepository.finishAgentInvocation = (...arguments_) => {
+      const settled = originalFinishInvocation(...arguments_);
+      const invocation = profileRepository.listAgentInvocations(item.id).find(({ id }) => id === arguments_[0]);
+      if (crashStage === invocation?.stageKey && settled.result?.status === "completed") {
+        crashStage = crashStage === "plan" ? "synthesis" : undefined;
+        database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", arguments_[1]);
+        throw new RunAttemptNotActiveError();
+      }
+      return settled;
+    };
+
     await worker().tick();
-    const run = repo.listRuns(item.id)[0]!;
+    const run = profileRepository.listRuns(item.id)[0]!;
     expect(run).toMatchObject({ workflowVersion: "1.0.0", resolvedMode: "deliberate" });
-    expect(repo.listAgentInvocations(item.id).map(({ role, providerFamily }) => ({ role, providerFamily }))).toEqual([
+    expect(profileRepository.listAgentInvocations(item.id).map(({ role, providerFamily }) => ({ role, providerFamily }))).toEqual([
+      { role: "planner", providerFamily: "planner-a" },
+    ]);
+    expect(codexPrompts).toHaveLength(1);
+    expect(profileRepository.listArtifacts(item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "workflow.pack_context" }),
+    ]));
+
+    await worker().tick();
+    expect(profileRepository.listAgentInvocations(item.id).map(({ role, providerFamily }) => ({ role, providerFamily }))).toEqual([
       { role: "planner", providerFamily: "planner-a" },
       { role: "planner", providerFamily: "planner-b" },
       { role: "synthesizer", providerFamily: "synthesis" },
     ]);
     expect(codexPrompts).toHaveLength(2);
-    for (const prompt of codexPrompts) {
-      expect(prompt.match(/unique-presentation-source-snapshot/g)).toHaveLength(1);
-    }
-    expect(repo.listArtifacts(item.id)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "workflow.pack_context" }),
-    ]));
 
-    expect(await worker().tick()).toBe(false);
-    expect(repo.listAgentInvocations(item.id)).toHaveLength(3);
-    const planReview = repo.listReviews(item.id)[0]!;
-    repo.approvePlanReview(planReview.id, planReview.payloadHash, "reviewer");
+    await worker().tick();
+    profileRepository.finishAgentInvocation = originalFinishInvocation;
+    expect(profileRepository.listAgentInvocations(item.id)).toHaveLength(3);
+    const runDirectory = join(directory, "runs", run.id);
+    const context = loadWorkflowPackContext(item, runDirectory, profileRepository);
+    expect(context.selectedSources).toEqual([
+      expect.objectContaining({ source: "work_item" }),
+      expect.objectContaining({
+        source: "source_material",
+        sha256: createHash("sha256").update(JSON.stringify([
+          "unique-presentation-source-snapshot [REDACTED]",
+        ])).digest("hex"),
+      }),
+      expect.objectContaining({ source: "brand_guidance" }),
+    ]);
+    expect(context.prompt).toContain("unique-presentation-source-snapshot [REDACTED]");
+    expect(context.prompt).not.toContain(presentationSecret);
+    const contextArtifact = profileRepository.listArtifacts(item.id)
+      .find(({ kind }) => kind === "workflow.pack_context")!;
+    expect(contextArtifact).toMatchObject({
+      runId: run.id,
+      metadata: {
+        sha256: context.manifestSha256,
+        sources: context.selectedSources,
+      },
+    });
+    const planReview = profileRepository.listReviews(item.id)[0]!;
+    profileRepository.approvePlanReview(planReview.id, planReview.payloadHash, "reviewer");
     await worker().tick();
 
-    expect(repo.listArtifacts(item.id)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "presentation.deck_spec" }),
-    ]));
-    expect(repo.listReviews(item.id)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ action: "agent.output", status: "pending" }),
-    ]));
-    expect(await worker().tick()).toBe(false);
-    expect(repo.listAgentInvocations(item.id)).toHaveLength(4);
+    const execution = profileRepository.listAgentInvocations(item.id).find(({ stageKey }) => stageKey === "execute")!;
+    const deckArtifact = profileRepository.listArtifacts(item.id).find(({ kind }) => kind === "presentation.deck_spec")!;
+    const outputReview = profileRepository.listReviews(item.id).find(({ action }) => action === "agent.output")!;
+    const redactedOutput = JSON.stringify({
+      title: "Launch Strategy",
+      slides: [{
+        title: "Status",
+        body: ["Launch remains on schedule. [REDACTED]"],
+        speaker_notes: "State the decision needed.",
+      }],
+      review_checklist: ["Verify source claims."],
+    });
+    expect(deckArtifact).toMatchObject({
+      runId: run.id,
+      metadata: {
+        run_id: run.id,
+        execution_invocation_id: execution.id,
+        output_sha256: createHash("sha256").update(redactedOutput).digest("hex"),
+      },
+    });
+    expect(readFileSync(deckArtifact.path, "utf8")).not.toContain(presentationSecret);
+    expect(outputReview.payload).toMatchObject({
+      output: redactedOutput,
+      workflow_pack_result: {
+        invocation_id: execution.id,
+        output_sha256: createHash("sha256").update(redactedOutput).digest("hex"),
+      },
+    });
+    profileRepository.resolveReview(outputReview.id, "approved", outputReview.payloadHash, "reviewer");
+    expect(profileRepository.getWorkItem(item.id)?.state).toBe("completed");
   });
 
   it("executes Coding through the current direct compatibility path", async () => {
