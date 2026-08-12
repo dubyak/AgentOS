@@ -397,6 +397,188 @@ describe("provider-neutral orchestration acceptance", () => {
     }
   });
 
+  it.each([
+    {
+      label: "direct",
+      mode: "direct" as const,
+      yolo: false,
+      expectedState: "needs_review",
+      expectedStages: [
+        { stageKey: "prepare", status: "passed" },
+        { stageKey: "plan", status: "skipped" },
+        { stageKey: "synthesis", status: "skipped" },
+        { stageKey: "plan_review", status: "skipped" },
+        { stageKey: "execute", status: "passed" },
+        { stageKey: "review", status: "waiting_for_human" },
+      ],
+    },
+    {
+      label: "YOLO",
+      mode: "deliberate" as const,
+      yolo: true,
+      expectedState: "completed",
+      expectedStages: [
+        { stageKey: "prepare", status: "passed" },
+        { stageKey: "plan", status: "skipped" },
+        { stageKey: "synthesis", status: "skipped" },
+        { stageKey: "plan_review", status: "skipped" },
+        { stageKey: "execute", status: "passed" },
+        { stageKey: "review", status: "skipped" },
+      ],
+    },
+  ])("runs versioned Research $label without leaving synthesis pending", async ({
+    mode,
+    yolo,
+    expectedState,
+    expectedStages,
+  }) => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-research-direct-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    const profiles = new ProfileRegistry([parseAgentProfile({
+      id: "research_executor",
+      version: "1.0.0",
+      adapter: "codex_cli",
+      providerFamily: "openai",
+      authMode: "fixture",
+      executionLocation: "local",
+      capabilities: ["research", "public_web_read"],
+      classifications: ["internal"],
+      fixtureOnly: false,
+    })]);
+    const adapter = new ScriptedProviderAdapter("codex_cli", "codex", [completed("Research complete")]);
+    try {
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: `research-${mode}-${yolo}`,
+        title: "Run Research directly",
+        workflow: "research",
+        mode,
+        yolo,
+        classification: "internal",
+        payload: { prompt: "Research the requested topic." },
+      });
+      repository.transition(item.id, "ready");
+
+      expect(await new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([adapter]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      }).tick()).toBe(true);
+
+      expect(repository.getWorkItem(item.id)?.state).toBe(expectedState);
+      expect(repository.listRunStages(repository.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
+        stageKey,
+        status,
+      }))).toEqual(expectedStages);
+      expect(repository.listAgentInvocations(item.id)).toEqual([
+        expect.objectContaining({ role: "executor", profileId: "research_executor", resultStatus: "completed" }),
+      ]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("derives default deliberate Research roles from the frozen public-web policy", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-research-deliberate-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    const profiles = new ProfileRegistry([
+      parseAgentProfile({
+        id: "openai_research_planner",
+        version: "1.0.0",
+        adapter: "codex_cli",
+        providerFamily: "openai",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "anthropic_research_planner",
+        version: "1.0.0",
+        adapter: "claude_code_cli",
+        providerFamily: "anthropic",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "research_synthesizer",
+        version: "1.0.0",
+        adapter: "codex_cli",
+        providerFamily: "openai",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["synthesis"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "research_executor",
+        version: "1.0.0",
+        adapter: "claude_code_cli",
+        providerFamily: "anthropic",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["research", "public_web_read"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+    ]);
+    const codex = new ScriptedProviderAdapter("codex_cli", "codex", [
+      plannedResult("# OpenAI research candidate"),
+      plannedResult("# Synthesized research plan"),
+    ]);
+    const claude = new ScriptedProviderAdapter("claude_code_cli", "claude", [
+      plannedResult("# Anthropic research candidate"),
+      completed("Research execution complete"),
+    ]);
+    try {
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "research-default-worker-roles",
+        title: "Research with frozen role requirements",
+        workflow: "research",
+        classification: "internal",
+        payload: { prompt: "Compare the available evidence." },
+      });
+      repository.transition(item.id, "ready");
+      const worker = () => new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([codex, claude]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      });
+
+      expect(await worker().tick()).toBe(true);
+      const planReview = repository.listReviews(item.id)[0]!;
+      expect(planReview.action).toBe("agent.plan");
+      expect(repository.listAgentInvocations(item.id).map(({ role, profileId }) => ({ role, profileId }))).toEqual([
+        { role: "planner", profileId: "openai_research_planner" },
+        { role: "planner", profileId: "anthropic_research_planner" },
+        { role: "synthesizer", profileId: "research_synthesizer" },
+      ]);
+
+      repository.approvePlanReview(planReview.id, planReview.payloadHash, "acceptance-reviewer");
+      expect(await worker().tick()).toBe(true);
+      expect(repository.listAgentInvocations(item.id).map(({ role, profileId }) => ({ role, profileId }))).toEqual([
+        { role: "planner", profileId: "openai_research_planner" },
+        { role: "planner", profileId: "anthropic_research_planner" },
+        { role: "synthesizer", profileId: "research_synthesizer" },
+        { role: "executor", profileId: "research_executor" },
+      ]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
   it("threads one custom profile registry through service startup, persistence, and execution", async () => {
     const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-provider-neutral-startup-"));
     const databasePath = join(runtimeDirectory, "agentos.sqlite");

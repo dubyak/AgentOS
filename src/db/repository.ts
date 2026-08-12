@@ -699,7 +699,7 @@ function isFrozenApplicabilitySkip(
   if (stage.stageKey === "plan_review" && run.resolvedMode === "agent_selected") {
     return true;
   }
-  if (stage.stageKey === "plan" || stage.stageKey === "plan_review") {
+  if (stage.stageKey === "plan" || stage.stageKey === "synthesis" || stage.stageKey === "plan_review") {
     return run.resolvedMode === "direct";
   }
   if (stage.stageKey === "execute") return run.resolvedMode === "plan_only";
@@ -711,7 +711,7 @@ function initialStageStatus(
   stageKey: string,
   policy: ResolvedWorkflowPolicy,
 ): "pending" | "skipped" {
-  if (stageKey === "plan" || stageKey === "plan_review") {
+  if (stageKey === "plan" || stageKey === "synthesis" || stageKey === "plan_review") {
     return policy.resolvedMode === "direct" ? "skipped" : "pending";
   }
   if (stageKey === "execute") {
@@ -2253,12 +2253,14 @@ export class AgentRepository {
         const stages = this.listRunStages(run.id);
         const prepare = stages.find(({ stageKey }) => stageKey === "prepare");
         const plan = stages.find(({ stageKey }) => stageKey === "plan");
+        const synthesis = stages.find(({ stageKey }) => stageKey === "synthesis");
         const planReview = stages.find(({ stageKey }) => stageKey === "plan_review");
         const execute = stages.find(({ stageKey }) => stageKey === "execute");
         const review = stages.find(({ stageKey }) => stageKey === "review");
         if (
           prepare?.status !== "passed"
           || plan?.status !== "skipped"
+          || (synthesis !== undefined && synthesis.status !== "skipped")
           || planReview?.status !== "skipped"
           || execute?.status !== "running"
           || review?.status !== "skipped"
