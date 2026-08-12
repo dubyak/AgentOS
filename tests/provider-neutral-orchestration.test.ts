@@ -8,7 +8,11 @@ import { describe, expect, it } from "vitest";
 
 import { ensureRuntime } from "../src/config.js";
 import { openDatabase } from "../src/db/database.js";
-import { AgentRepository, type AgentInvocationRecord } from "../src/db/repository.js";
+import {
+  AgentRepository,
+  RunAttemptNotActiveError,
+  type AgentInvocationRecord,
+} from "../src/db/repository.js";
 import { startAgentOS, type RunningAgentOS } from "../src/main.js";
 import type { AgentAdapter, AgentRequest, AgentResult } from "../src/runner/adapter.js";
 import { AdapterRegistry } from "../src/runner/adapter-registry.js";
@@ -17,6 +21,7 @@ import { CodexAdapter } from "../src/runner/codex-adapter.js";
 import { CursorFixtureAdapter } from "../src/runner/cursor-fixture-adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { OpenRouterFixtureAdapter } from "../src/runner/openrouter-fixture-adapter.js";
+import { prepareResearchContext } from "../src/research/context-pack.js";
 import { executePlanningStages } from "../src/runner/planning-executor.js";
 import { AGENT_PROFILES, parseAgentProfile, profileHash } from "../src/runner/profile.js";
 import {
@@ -183,6 +188,17 @@ function deliberateProfiles(): ProfileRegistry {
       fixtureOnly: false,
     }),
   ]);
+}
+
+function researchDeliberateProfiles(): ProfileRegistry {
+  return new ProfileRegistry(deliberateProfiles().profiles.map((profile) => (
+    profile.id === "claude_executor"
+      ? parseAgentProfile({
+          ...profile,
+          capabilities: ["execution", "research", "public_web_read"],
+        })
+      : profile
+  )));
 }
 
 function plannedResult(plan: string): AgentResult {
@@ -581,6 +597,313 @@ describe("provider-neutral orchestration acceptance", () => {
         { role: "synthesizer", profileId: "research_synthesizer" },
         { role: "executor", profileId: "research_executor" },
       ]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    "context",
+    "planner 1",
+    "planner 2",
+    "synthesis",
+    "approval",
+    "execution",
+    "report file",
+    "source file",
+    "artifact linkage",
+    "pending review",
+  ] as const)(
+    "reopens ordinary Research after the %s checkpoint without duplicate provider starts",
+    async (checkpoint) => {
+      const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-research-acceptance-restart-"));
+      const databasePath = join(runtimeDirectory, "agentos.sqlite");
+      const profiles = researchDeliberateProfiles();
+      const codex = new ScriptedProviderAdapter("codex_cli", "codex", [
+        plannedResult("# OpenAI Research candidate"),
+        plannedResult("# Synthesized Research plan"),
+      ]);
+      const claude = new ScriptedProviderAdapter("claude_code_cli", "claude", [
+        plannedResult("# Anthropic Research candidate"),
+        citedResearchResult("Recovered cited execution"),
+      ]);
+      const adapters = new AdapterRegistry([codex, claude]);
+      let database = openDatabase(databasePath);
+
+      try {
+        let repository = new AgentRepository(database, {
+          profileRegistry: profiles,
+          sensitiveValues: ["research-acceptance-secret"],
+        });
+        const item = repository.ingest({
+          source: "acceptance",
+          source_event_id: crypto.randomUUID(),
+          title: "Restart ordinary Research",
+          workflow: "research",
+          classification: "internal",
+          payload: {
+            instructions: "Compare the supplied evidence research-acceptance-secret.",
+            project_files: [{ path: "notes.md", content: "immutable-research-context" }],
+            sources: [{
+              url: "https://example.com/seed",
+              title: "Seed",
+              excerpt: "durable seed excerpt",
+            }],
+          },
+        });
+        repository.transition(item.id, "ready");
+        let crashed = false;
+        if (checkpoint === "context") {
+          const originalTransition = repository.transitionRunStage.bind(repository);
+          repository.transitionRunStage = (...arguments_) => {
+            if (!crashed && arguments_[2] === "prepare" && arguments_[3] === "passed") {
+              crashed = true;
+              database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+                .run("2000-01-01T00:00:00.000Z", arguments_[0]);
+              throw new RunAttemptNotActiveError();
+            }
+            return originalTransition(...arguments_);
+          };
+        } else if (
+          checkpoint === "planner 1"
+          || checkpoint === "planner 2"
+          || checkpoint === "synthesis"
+          || checkpoint === "execution"
+        ) {
+          const originalFinish = repository.finishAgentInvocation.bind(repository);
+          repository.finishAgentInvocation = (...arguments_) => {
+            const invocation = originalFinish(...arguments_);
+            const matches = checkpoint === "planner 1"
+              ? invocation.role === "planner" && invocation.profileId === "codex_planner"
+              : checkpoint === "planner 2"
+                ? invocation.role === "planner" && invocation.profileId === "claude_planner"
+                : checkpoint === "synthesis"
+                  ? invocation.role === "synthesizer"
+                  : invocation.role === "executor";
+            if (!crashed && matches) {
+              crashed = true;
+              database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+                .run("2000-01-01T00:00:00.000Z", invocation.runId);
+              throw new RunAttemptNotActiveError();
+            }
+            return invocation;
+          };
+        } else if (checkpoint === "report file" || checkpoint === "source file") {
+          const originalAssert = repository.assertRunAttemptActive.bind(repository);
+          repository.assertRunAttemptActive = (...arguments_) => {
+            const run = originalAssert(...arguments_);
+            const resultDirectory = join(runtimeDirectory, "runs", run.id);
+            const reportExists = existsSync(join(resultDirectory, "research-report.md"));
+            const sourcesExist = existsSync(join(resultDirectory, "research-sources.json"));
+            if (
+              !crashed
+              && (
+                checkpoint === "report file"
+                  ? reportExists && !sourcesExist
+                  : reportExists && sourcesExist
+              )
+            ) {
+              crashed = true;
+              database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+                .run("2000-01-01T00:00:00.000Z", run.id);
+              throw new RunAttemptNotActiveError();
+            }
+            return run;
+          };
+        } else if (checkpoint === "artifact linkage") {
+          const originalFinish = repository.finishResearchRun.bind(repository);
+          repository.finishResearchRun = (...arguments_) => {
+            const finished = originalFinish(...arguments_);
+            if (!crashed) {
+              crashed = true;
+              throw new RunAttemptNotActiveError();
+            }
+            return finished;
+          };
+        }
+        const worker = () => new Worker(repository, {
+          adapterRegistry: adapters,
+          profileRegistry: profiles,
+          profiles: profiles.profiles,
+          runtimeDirectory,
+          heartbeatMs: 60_000,
+          recoverProcess: async () => "not_running",
+        });
+        const reopen = (): void => {
+          database.close();
+          database = openDatabase(databasePath);
+          repository = new AgentRepository(database, {
+            profileRegistry: profiles,
+            sensitiveValues: ["research-acceptance-secret"],
+          });
+        };
+
+        expect(await worker().tick()).toBe(true);
+        if (checkpoint === "approval") {
+          const planReview = repository.listReviews(item.id)[0]!;
+          repository.approvePlanReview(planReview.id, planReview.payloadHash, "acceptance-reviewer");
+          reopen();
+        } else if (
+          checkpoint === "execution"
+          || checkpoint === "report file"
+          || checkpoint === "source file"
+          || checkpoint === "artifact linkage"
+          || checkpoint === "pending review"
+        ) {
+          const planReview = repository.listReviews(item.id)[0]!;
+          repository.approvePlanReview(planReview.id, planReview.payloadHash, "acceptance-reviewer");
+          expect(await worker().tick()).toBe(true);
+          expect(crashed).toBe(checkpoint !== "pending review");
+          reopen();
+        } else {
+          expect(crashed).toBe(true);
+          reopen();
+          expect(await worker().tick()).toBe(true);
+          const planReview = repository.listReviews(item.id).at(-1)!;
+          expect(planReview.action).toBe("agent.plan");
+          repository.approvePlanReview(planReview.id, planReview.payloadHash, "acceptance-reviewer");
+          reopen();
+        }
+
+        expect(await worker().tick()).toBe(
+          checkpoint !== "artifact linkage" && checkpoint !== "pending review",
+        );
+        expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+        expect(codex.starts).toEqual(["codex_planner", "codex_synthesizer"]);
+        expect(claude.starts).toEqual(["claude_planner", "claude_executor"]);
+        expect(repository.listAgentInvocations(item.id).map(({ role, resultStatus }) => ({
+          role,
+          resultStatus,
+        }))).toEqual([
+          { role: "planner", resultStatus: "completed" },
+          { role: "planner", resultStatus: "completed" },
+          { role: "synthesizer", resultStatus: "completed" },
+          { role: "executor", resultStatus: "completed" },
+        ]);
+        expect(repository.listArtifacts(item.id).map(({ kind }) => kind).sort()).toEqual([
+          "agent.plan",
+          "agent.plan_candidate",
+          "agent.plan_candidate",
+          "research.report",
+          "research.sources",
+        ]);
+        expect(repository.listReviews(item.id).map(({ action, status }) => ({ action, status })))
+          .toEqual([
+            { action: "agent.plan", status: "approved" },
+            { action: "agent.output", status: "pending" },
+          ]);
+        expect(persistedRows(database)).not.toContain("research-acceptance-secret");
+
+        reopen();
+        expect(await worker().tick()).toBe(false);
+        expect(repository.listAgentInvocations(item.id)).toHaveLength(4);
+        expect(repository.listArtifacts(item.id)).toHaveLength(5);
+        expect(repository.listReviews(item.id)).toHaveLength(2);
+        const outputReview = repository.listReviews(item.id).at(-1)!;
+        repository.approveReview(outputReview.id, outputReview.payloadHash, "acceptance-reviewer");
+        expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+      } finally {
+        database.close();
+        rmSync(runtimeDirectory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("revises ordinary Research planning in the same run before cited execution", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-research-plan-revision-"));
+    const databasePath = join(runtimeDirectory, "agentos.sqlite");
+    const profiles = researchDeliberateProfiles();
+    const codex = new ScriptedProviderAdapter("codex_cli", "codex", [
+      plannedResult("# OpenAI candidate round 1"),
+      plannedResult("# Synthesis round 1"),
+      plannedResult("# OpenAI candidate round 2"),
+      plannedResult("# Synthesis round 2"),
+    ]);
+    const claude = new ScriptedProviderAdapter("claude_code_cli", "claude", [
+      plannedResult("# Anthropic candidate round 1"),
+      plannedResult("# Anthropic candidate round 2"),
+      citedResearchResult("Revised Research execution"),
+    ]);
+    let database = openDatabase(databasePath);
+
+    try {
+      let repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: crypto.randomUUID(),
+        title: "Revise ordinary Research",
+        workflow: "research",
+        classification: "internal",
+        payload: {
+          instructions: "Compare the evidence.",
+          project_files: [{ path: "notes.md", content: "revision-context" }],
+        },
+      });
+      repository.transition(item.id, "ready");
+      const worker = () => new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([codex, claude]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      });
+
+      expect(await worker().tick()).toBe(true);
+      const firstReview = repository.listReviews(item.id)[0]!;
+      repository.requestPlanRevision(
+        firstReview.id,
+        firstReview.payloadHash,
+        "Address the contradictory source.",
+        "acceptance-reviewer",
+      );
+      database.close();
+      database = openDatabase(databasePath);
+      repository = new AgentRepository(database, { profileRegistry: profiles });
+
+      expect(await worker().tick()).toBe(true);
+      const secondReview = repository.listReviews(item.id).at(-1)!;
+      expect(secondReview.action).toBe("agent.plan");
+      repository.approvePlanReview(secondReview.id, secondReview.payloadHash, "acceptance-reviewer");
+      database.close();
+      database = openDatabase(databasePath);
+      repository = new AgentRepository(database, { profileRegistry: profiles });
+
+      expect(await worker().tick()).toBe(true);
+      expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+      expect(repository.listRuns(item.id)).toHaveLength(1);
+      expect(repository.listPlanHistory(item.id, repository.listRuns(item.id)[0]!.id)
+        .map(({ round, revisionNotes, review }) => ({
+          round,
+          revisionNotes,
+          status: review.status,
+        }))).toEqual([
+          { round: 1, revisionNotes: "Address the contradictory source.", status: "rejected" },
+          { round: 2, revisionNotes: undefined, status: "approved" },
+        ]);
+      expect(repository.listDeliberationCandidates(item.id, repository.listRuns(item.id)[0]!.id)
+        .map(({ round, plannerOrdinal }) => ({ round, plannerOrdinal }))).toEqual([
+          { round: 1, plannerOrdinal: 1 },
+          { round: 1, plannerOrdinal: 2 },
+          { round: 2, plannerOrdinal: 1 },
+          { round: 2, plannerOrdinal: 2 },
+        ]);
+      expect(codex.starts).toEqual([
+        "codex_planner",
+        "codex_synthesizer",
+        "codex_planner",
+        "codex_synthesizer",
+      ]);
+      expect(claude.starts).toEqual([
+        "claude_planner",
+        "claude_planner",
+        "claude_executor",
+      ]);
+      expect(repository.listArtifacts(item.id).filter(({ kind }) => kind === "research.report"))
+        .toHaveLength(1);
+      expect(repository.listArtifacts(item.id).filter(({ kind }) => kind === "research.sources"))
+        .toHaveLength(1);
+      expect(repository.listReviews(item.id).filter(({ action }) => action === "agent.output"))
+        .toHaveLength(1);
     } finally {
       database.close();
       rmSync(runtimeDirectory, { recursive: true, force: true });
@@ -1392,7 +1715,7 @@ describe("provider-neutral orchestration acceptance", () => {
     }
   });
 
-  it("reduces after a durable planner checkpoint when the remaining provider family disappears", async () => {
+  it("reduces Research after a durable planner checkpoint when the remaining provider family disappears", async () => {
     const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-deliberate-family-loss-"));
     const databasePath = join(runtimeDirectory, "agentos.sqlite");
     const profiles = new ProfileRegistry([
@@ -1403,7 +1726,7 @@ describe("provider-neutral orchestration acceptance", () => {
         providerFamily: "openai",
         authMode: "fixture",
         executionLocation: "local",
-        capabilities: ["planning", "synthesis", "execution"],
+        capabilities: ["planning", "synthesis", "execution", "research", "public_web_read"],
         classifications: ["internal"],
         fixtureOnly: false,
       }),
@@ -1422,7 +1745,7 @@ describe("provider-neutral orchestration acceptance", () => {
     const codex = new ScriptedProviderAdapter("codex_cli", "codex", [
       plannedResult("# Durable OpenAI candidate"),
       plannedResult("# Reduced synthesis"),
-      completed("Executed reduced synthesis"),
+      citedResearchResult("Executed reduced synthesis"),
     ]);
     const claude = new ScriptedProviderAdapter("claude_code_cli", "claude", [
       plannedResult("# Must not launch Anthropic candidate"),
@@ -1436,10 +1759,13 @@ describe("provider-neutral orchestration acceptance", () => {
         source: "acceptance",
         source_event_id: crypto.randomUUID(),
         title: "Recover with one durable provider family",
-        workflow: "general",
+        workflow: "research",
         mode: "deliberate",
         classification: "internal",
-        payload: { prompt: "Keep the durable candidate if another provider disappears." },
+        payload: {
+          prompt: "Keep the durable candidate if another provider disappears.",
+          project_files: [{ path: "notes.md", content: "reduced Research context" }],
+        },
       });
       repository.transition(item.id, "ready");
       const claim = repository.claimNext({ leaseMs: 60_000 })!;
@@ -1449,7 +1775,14 @@ describe("provider-neutral orchestration acceptance", () => {
 
       await expect(executePlanningStages(repository, claim, {
         runDirectory,
-        prepare: () => {},
+        prepare: () => {
+          prepareResearchContext(
+            item,
+            runDirectory,
+            repository,
+            claim.run.attemptToken,
+          );
+        },
         preselectProfiles: async (spec) => {
           const availability = await adapters.availabilitySnapshot(profiles.profiles);
           const request = {

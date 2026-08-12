@@ -7,7 +7,10 @@ import { describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
+import { AdapterRegistry } from "../src/runner/adapter-registry.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
+import { parseAgentProfile } from "../src/runner/profile.js";
+import { ProfileRegistry } from "../src/runner/profile-registry.js";
 import { Worker } from "../src/runner/worker.js";
 
 class RecordingFakeAdapter extends FakeAdapter {
@@ -24,6 +27,40 @@ class RecordingFakeAdapter extends FakeAdapter {
     this.prompts.push(request.prompt);
     return super.start(request, signal);
   }
+}
+
+class RecordingProviderAdapter implements AgentAdapter {
+  readonly prompts: string[] = [];
+  private nextResult = 0;
+
+  constructor(
+    readonly id: AgentAdapter["id"],
+    readonly name: AgentAdapter["name"],
+    private readonly results: readonly AgentResult[],
+  ) {}
+
+  async availability() {
+    return { status: "ready" as const };
+  }
+
+  async start(
+    request: Parameters<AgentAdapter["start"]>[0],
+  ): Promise<AgentResult> {
+    this.prompts.push(request.prompt);
+    const result = this.results[this.nextResult];
+    if (!result) throw new Error(`No scripted result for ${this.id}`);
+    this.nextResult += 1;
+    return result;
+  }
+}
+
+function planningResult(plan: string): AgentResult {
+  return {
+    status: "completed",
+    output: JSON.stringify({ decision: "plan", plan }),
+    artifacts: [],
+    exitCode: 0,
+  };
 }
 
 describe("conversational completion acceptance", () => {
@@ -232,6 +269,195 @@ describe("conversational completion acceptance", () => {
         "review.approved",
         "work.transitioned",
       ]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers versioned Research clarification from its snapshot and complete interaction history", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-research-clarification-recovery-"));
+    const databasePath = join(runtimeDirectory, "agentos.sqlite");
+    const profiles = new ProfileRegistry([
+      parseAgentProfile({
+        id: "openai_planner",
+        version: "1.0.0",
+        adapter: "codex_cli",
+        providerFamily: "openai",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning", "synthesis"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "anthropic_planner",
+        version: "1.0.0",
+        adapter: "claude_code_cli",
+        providerFamily: "anthropic",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "research_executor",
+        version: "1.0.0",
+        adapter: "claude_code_cli",
+        providerFamily: "anthropic",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["research", "public_web_read"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+    ]);
+    const codex = new RecordingProviderAdapter("codex_cli", "codex", [
+      planningResult("# OpenAI candidate"),
+      planningResult("# Synthesized plan"),
+    ]);
+    const claude = new RecordingProviderAdapter("claude_code_cli", "claude", [
+      planningResult("# Anthropic candidate"),
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      },
+      {
+        status: "needs_input",
+        questions: [{ id: "period", prompt: "Which period?" }],
+        reason: "The time period is required.",
+        suggestedAssumptions: ["Use one year"],
+      },
+      {
+        status: "completed",
+        output: JSON.stringify({
+          title: "Clarified Research",
+          markdown: "Recovered both answers. [source:s1]",
+          sources: [{ id: "s1", url: "https://example.com/evidence", title: "Evidence" }],
+        }),
+        artifacts: [],
+        exitCode: 0,
+      },
+    ]);
+    const adapters = new AdapterRegistry([codex, claude]);
+    let database = openDatabase(databasePath);
+
+    try {
+      let repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: crypto.randomUUID(),
+        title: "Clarify versioned Research",
+        workflow: "research",
+        classification: "internal",
+        payload: {
+          instructions: "Compare the supplied evidence.",
+          project_files: [{ path: "notes.md", content: "original-snapshot-bytes" }],
+          sources: [{
+            url: "https://example.com/original",
+            title: "Original source",
+            excerpt: "original-source-excerpt",
+          }],
+        },
+      });
+      repository.transition(item.id, "ready");
+      const worker = () => new Worker(repository, {
+        adapterRegistry: adapters,
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+        heartbeatMs: 60_000,
+        recoverProcess: async () => "not_running",
+      });
+      const reopen = (): void => {
+        database.close();
+        database = openDatabase(databasePath);
+        repository = new AgentRepository(database, { profileRegistry: profiles });
+      };
+
+      expect(await worker().tick()).toBe(true);
+      const planReview = repository.listReviews(item.id)[0]!;
+      repository.approvePlanReview(planReview.id, planReview.payloadHash, "acceptance-reviewer");
+      reopen();
+      expect(await worker().tick()).toBe(true);
+      const firstGate = repository.listHumanGates(item.id)[0]!;
+      repository.respondToInputGate(
+        firstGate.id,
+        firstGate.requestHash,
+        "all projects",
+        "acceptance-user",
+      );
+      database.prepare("UPDATE work_items SET payload_json = ? WHERE id = ?").run(JSON.stringify({
+        instructions: "Compare the supplied evidence.",
+        project_files: [{ path: "notes.md", content: "changed-intake-bytes" }],
+        sources: [{
+          url: "https://example.com/changed",
+          title: "Changed source",
+          excerpt: "changed-source-excerpt",
+        }],
+      }), item.id);
+      reopen();
+
+      const originalPause = repository.pauseRunForInput.bind(repository);
+      let crashed = false;
+      repository.pauseRunForInput = (...arguments_) => {
+        const inputGates = repository.listHumanGates(item.id);
+        if (!crashed && inputGates.length === 1) {
+          crashed = true;
+          database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+            .run("2000-01-01T00:00:00.000Z", arguments_[0]);
+        }
+        return originalPause(...arguments_);
+      };
+      expect(await worker().tick()).toBe(true);
+      expect(crashed).toBe(true);
+      expect(repository.listHumanGates(item.id)).toHaveLength(1);
+      expect(claude.prompts).toHaveLength(3);
+      reopen();
+
+      expect(await worker().tick()).toBe(true);
+      expect(claude.prompts).toHaveLength(3);
+      const secondGate = repository.listHumanGates(item.id)[1]!;
+      repository.respondToInputGate(
+        secondGate.id,
+        secondGate.requestHash,
+        "the last year",
+        "acceptance-user",
+      );
+      reopen();
+      expect(await worker().tick()).toBe(true);
+
+      expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+      expect(repository.listRuns(item.id)).toHaveLength(1);
+      expect(repository.listHumanGates(item.id).map(({ round, status }) => ({ round, status })))
+        .toEqual([
+          { round: 1, status: "responded" },
+          { round: 2, status: "responded" },
+        ]);
+      expect(claude.prompts).toHaveLength(4);
+      expect(claude.prompts[3]).toContain("Question scope: Which scope?");
+      expect(claude.prompts[3]).toContain("Response: all projects");
+      expect(claude.prompts[3]).toContain("Question period: Which period?");
+      expect(claude.prompts[3]).toContain("Response: the last year");
+      for (const prompt of claude.prompts.slice(1)) {
+        expect(prompt.match(/original-snapshot-bytes/g)).toHaveLength(1);
+        expect(prompt.match(/original-source-excerpt/g)).toHaveLength(1);
+        expect(prompt).not.toContain("changed-intake-bytes");
+        expect(prompt).not.toContain("changed-source-excerpt");
+      }
+      expect(repository.listAgentInvocations(item.id).filter(({ role }) => role === "executor")
+        .map(({ sequence, resultStatus }) => ({ sequence, resultStatus }))).toEqual([
+          { sequence: 1, resultStatus: "needs_input" },
+          { sequence: 2, resultStatus: "needs_input" },
+          { sequence: 3, resultStatus: "completed" },
+        ]);
+      expect(repository.listArtifacts(item.id).filter(({ kind }) => kind.startsWith("research.")))
+        .toHaveLength(2);
+      expect(repository.listReviews(item.id).filter(({ action }) => action === "agent.output"))
+        .toHaveLength(1);
     } finally {
       database.close();
       rmSync(runtimeDirectory, { recursive: true, force: true });

@@ -816,6 +816,15 @@ export class Worker {
               preserveArticleOutput,
             );
             const recoveredWorkItem = this.repository.getWorkItem(claimedRun.workItemId);
+            const recoveredResearchContext = recoveredWorkItem?.workflow === "research"
+              && this.repository.listRunStages(claimedRun.id).some((stage) => (
+                stage.stageKey === "prepare"
+                && (stage.status === "running" || stage.status === "retrying")
+              ))
+              && existsSync(join(runDirectory, "research-context-manifest.json"));
+            if (recoveredResearchContext) {
+              loadResearchContext(recoveredWorkItem, runDirectory);
+            }
             if (
               recoveredWorkItem !== undefined
               && (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding" || claimedRun.workflowId === "research")
@@ -834,7 +843,9 @@ export class Worker {
               outcome,
               new Date(),
               recoveryIdentity,
-              checkpoint?.stageKey ?? deliberateRecoveryStageKey,
+              checkpoint?.stageKey
+                ?? deliberateRecoveryStageKey
+                ?? (recoveredResearchContext ? "prepare" : undefined),
             );
             if (recovered.kind === "resumed") {
               resumedClaim = recovered.claim;

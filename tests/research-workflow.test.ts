@@ -454,6 +454,56 @@ describe("Research cited result persistence", () => {
     expect(adapter.calls).toBe(1);
   });
 
+  it.each(["reject", "cancel"] as const)(
+    "%s preserves cited artifacts and does not turn output feedback into plan revision",
+    async (decision) => {
+      const { directory, repository } = fixture();
+      const item = enqueue(repository, `research-output-${decision}`);
+      const adapter = new CountingResearchAdapter({
+        status: "completed",
+        output: citedOutput(),
+        artifacts: [],
+        exitCode: 0,
+      });
+      const worker = new Worker(repository, { adapters: [adapter], runtimeDirectory: directory });
+      await worker.tick();
+      const review = repository.listReviews(item.id)[0]!;
+      const artifacts = repository.listArtifacts(item.id);
+
+      expect(() => repository.requestPlanRevision(
+        review.id,
+        review.payloadHash,
+        "Revise the conclusion.",
+        "reviewer",
+      )).toThrow("Review is not a plan review");
+      if (decision === "reject") {
+        repository.rejectReview(
+          review.id,
+          review.payloadHash,
+          "reviewer",
+          "The evidence does not support the conclusion.",
+        );
+        expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
+        expect(repository.getReview(review.id)).toMatchObject({
+          status: "rejected",
+          decisionNote: "The evidence does not support the conclusion.",
+        });
+      } else {
+        expect(await worker.cancel(item.id)).toBe(true);
+        expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
+        expect(repository.getReview(review.id)).toMatchObject({
+          status: "rejected",
+          decisionNote: "Cancellation requested",
+        });
+      }
+
+      expect(repository.listArtifacts(item.id)).toEqual(artifacts);
+      expect(repository.listReviews(item.id)).toHaveLength(1);
+      expect(adapter.calls).toBe(1);
+      expect(await worker.tick()).toBe(false);
+    },
+  );
+
   it.each(["missing", "corrupt"] as const)(
     "fails safely after restart when a checkpointed Research artifact is %s",
     async (damage) => {

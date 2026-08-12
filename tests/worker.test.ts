@@ -23,7 +23,7 @@ import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-r
 import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.js";
 import { Worker } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
-import { AgentRepository } from "../src/db/repository.js";
+import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
 import { decideSideEffect } from "../src/core/side-effect-policy.js";
 import { GENERAL_WORKFLOW_V1, GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 
@@ -1454,7 +1454,9 @@ describe("Worker", () => {
     expect(adapter.prompts[1]).toContain("Response: all projects");
   });
 
-  it("does not reconstruct a missing Research snapshot after the prepare stage passed", async () => {
+  it.each(["missing", "corrupt"] as const)(
+    "does not reconstruct a %s Research snapshot after the prepare stage passed",
+    async (damage) => {
     const { repo, directory } = createStore();
     const item = repo.ingest({
       source: "test",
@@ -1474,7 +1476,14 @@ describe("Worker", () => {
     await worker().tick();
     const review = repo.listReviews(item.id)[0]!;
     const run = repo.listRuns(item.id)[0]!;
-    unlinkSync(join(directory, "runs", run.id, "research-context-manifest.json"));
+    const manifestPath = join(directory, "runs", run.id, "research-context-manifest.json");
+    if (damage === "missing") {
+      unlinkSync(manifestPath);
+    } else {
+      chmodSync(manifestPath, 0o600);
+      writeFileSync(manifestPath, "{}\n", "utf8");
+      chmodSync(manifestPath, 0o400);
+    }
     repo.approvePlanReview(review.id, review.payloadHash, "reviewer");
 
     await worker().tick();
@@ -1482,6 +1491,67 @@ describe("Worker", () => {
     expect(adapter.prompts).toHaveLength(2);
     expect(repo.getWorkItem(item.id)?.state).toBe("failed");
     expect(repo.listRuns(item.id)[0]?.errorSummary).toContain("manifest");
+    },
+  );
+
+  it("recovers a durable Research context snapshot before the prepare checkpoint commits", async () => {
+    const { repo, database, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Recover Research context",
+      workflow: "research",
+      payload: {
+        instructions: "Use the durable context.",
+        project_files: [{ path: "notes.md", content: "immutable-context-bytes" }],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const originalTransition = repo.transitionRunStage.bind(repo);
+    let crashed = false;
+    repo.transitionRunStage = (...arguments_) => {
+      if (!crashed && arguments_[2] === "prepare" && arguments_[3] === "passed") {
+        crashed = true;
+        database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", arguments_[0]);
+        throw new RunAttemptNotActiveError();
+      }
+      return originalTransition(...arguments_);
+    };
+    const adapter = new RecordingFakeAdapter([
+      completedPlanningResult("# Recovered candidate"),
+      completedPlanningResult("# Recovered synthesis"),
+    ]);
+
+    expect(await new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      heartbeatMs: 60_000,
+    }).tick()).toBe(true);
+
+    const run = repo.listRuns(item.id)[0]!;
+    expect(crashed).toBe(true);
+    expect(adapter.prompts).toEqual([]);
+    expect(repo.listRunStages(run.id).find(({ stageKey }) => stageKey === "prepare"))
+      .toMatchObject({ status: "running", attemptCount: 1 });
+    expect(existsSync(join(directory, "runs", run.id, "research-context-manifest.json"))).toBe(true);
+    repo.transitionRunStage = originalTransition;
+
+    expect(await new Worker(repo, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      heartbeatMs: 60_000,
+      recoverProcess: async () => "not_running",
+    }).tick()).toBe(true);
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRunStages(run.id).find(({ stageKey }) => stageKey === "prepare"))
+      .toMatchObject({ status: "passed", attemptCount: 1 });
+    expect(adapter.prompts).toHaveLength(2);
+    for (const prompt of adapter.prompts) {
+      expect(prompt.match(/immutable-context-bytes/g)).toHaveLength(1);
+    }
   });
 
   it.each(["research", "general"] as const)(
