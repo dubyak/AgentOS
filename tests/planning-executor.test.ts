@@ -16,6 +16,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository, type ClaimedRun } from "../src/db/repository.js";
 import type { AgentResult } from "../src/runner/adapter.js";
+import { AGENT_PROFILES, profileHash } from "../src/runner/profile.js";
+import { ProfileSelectionError, type ResolvedAgentProfile } from "../src/runner/profile-registry.js";
 import {
   executePlanningStages,
   recoverPlanningCheckpoint,
@@ -31,6 +33,12 @@ afterEach(() => {
 
 function completed(output: string): AgentResult {
   return { status: "completed", output, artifacts: [], exitCode: 0 };
+}
+
+function resolvedProfile(id: string): ResolvedAgentProfile {
+  const profile = AGENT_PROFILES.find((candidate) => candidate.id === id);
+  if (!profile) throw new Error(`Missing profile fixture: ${id}`);
+  return { profile, profileHash: profileHash(profile) };
 }
 
 function createClaim(mode: WorkflowMode, yolo = false) {
@@ -57,7 +65,7 @@ function createClaim(mode: WorkflowMode, yolo = false) {
   const runDirectory = join(directory, "runs", claim.run.id);
   mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
   mkdirSync(join(runDirectory, "home"), { mode: 0o700 });
-  return { repository, claim, item, directory, runDirectory };
+  return { database, repository, claim, item, directory, runDirectory };
 }
 
 function handlers(
@@ -87,6 +95,417 @@ async function parkPlan(
 }
 
 describe("executePlanningStages", () => {
+  it("runs independent diverse planners before synthesizing one reviewable plan", async () => {
+    const { repository, claim, item, runDirectory } = createClaim("deliberate");
+    const codex = resolvedProfile("codex_local");
+    const claude = resolvedProfile("claude_local");
+    const synthesizer = resolvedProfile("openrouter_fixture");
+    const events: string[] = [];
+    const plannerPrompts: string[] = [];
+    let synthesisPrompt = "";
+
+    const outcome = await executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles: async (spec) => {
+        events.push(`preselect:${spec.role}`);
+        return spec.role === "planner" ? [codex, claude] : [synthesizer];
+      },
+      startInvocation: async (spec) => {
+        events.push(`start:${spec.stageKey}:${spec.role}:${spec.resolvedProfile?.profile.id}`);
+        if (!spec.resolvedProfile) throw new Error("Expected a preselected profile");
+        const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+          workItemId: item.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: spec.resolvedProfile,
+        });
+        return { profile: spec.resolvedProfile, invocation };
+      },
+      plan: async (prompt, profile, invocation) => {
+        plannerPrompts.push(prompt);
+        const ordinal = plannerPrompts.length;
+        const result = completed(JSON.stringify({
+          decision: "plan",
+          plan: ordinal === 1 ? "# Candidate one" : "# Candidate two",
+        }));
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        expect(profile?.profile.id).toBe(ordinal === 1 ? "codex_local" : "claude_local");
+        return result;
+      },
+      synthesize: async (prompt, profile, invocation) => {
+        synthesisPrompt = prompt;
+        const result = completed(JSON.stringify({ decision: "plan", plan: "# Synthesized plan" }));
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        expect(profile?.profile.id).toBe("openrouter_fixture");
+        return result;
+      },
+    }));
+
+    expect(outcome).toEqual({ kind: "waiting_for_plan_review" });
+    expect(events.slice(0, 2)).toEqual(["preselect:planner", "preselect:synthesizer"]);
+    expect(plannerPrompts).toHaveLength(2);
+    expect(plannerPrompts[1]).not.toContain("# Candidate one");
+    expect(synthesisPrompt).toContain("### Planner 1 — codex_local (openai)\n# Candidate one");
+    expect(synthesisPrompt).toContain("### Planner 2 — claude_local (anthropic)\n# Candidate two");
+    expect(repository.listAgentInvocations(item.id, claim.run.id).map((invocation) => ({
+      stageKey: invocation.stageKey,
+      role: invocation.role,
+      profileId: invocation.profileId,
+    }))).toEqual([
+      { stageKey: "plan", role: "planner", profileId: "codex_local" },
+      { stageKey: "plan", role: "planner", profileId: "claude_local" },
+      { stageKey: "synthesis", role: "synthesizer", profileId: "openrouter_fixture" },
+    ]);
+    expect(repository.listArtifacts(item.id).map(({ kind }) => kind)).toEqual([
+      "agent.plan_candidate",
+      "agent.plan_candidate",
+      "agent.plan",
+    ]);
+    expect(repository.listReviews(item.id)).toHaveLength(1);
+    expect(repository.listDeliberationCandidates(item.id, claim.run.id)).toHaveLength(2);
+    expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 1)?.candidateIds).toEqual(
+      repository.listDeliberationCandidates(item.id, claim.run.id)
+        .map(({ candidateArtifactId }) => candidateArtifactId),
+    );
+  });
+
+  it("blocks strict diversity before starting any adapter", async () => {
+    const { repository, claim, item, runDirectory } = createClaim("deliberate");
+    let starts = 0;
+
+    const outcome = await executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles: async () => {
+        throw new ProfileSelectionError("insufficient_provider_diversity", "Need two families");
+      },
+      startInvocation: async () => {
+        starts += 1;
+        throw new Error("adapter must not start");
+      },
+    }));
+
+    expect(outcome).toMatchObject({
+      kind: "result",
+      result: { status: "unsupported", error: "Need two families" },
+    });
+    expect(starts).toBe(0);
+    expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "plan"))
+      .toMatchObject({ status: "failed" });
+    expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "synthesis"))
+      .toMatchObject({ status: "pending" });
+    expect(repository.listReviews(item.id)).toEqual([]);
+  });
+
+  it("persists reduced deliberation before launching its single planner fallback", async () => {
+    const { database, repository, claim, item, runDirectory } = createClaim("deliberate");
+    const snapshot = JSON.parse(claim.run.policySnapshot!) as Record<string, unknown>;
+    const policy = snapshot.policy as { fallback: { insufficientPlanners: string } };
+    policy.fallback.insufficientPlanners = "single_planner";
+    const policySnapshot = JSON.stringify(snapshot);
+    database.prepare(`
+      UPDATE runs SET policy_snapshot_json = ?, policy_snapshot_hash = ? WHERE id = ?
+    `).run(policySnapshot, createHash("sha256").update(policySnapshot).digest("hex"), claim.run.id);
+    claim.run.policySnapshot = policySnapshot;
+    claim.run.policySnapshotHash = createHash("sha256").update(policySnapshot).digest("hex");
+    const codex = resolvedProfile("codex_local");
+    const synthesizer = resolvedProfile("openrouter_fixture");
+    let starts = 0;
+
+    await executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles: async (spec) => {
+        if (spec.role === "synthesizer") return [synthesizer];
+        if (spec.count === 2) {
+          throw new ProfileSelectionError("insufficient_provider_diversity", "Only one family");
+        }
+        return [codex];
+      },
+      startInvocation: async (spec) => {
+        starts += 1;
+        expect(repository.listRuns(item.id)[0]?.reducedDeliberation).toBe(true);
+        if (!spec.resolvedProfile) throw new Error("Expected preselected profile");
+        const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+          workItemId: item.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: spec.resolvedProfile,
+        });
+        return { profile: spec.resolvedProfile, invocation };
+      },
+      plan: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Solo candidate"}');
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+      synthesize: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Solo synthesis"}');
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+    }));
+
+    expect(starts).toBe(2);
+    expect(repository.listRuns(item.id)[0]?.reducedDeliberation).toBe(true);
+    expect(repository.listDeliberationCandidates(item.id, claim.run.id)).toHaveLength(1);
+  });
+
+  it("materializes a finished planner invocation before launching only the missing candidate", async () => {
+    const { repository, claim, item, runDirectory } = createClaim("deliberate");
+    const codex = resolvedProfile("codex_local");
+    const claude = resolvedProfile("claude_local");
+    const synthesizer = resolvedProfile("openrouter_fixture");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+    const checkpoint = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+      workItemId: item.id,
+      stageKey: "plan",
+      role: "planner",
+      resolvedProfile: codex,
+    });
+    const checkpointResult = completed('{"decision":"plan","plan":"# Checkpoint candidate"}');
+    repository.finishAgentInvocation(checkpoint.id, claim.run.id, claim.run.attemptToken, {
+      status: checkpointResult.status,
+      result: checkpointResult,
+    });
+    const starts: string[] = [];
+
+    const outcome = await executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles: async (spec) => spec.role === "planner" ? [codex, claude] : [synthesizer],
+      startInvocation: async (spec) => {
+        starts.push(`${spec.stageKey}:${spec.resolvedProfile?.profile.id}`);
+        const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+          workItemId: item.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: spec.resolvedProfile!,
+        });
+        return { profile: spec.resolvedProfile!, invocation };
+      },
+      plan: async (prompt, _profile, invocation) => {
+        expect(prompt).not.toContain("# Checkpoint candidate");
+        const result = completed('{"decision":"plan","plan":"# Fresh candidate"}');
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+      synthesize: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Recovered synthesis"}');
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+    }));
+
+    expect(outcome).toEqual({ kind: "waiting_for_plan_review" });
+    expect(starts).toEqual(["plan:claude_local", "synthesis:openrouter_fixture"]);
+    expect(repository.listDeliberationCandidates(item.id, claim.run.id).map(({ invocationId }) => invocationId))
+      .toContain(checkpoint.id);
+  });
+
+  it("materializes a finished synthesis invocation without launching another provider", async () => {
+    const { repository, claim, item, runDirectory } = createClaim("deliberate");
+    const codex = resolvedProfile("codex_local");
+    const claude = resolvedProfile("claude_local");
+    const synthesizer = resolvedProfile("openrouter_fixture");
+    const preselectProfiles: PlanningStageHandlers["preselectProfiles"] = async (spec) => (
+      spec.role === "planner" ? [codex, claude] : [synthesizer]
+    );
+
+    await expect(executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles,
+      startInvocation: async (spec) => {
+        const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+          workItemId: item.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: spec.resolvedProfile!,
+        });
+        return { profile: spec.resolvedProfile!, invocation };
+      },
+      plan: async (_prompt, _profile, invocation) => {
+        const result = completed(`{"decision":"plan","plan":"# Candidate ${invocation!.sequence}"}`);
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+      synthesize: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Durable synthesis checkpoint"}');
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        throw new Error("simulated crash after synthesis checkpoint");
+      },
+    }))).rejects.toThrow("simulated crash after synthesis checkpoint");
+
+    const outcome = await executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles,
+      startInvocation: async () => { throw new Error("provider must not relaunch"); },
+      plan: async () => { throw new Error("planner must not relaunch"); },
+      synthesize: async () => { throw new Error("synthesizer must not relaunch"); },
+    }));
+
+    expect(outcome).toEqual({ kind: "waiting_for_plan_review" });
+    expect(repository.listAgentInvocations(item.id, claim.run.id)).toHaveLength(3);
+    expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 1)).toBeDefined();
+    expect(repository.listReviews(item.id)).toHaveLength(1);
+  });
+
+  it("starts a fresh candidate and synthesis round after deliberate plan revision", async () => {
+    const { repository, claim, item, runDirectory } = createClaim("deliberate");
+    const codex = resolvedProfile("codex_local");
+    const claude = resolvedProfile("claude_local");
+    const synthesizer = resolvedProfile("openrouter_fixture");
+    let candidateNumber = 0;
+    let activeClaim = claim;
+    const stageHandlers = handlers(runDirectory, {
+      preselectProfiles: async (spec) => spec.role === "planner" ? [codex, claude] : [synthesizer],
+      startInvocation: async (spec) => {
+        const invocation = repository.startAgentInvocation(activeClaim.run.id, activeClaim.run.attemptToken, {
+          workItemId: item.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: spec.resolvedProfile!,
+        });
+        return { profile: spec.resolvedProfile!, invocation };
+      },
+      plan: async (_prompt, _profile, invocation) => {
+        candidateNumber += 1;
+        const result = completed(JSON.stringify({
+          decision: "plan",
+          plan: `# Candidate ${candidateNumber}`,
+        }));
+        repository.finishAgentInvocation(invocation!.id, activeClaim.run.id, activeClaim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+      synthesize: async (_prompt, _profile, invocation) => {
+        const result = completed(JSON.stringify({
+          decision: "plan",
+          plan: `# Synthesis ${Math.ceil(candidateNumber / 2)}`,
+        }));
+        repository.finishAgentInvocation(invocation!.id, activeClaim.run.id, activeClaim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+    });
+    await executePlanningStages(repository, claim, stageHandlers);
+    const firstReview = repository.listReviews(item.id)[0]!;
+    repository.requestPlanRevision(firstReview.id, firstReview.payloadHash, "Add rollback.");
+    const continued = repository.claimPlanContinuation()!;
+    activeClaim = continued;
+
+    const outcome = await executePlanningStages(repository, continued, stageHandlers);
+
+    expect(outcome).toEqual({ kind: "waiting_for_plan_review" });
+    expect(repository.listDeliberationCandidates(item.id, claim.run.id).map(({ round }) => round))
+      .toEqual([1, 1, 2, 2]);
+    expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 2)).toBeDefined();
+    expect(repository.listArtifacts(item.id).filter(({ kind }) => kind === "agent.plan"))
+      .toHaveLength(2);
+    expect(repository.listReviews(item.id)).toHaveLength(2);
+  });
+
+  it.each([
+    ["malformed", completed("not-json"), "failed"],
+    ["failed", { status: "failed", output: "", error: "planner failed", transient: false }, "failed"],
+    ["cancelled", { status: "cancelled", output: "" }, "cancelled"],
+    ["needs_input", {
+      status: "needs_input",
+      questions: [{ id: "q", prompt: "Need input" }],
+      reason: "blocked",
+      suggestedAssumptions: [],
+    }, "failed"],
+  ] as const)("stops deliberate planning after a %s planner result", async (_name, plannerResult, stageStatus) => {
+    const { repository, claim, item, runDirectory } = createClaim("deliberate");
+    let starts = 0;
+    const outcome = await executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles: async (spec) => spec.role === "planner"
+        ? [resolvedProfile("codex_local"), resolvedProfile("claude_local")]
+        : [resolvedProfile("openrouter_fixture")],
+      startInvocation: async (spec) => {
+        starts += 1;
+        return { profile: spec.resolvedProfile!, invocation: {} as never };
+      },
+      plan: async () => plannerResult,
+      synthesize: async () => { throw new Error("synthesis must not start"); },
+    }));
+
+    expect(outcome).toMatchObject({ kind: "result", result: { status: stageStatus === "cancelled" ? "cancelled" : "failed" } });
+    expect(starts).toBe(1);
+    expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "plan"))
+      .toMatchObject({ status: stageStatus });
+    expect(repository.listReviews(item.id)).toEqual([]);
+  });
+
+  it.each([
+    ["malformed", completed("not-json"), "failed"],
+    ["failed", { status: "failed", output: "", error: "synthesis failed", transient: false }, "failed"],
+    ["cancelled", { status: "cancelled", output: "" }, "cancelled"],
+    ["needs_input", {
+      status: "needs_input",
+      questions: [{ id: "q", prompt: "Need input" }],
+      reason: "blocked",
+      suggestedAssumptions: [],
+    }, "failed"],
+  ] as const)("does not create approval after a %s synthesis result", async (_name, synthesisResult, stageStatus) => {
+    const { repository, claim, item, runDirectory } = createClaim("deliberate");
+    let starts = 0;
+    const outcome = await executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles: async (spec) => spec.role === "planner"
+        ? [resolvedProfile("codex_local"), resolvedProfile("claude_local")]
+        : [resolvedProfile("openrouter_fixture")],
+      startInvocation: async (spec) => {
+        starts += 1;
+        if (!spec.resolvedProfile) throw new Error("Expected preselected profile");
+        const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+          workItemId: item.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: spec.resolvedProfile,
+        });
+        return { profile: spec.resolvedProfile, invocation };
+      },
+      plan: async (_prompt, _profile, invocation) => {
+        const result = completed(JSON.stringify({ decision: "plan", plan: `# Candidate ${starts}` }));
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+      synthesize: async () => synthesisResult,
+    }));
+
+    expect(outcome).toMatchObject({ kind: "result", result: { status: stageStatus === "cancelled" ? "cancelled" : "failed" } });
+    expect(starts).toBe(3);
+    expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "plan"))
+      .toMatchObject({ status: "passed" });
+    expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "synthesis"))
+      .toMatchObject({ status: stageStatus });
+    expect(repository.listReviews(item.id)).toEqual([]);
+  });
+
   it("uses selector, planner, and executor role provenance from frozen capabilities", async () => {
     for (const mode of ["agent_selected", "plan"] as const) {
       const { repository, claim, runDirectory } = createClaim(mode);

@@ -163,7 +163,7 @@ export interface RunRecord {
   workflowId?: string;
   workflowVersion?: string;
   selectedMode?: WorkflowMode;
-  resolvedMode?: Exclude<WorkflowMode, "workflow_default" | "deliberate">;
+  resolvedMode?: Exclude<WorkflowMode, "workflow_default">;
   yolo: boolean;
   reducedDeliberation: boolean;
   policySnapshot?: string;
@@ -1410,18 +1410,34 @@ export class AgentRepository {
       const reviewStageRow = this.database
         .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan_review'")
         .get(run.id);
+      const synthesisStageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'synthesis'")
+        .get(run.id);
       if (!planRow || !reviewStageRow) throw new Error("Run has no plan review stages");
       const planStage = mapRunStage(planRow);
       const reviewStage = mapRunStage(reviewStageRow);
-      if (planStage.status !== "running") {
+      const synthesisStage = synthesisStageRow === undefined
+        ? undefined
+        : mapRunStage(synthesisStageRow);
+      if (synthesisStage === undefined && planStage.status !== "running") {
         throw new Error(`Invalid stage transition: ${planStage.status} -> passed`);
+      }
+      if (
+        synthesisStage !== undefined
+        && (planStage.status !== "passed" || synthesisStage.status !== "running")
+      ) {
+        throw new Error("Deliberate plan review requires completed candidates and active synthesis");
       }
       if (reviewStage.status !== "pending") {
         throw new Error(`Invalid stage transition: ${reviewStage.status} -> waiting_for_human`);
       }
       if (this.hasPendingReview(item.id)) throw new Error("Work item already has a pending review");
 
-      this.updateSettledStage(run, planStage, "passed", timestamp);
+      if (synthesisStage === undefined) {
+        this.updateSettledStage(run, planStage, "passed", timestamp);
+      } else {
+        this.updateSettledStage(run, synthesisStage, "passed", timestamp);
+      }
       this.updateSettledStage(run, reviewStage, "waiting_for_human", timestamp);
       const payload = {
         artifact_id: artifact.id,
@@ -1817,6 +1833,33 @@ export class AgentRepository {
       const timestamp = now.toISOString();
       const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
       return this.insertArtifact(run.workItemId, run.id, input, timestamp);
+    });
+  }
+
+  recordReducedDeliberation(
+    runId: string,
+    attemptToken: string,
+    now = new Date(),
+  ): RunRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      if (run.status === "cancelling") throw new RunAttemptNotActiveError();
+      if (run.resolvedMode !== "deliberate" || run.policySnapshot === undefined) {
+        throw new Error("Run is not eligible for reduced deliberation");
+      }
+      if (run.reducedDeliberation) return run;
+      const snapshot = JSON.parse(run.policySnapshot) as Record<string, unknown>;
+      const updatedSnapshot = JSON.stringify({ ...snapshot, reducedDeliberation: true });
+      const updatedHash = createHash("sha256").update(updatedSnapshot).digest("hex");
+      const updated = this.database.prepare(`
+        UPDATE runs
+        SET reduced_deliberation = 1, policy_snapshot_json = ?, policy_snapshot_hash = ?, updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND reduced_deliberation = 0
+      `).run(updatedSnapshot, updatedHash, timestamp, run.id, attemptToken);
+      if (updated.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(run.workItemId, run.id, "deliberation.reduced", {}, timestamp);
+      return this.requireRun(run.id);
     });
   }
 
@@ -3029,11 +3072,20 @@ export class AgentRepository {
       const reviewStageRow = this.database
         .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan_review'")
         .get(run.id);
+      const synthesisStageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'synthesis'")
+        .get(run.id);
       if (!planRow || !reviewStageRow) throw new Error("Run has no plan review stages");
       const planStage = mapRunStage(planRow);
       const reviewStage = mapRunStage(reviewStageRow);
+      const synthesisStage = synthesisStageRow === undefined
+        ? undefined
+        : mapRunStage(synthesisStageRow);
       if (planStage.status !== "passed" || reviewStage.status !== "waiting_for_human") {
         throw new Error("Plan review decision requires the current waiting plan stage");
+      }
+      if (synthesisStage !== undefined && synthesisStage.status !== "passed") {
+        throw new Error("Plan review decision requires the current synthesized plan");
       }
 
       const timestamp = new Date().toISOString();
@@ -3135,11 +3187,20 @@ export class AgentRepository {
       const reviewStageRow = this.database
         .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'plan_review'")
         .get(run.id);
+      const synthesisStageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'synthesis'")
+        .get(run.id);
       if (!planRow || !reviewStageRow) throw new Error("Run has no plan review stages");
       const planStage = mapRunStage(planRow);
       const reviewStage = mapRunStage(reviewStageRow);
+      const synthesisStage = synthesisStageRow === undefined
+        ? undefined
+        : mapRunStage(synthesisStageRow);
       if (planStage.status !== "passed" || reviewStage.status !== "waiting_for_human") {
         throw new Error("Plan review decision requires the current waiting plan stage");
+      }
+      if (synthesisStage !== undefined && synthesisStage.status !== "passed") {
+        throw new Error("Plan review decision requires the current synthesized plan");
       }
 
       const limit = this.planRevisionLimit(run);
@@ -3202,7 +3263,19 @@ export class AgentRepository {
             output_text = NULL, error_summary = NULL
         WHERE id = ? AND status = 'waiting_for_human'
       `).run(reviewStage.id);
-      if (updatedPlan.changes !== 1 || updatedReviewStage.changes !== 1) {
+      const updatedSynthesis = synthesisStage === undefined
+        ? { changes: 1 }
+        : this.database.prepare(`
+            UPDATE run_stages
+            SET status = 'pending', attempt_count = 0, started_at = NULL, ended_at = NULL,
+                output_text = NULL, error_summary = NULL
+            WHERE id = ? AND status = 'passed'
+          `).run(synthesisStage.id);
+      if (
+        updatedPlan.changes !== 1
+        || updatedReviewStage.changes !== 1
+        || updatedSynthesis.changes !== 1
+      ) {
         throw new RunAttemptNotActiveError();
       }
       this.appendEvent(item.id, run.id, "stage.transitioned", {
@@ -3217,6 +3290,14 @@ export class AgentRepository {
         to: "pending",
         attempt_count: reviewStage.attemptCount,
       }, timestamp);
+      if (synthesisStage !== undefined) {
+        this.appendEvent(item.id, run.id, "stage.transitioned", {
+          stage_key: "synthesis",
+          from: "passed",
+          to: "pending",
+          attempt_count: 0,
+        }, timestamp);
+      }
       const updatedWork = this.database
         .prepare("UPDATE work_items SET state = 'ready', updated_at = ? WHERE id = ? AND state = 'needs_review'")
         .run(timestamp, item.id);

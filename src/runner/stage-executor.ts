@@ -55,12 +55,15 @@ function validateGeneralStages(
   const execute = stages.find((stage) => stage.stageKey === "execute");
   const review = stages.find((stage) => stage.stageKey === "review");
   const plan = stages.find((stage) => stage.stageKey === "plan");
+  const synthesis = stages.find((stage) => stage.stageKey === "synthesis");
   const planReview = stages.find((stage) => stage.stageKey === "plan_review");
-  const planningStagesValid = plan === undefined && planReview === undefined
-    || plan?.status === "skipped" && planReview?.status === "skipped"
-    || plan?.status === "passed" && planReview?.status === "passed"
+  const planningStagesValid = plan === undefined && synthesis === undefined && planReview === undefined
+    || plan?.status === "skipped" && synthesis === undefined && planReview?.status === "skipped"
+    || plan?.status === "passed" && synthesis === undefined && planReview?.status === "passed"
+    || plan?.status === "passed" && synthesis?.status === "passed" && planReview?.status === "passed"
     || claim.run.resolvedMode === "agent_selected"
       && plan?.status === "passed"
+      && synthesis === undefined
       && planReview?.status === "skipped";
   const prepareCanRun = prepare?.status === "pending" || prepare?.status === "retrying";
   const executeCanRun = execute?.status === "pending" || execute?.status === "retrying";

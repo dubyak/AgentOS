@@ -23,6 +23,7 @@ import { buildInvocationContext } from "./context-pack.js";
 import {
   buildExecutionPrompt,
   buildPlanningPrompt,
+  buildSynthesisPrompt,
   parsePlanningOutput,
   type PlanningMode,
   type PriorPlan,
@@ -33,8 +34,19 @@ import type { AgentInvocationSpec, StartedAgentInvocation } from "./stage-execut
 export interface PlanningStageHandlers {
   readonly runDirectory: string;
   prepare(): void | Promise<void>;
+  preselectProfiles?(spec: {
+    readonly role: "planner" | "synthesizer";
+    readonly requiredCapabilities: readonly string[];
+    readonly count: number;
+    readonly diversityGroup?: "provider_family";
+  }): Promise<readonly ResolvedAgentProfile[]>;
   startInvocation?(spec: AgentInvocationSpec): Promise<StartedAgentInvocation>;
   plan(
+    prompt: string,
+    profile: ResolvedAgentProfile | undefined,
+    invocation: AgentInvocationRecord | undefined,
+  ): Promise<AgentResult>;
+  synthesize?(
     prompt: string,
     profile: ResolvedAgentProfile | undefined,
     invocation: AgentInvocationRecord | undefined,
@@ -61,10 +73,16 @@ interface FrozenPolicySnapshot {
   readonly yolo: boolean;
   readonly reducedDeliberation: boolean;
   readonly policy: {
-    readonly planning: { readonly selectors: readonly { readonly capability: string }[] };
+    readonly planning: {
+      readonly count: number;
+      readonly selectors: readonly { readonly capability: string }[];
+      readonly diversityGroup?: "provider_family";
+    };
     readonly roles: {
       readonly executor: { readonly selectors: readonly { readonly capability: string }[] };
+      readonly synthesizer?: { readonly selectors: readonly { readonly capability: string }[] };
     };
+    readonly fallback: { readonly insufficientPlanners: "single_planner" | "block" };
   };
 }
 
@@ -74,7 +92,7 @@ interface PlanArtifactMetadata {
   readonly bytes: number;
   readonly sha256: string;
   readonly round: number;
-  readonly mode: PlanningMode;
+  readonly mode: PlanningMode | "deliberate";
   readonly selected_mode: string;
   readonly reduced_deliberation: boolean;
   readonly media_type: "text/markdown";
@@ -86,9 +104,14 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function planningMode(claim: ClaimedRun): PlanningMode {
+function planningMode(claim: ClaimedRun): PlanningMode | "deliberate" {
   const mode = claim.run.resolvedMode;
-  if (mode === "plan" || mode === "plan_only" || mode === "agent_selected") return mode;
+  if (
+    mode === "plan"
+    || mode === "plan_only"
+    || mode === "agent_selected"
+    || mode === "deliberate"
+  ) return mode;
   throw new Error(`Run does not require planning: ${mode ?? "unversioned"}`);
 }
 
@@ -100,6 +123,8 @@ function frozenPolicy(claim: ClaimedRun): FrozenPolicySnapshot {
   const planning = record(policy?.planning);
   const roles = record(policy?.roles);
   const executor = record(roles?.executor);
+  const synthesizer = record(roles?.synthesizer);
+  const fallback = record(policy?.fallback);
   const planningSelectors = planning?.selectors;
   const executorSelectors = executor?.selectors;
   if (!Array.isArray(planningSelectors) || !Array.isArray(executorSelectors)) {
@@ -114,6 +139,11 @@ function frozenPolicy(claim: ClaimedRun): FrozenPolicySnapshot {
     || snapshot?.resolvedMode !== claim.run.resolvedMode
     || snapshot?.yolo !== claim.run.yolo
     || snapshot?.reducedDeliberation !== claim.run.reducedDeliberation
+    || typeof planning?.count !== "number"
+    || !Number.isSafeInteger(planning.count)
+    || planning.count < 1
+    || (planning.diversityGroup !== undefined && planning.diversityGroup !== "provider_family")
+    || (fallback?.insufficientPlanners !== "single_planner" && fallback?.insufficientPlanners !== "block")
   ) {
     throw new Error("Run frozen planning policy does not match the claim");
   }
@@ -131,8 +161,22 @@ function frozenPolicy(claim: ClaimedRun): FrozenPolicySnapshot {
     yolo: claim.run.yolo,
     reducedDeliberation: claim.run.reducedDeliberation,
     policy: {
-      planning: { selectors: parseSelectors(planningSelectors) },
-      roles: { executor: { selectors: parseSelectors(executorSelectors) } },
+      planning: {
+        count: planning.count,
+        selectors: parseSelectors(planningSelectors),
+        ...(planning.diversityGroup === undefined
+          ? {}
+          : { diversityGroup: planning.diversityGroup as "provider_family" }),
+      },
+      roles: {
+        executor: { selectors: parseSelectors(executorSelectors) },
+        ...(Array.isArray(synthesizer?.selectors)
+          ? { synthesizer: { selectors: parseSelectors(synthesizer.selectors) } }
+          : {}),
+      },
+      fallback: {
+        insufficientPlanners: fallback.insufficientPlanners as "single_planner" | "block",
+      },
     },
   };
 }
@@ -181,6 +225,32 @@ function planPath(runDirectory: string, round: number): string {
     throw new Error("Invalid plan artifact path");
   }
   return path;
+}
+
+function candidatePath(runDirectory: string, round: number, ordinal: number): string {
+  const root = resolve(runDirectory);
+  const plansDirectory = resolve(root, "plans");
+  const roundDirectory = resolve(plansDirectory, `round-${round}`);
+  const path = resolve(roundDirectory, `candidate-${ordinal}.md`);
+  if (
+    dirname(plansDirectory) !== root
+    || dirname(roundDirectory) !== plansDirectory
+    || dirname(path) !== roundDirectory
+  ) {
+    throw new Error("Invalid candidate artifact path");
+  }
+  return path;
+}
+
+function persistReadOnlyFile(path: string, content: Buffer): void {
+  try {
+    writeFileSync(path, content, { flag: "wx", mode: 0o600 });
+    chmodSync(path, 0o400);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const existing = readPhysicalPlanFile(path);
+    if (!existing.equals(content)) throw new Error("Recovered plan artifact bytes do not match");
+  }
 }
 
 function expectedMetadata(claim: ClaimedRun, round: number, content: Buffer): PlanArtifactMetadata {
@@ -254,8 +324,7 @@ function persistPlan(
   const path = planPath(runDirectory, round);
   ensurePhysicalDirectory(resolve(runDirectory, "plans"));
   ensurePhysicalDirectory(dirname(path));
-  writeFileSync(path, content, { flag: "wx", mode: 0o600 });
-  chmodSync(path, 0o400);
+  persistReadOnlyFile(path, content);
   const metadata = expectedMetadata(claim, round, content);
   return repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
     kind: "agent.plan",
@@ -265,6 +334,79 @@ function persistPlan(
       ...metadata,
     },
   });
+}
+
+function persistCandidate(
+  repository: AgentRepository,
+  claim: ClaimedRun,
+  runDirectory: string,
+  round: number,
+  ordinal: number,
+  invocation: AgentInvocationRecord,
+  plan: string,
+): ArtifactRecord {
+  const safePlan = String(repository.sanitizeForPersistence(plan));
+  const content = Buffer.from(safePlan, "utf8");
+  const path = candidatePath(runDirectory, round, ordinal);
+  ensurePhysicalDirectory(resolve(runDirectory, "plans"));
+  ensurePhysicalDirectory(dirname(path));
+  persistReadOnlyFile(path, content);
+  const metadata = expectedMetadata(claim, round, content);
+  const artifact = repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+    kind: "agent.plan_candidate",
+    path,
+    metadata: {
+      label: `Planner ${ordinal} — ${invocation.profileId} (${invocation.providerFamily})`,
+      ...metadata,
+      planner_ordinal: ordinal,
+      invocation_id: invocation.id,
+    },
+  });
+  repository.recordDeliberationCandidate(claim.run.id, claim.run.attemptToken, {
+    workItemId: claim.workItem.id,
+    round,
+    plannerOrdinal: ordinal,
+    invocationId: invocation.id,
+    candidateArtifactId: artifact.id,
+  });
+  return artifact;
+}
+
+function readVerifiedCandidate(
+  artifact: ArtifactRecord,
+  claim: ClaimedRun,
+  runDirectory: string,
+  round: number,
+  ordinal: number,
+  invocation: AgentInvocationRecord,
+): { readonly label: string; readonly plan: string } {
+  if (artifact.kind !== "agent.plan_candidate") throw new Error("Artifact is not a plan candidate");
+  const path = candidatePath(runDirectory, round, ordinal);
+  if (resolve(artifact.path) !== path) throw new Error("Candidate artifact path is invalid");
+  const metadata = record(artifact.metadata);
+  const expected = expectedMetadata(claim, round, Buffer.alloc(0));
+  if (
+    metadata === undefined
+    || typeof metadata.bytes !== "number"
+    || !Number.isSafeInteger(metadata.bytes)
+    || metadata.bytes < 0
+    || typeof metadata.sha256 !== "string"
+    || !/^[0-9a-f]{64}$/.test(metadata.sha256)
+    || metadata.round !== round
+    || metadata.mode !== expected.mode
+    || metadata.selected_mode !== expected.selected_mode
+    || metadata.reduced_deliberation !== claim.run.reducedDeliberation
+    || metadata.media_type !== "text/markdown"
+    || metadata.planner_ordinal !== ordinal
+    || metadata.invocation_id !== invocation.id
+  ) {
+    throw new Error("Candidate artifact metadata is invalid");
+  }
+  const content = readVerifiedPlanFile(path, metadata.bytes, metadata.sha256);
+  return {
+    label: `Planner ${ordinal} — ${invocation.profileId} (${invocation.providerFamily})`,
+    plan: content.toString("utf8"),
+  };
 }
 
 function planHistory(
@@ -403,6 +545,364 @@ export function recoverPlanningCheckpoint(
   return true;
 }
 
+function unsupportedSelectionResult(repository: AgentRepository, error: ProfileSelectionError): AgentResult {
+  return {
+    status: "unsupported",
+    output: "",
+    error: String(repository.sanitizeForPersistence(error.message)),
+  };
+}
+
+function settleDeliberationStage(
+  repository: AgentRepository,
+  claim: ClaimedRun,
+  stageKey: "plan" | "synthesis",
+  result: AgentResult,
+  inputError: string,
+): AgentResult {
+  const settled = result.status === "needs_input"
+    ? failedResult(repository, inputError)
+    : result;
+  repository.transitionRunStage(
+    claim.run.id,
+    claim.run.attemptToken,
+    stageKey,
+    settled.status === "cancelled" ? "cancelled" : "failed",
+    {
+      errorSummary: settled.status === "failed" || settled.status === "unsupported"
+        ? String(repository.sanitizeForPersistence(settled.error))
+        : undefined,
+    },
+  );
+  return settled;
+}
+
+function validatePreselection(
+  selected: readonly ResolvedAgentProfile[],
+  count: number,
+  diverse: boolean,
+): readonly ResolvedAgentProfile[] {
+  if (selected.length !== count) {
+    throw new ProfileSelectionError(
+      "insufficient_provider_diversity",
+      `Expected ${count} preselected profiles; received ${selected.length}`,
+    );
+  }
+  if (diverse && new Set(selected.map(({ profile }) => profile.providerFamily)).size !== count) {
+    throw new ProfileSelectionError(
+      "insufficient_provider_diversity",
+      `Expected ${count} distinct provider families`,
+    );
+  }
+  return selected;
+}
+
+async function executeDeliberatePlanning(
+  repository: AgentRepository,
+  originalClaim: ClaimedRun,
+  handlers: PlanningStageHandlers,
+): Promise<PlanningStageOutcome> {
+  let claim = originalClaim;
+  let policy = frozenPolicy(claim);
+  const stages = repository.listRunStages(claim.run.id);
+  const planStage = stages.find(({ stageKey }) => stageKey === "plan");
+  const synthesisStage = stages.find(({ stageKey }) => stageKey === "synthesis");
+  const planReview = stages.find(({ stageKey }) => stageKey === "plan_review");
+  if (!planStage || !synthesisStage || !planReview) {
+    throw new Error("Deliberate run has no deliberation stages");
+  }
+  if (
+    planStage.status === "passed"
+    && synthesisStage.status === "passed"
+    && planReview.status === "waiting_for_human"
+  ) {
+    return { kind: "waiting_for_plan_review" };
+  }
+  if (
+    (
+      planStage.status !== "pending"
+      && planStage.status !== "retrying"
+      && planStage.status !== "running"
+      && !(planStage.status === "passed" && synthesisStage.status === "running")
+    )
+    || (synthesisStage.status !== "pending" && synthesisStage.status !== "running")
+    || planReview.status !== "pending"
+  ) {
+    throw new Error("Deliberate planning stages are out of order");
+  }
+  if (!handlers.preselectProfiles) {
+    throw new Error("Deliberate planning handlers are not installed");
+  }
+
+  const plannerCapabilities = policy.policy.planning.selectors.map(({ capability }) => capability);
+  const synthesizerSelectors = policy.policy.roles.synthesizer?.selectors;
+  if (!synthesizerSelectors) throw new Error("Deliberate policy has no synthesizer role");
+  const synthesizerCapabilities = synthesizerSelectors.map(({ capability }) => capability);
+  let plannerProfiles: readonly ResolvedAgentProfile[];
+  let synthesizerProfiles: readonly ResolvedAgentProfile[];
+  try {
+    try {
+      plannerProfiles = validatePreselection(
+        await handlers.preselectProfiles({
+          role: "planner",
+          requiredCapabilities: plannerCapabilities,
+          count: policy.policy.planning.count,
+          diversityGroup: policy.policy.planning.diversityGroup,
+        }),
+        policy.policy.planning.count,
+        policy.policy.planning.diversityGroup === "provider_family",
+      );
+    } catch (error) {
+      if (
+        !(error instanceof ProfileSelectionError)
+        || error.code !== "insufficient_provider_diversity"
+        || policy.policy.fallback.insufficientPlanners !== "single_planner"
+      ) throw error;
+      plannerProfiles = validatePreselection(
+        await handlers.preselectProfiles({
+          role: "planner",
+          requiredCapabilities: plannerCapabilities,
+          count: 1,
+        }),
+        1,
+        false,
+      );
+    }
+    synthesizerProfiles = validatePreselection(
+      await handlers.preselectProfiles({
+        role: "synthesizer",
+        requiredCapabilities: synthesizerCapabilities,
+        count: 1,
+      }),
+      1,
+      false,
+    );
+    if (plannerProfiles.length < policy.policy.planning.count) {
+      const run = repository.recordReducedDeliberation(claim.run.id, claim.run.attemptToken);
+      claim = { ...claim, run };
+      policy = frozenPolicy(claim);
+    }
+  } catch (error) {
+    if (!(error instanceof ProfileSelectionError)) throw error;
+    if (planStage.status !== "running") {
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+    }
+    const result = unsupportedSelectionResult(repository, error);
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "failed", {
+      errorSummary: result.status === "unsupported" ? result.error : undefined,
+    });
+    return { kind: "result", result };
+  }
+  if (!handlers.synthesize || !handlers.startInvocation) {
+    throw new Error("Deliberate planning handlers are not installed");
+  }
+
+  if (planStage.status === "pending" || planStage.status === "retrying") {
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+  }
+  const history = planHistory(repository, claim, handlers.runDirectory);
+  const round = history.length + 1;
+  const allCandidates = repository.listDeliberationCandidates(claim.workItem.id, claim.run.id);
+  const currentCandidates = allCandidates.filter((candidate) => candidate.round === round);
+  const invocations = repository.listAgentInvocations(claim.workItem.id, claim.run.id);
+  const invocationById = new Map(invocations.map((invocation) => [invocation.id, invocation]));
+  const usedInvocationIds = new Set(allCandidates.map(({ invocationId }) => invocationId));
+  const candidateInputs: Array<{ label: string; plan: string; artifactId: string }> = [];
+
+  for (let index = 0; index < plannerProfiles.length; index += 1) {
+    const ordinal = index + 1;
+    const existing = currentCandidates.find((candidate) => candidate.plannerOrdinal === ordinal);
+    if (existing) {
+      const invocation = invocationById.get(existing.invocationId);
+      const artifact = repository.getArtifact(existing.candidateArtifactId);
+      if (!invocation || !artifact) throw new Error("Deliberation candidate checkpoint is incomplete");
+      candidateInputs.push({
+        ...readVerifiedCandidate(artifact, claim, handlers.runDirectory, round, ordinal, invocation),
+        artifactId: artifact.id,
+      });
+      continue;
+    }
+
+    const selected = plannerProfiles[index]!;
+    let invocation = invocations.find((candidate) => (
+      candidate.stageKey === "plan"
+      && candidate.role === "planner"
+      && candidate.status === "finished"
+      && !usedInvocationIds.has(candidate.id)
+    ));
+    let result: AgentResult;
+    if (invocation) {
+      if (
+        invocation.profileId !== selected.profile.id
+        || invocation.profileHash !== selected.profileHash
+        || invocation.result === undefined
+      ) {
+        throw new Error("Recovered planner invocation does not match its selected profile");
+      }
+      result = invocation.result;
+    } else {
+      const started = await handlers.startInvocation({
+        stageKey: "plan",
+        role: "planner",
+        requiredCapabilities: plannerCapabilities,
+        resolvedProfile: selected,
+      });
+      invocation = started.invocation;
+      result = await handlers.plan(
+        buildPlanningPrompt({
+          workItem: safeWorkItem(repository, claim.workItem),
+          mode: "plan",
+          role: role(policy.policy.planning.selectors),
+          priorPlans: history,
+        }),
+        started.profile,
+        invocation,
+      );
+    }
+    if (result.status !== "completed") {
+      return {
+        kind: "result",
+        result: settleDeliberationStage(
+          repository,
+          claim,
+          "plan",
+          result,
+          "Planner input requests are not supported at the plan gate",
+        ),
+      };
+    }
+    if (invocation === undefined) throw new Error("Completed planner invocation is missing");
+    let decision;
+    try {
+      decision = parsePlanningOutput(result.output, "plan");
+    } catch (error) {
+      const failed = failedResult(repository, error);
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "failed", {
+        errorSummary: failed.status === "failed" ? failed.error : undefined,
+      });
+      return { kind: "result", result: failed };
+    }
+    if (decision.decision !== "plan") throw new Error("Deliberate planner did not produce a plan");
+    const artifact = persistCandidate(
+      repository,
+      claim,
+      handlers.runDirectory,
+      round,
+      ordinal,
+      invocation,
+      decision.plan,
+    );
+    usedInvocationIds.add(invocation.id);
+    candidateInputs.push({
+      ...readVerifiedCandidate(artifact, claim, handlers.runDirectory, round, ordinal, invocation),
+      artifactId: artifact.id,
+    });
+  }
+
+  if (planStage.status !== "passed") {
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "passed");
+  }
+  if (synthesisStage.status !== "running") {
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "synthesis", "running");
+  }
+  const existingSynthesis = repository.getDeliberationSynthesis(claim.workItem.id, claim.run.id, round);
+  if (existingSynthesis) {
+    const artifact = repository.getArtifact(existingSynthesis.synthesizedArtifactId);
+    if (!artifact) throw new Error("Deliberation synthesis checkpoint is incomplete");
+    readVerifiedPlan(artifact, claim, handlers.runDirectory, round);
+    const metadata = parsePlanMetadata(artifact, claim, round);
+    repository.pauseRunForPlanReview(claim.run.id, claim.run.attemptToken, {
+      artifactId: artifact.id,
+      artifactHash: metadata.sha256,
+    });
+    return { kind: "waiting_for_plan_review" };
+  }
+
+  const synthesisIds = new Set(Array.from({ length: round - 1 }, (_, offset) => (
+    repository.getDeliberationSynthesis(claim.workItem.id, claim.run.id, offset + 1)?.invocationId
+  )).filter((id): id is string => id !== undefined));
+  const synthesizerProfile = synthesizerProfiles[0]!;
+  let synthesisInvocation = repository.listAgentInvocations(claim.workItem.id, claim.run.id)
+    .find((invocation) => (
+      invocation.stageKey === "synthesis"
+      && invocation.role === "synthesizer"
+      && invocation.status === "finished"
+      && !synthesisIds.has(invocation.id)
+    ));
+  let synthesisResult: AgentResult;
+  if (synthesisInvocation) {
+    if (
+      synthesisInvocation.profileId !== synthesizerProfile.profile.id
+      || synthesisInvocation.profileHash !== synthesizerProfile.profileHash
+      || synthesisInvocation.result === undefined
+    ) {
+      throw new Error("Recovered synthesis invocation does not match its selected profile");
+    }
+    synthesisResult = synthesisInvocation.result;
+  } else {
+    const started = await handlers.startInvocation({
+      stageKey: "synthesis",
+      role: "synthesizer",
+      requiredCapabilities: synthesizerCapabilities,
+      resolvedProfile: synthesizerProfile,
+    });
+    synthesisInvocation = started.invocation;
+    synthesisResult = await handlers.synthesize(
+      buildSynthesisPrompt({
+        workItem: safeWorkItem(repository, claim.workItem),
+        role: role(synthesizerSelectors),
+        candidates: candidateInputs,
+      }),
+      started.profile,
+      synthesisInvocation,
+    );
+  }
+  if (synthesisResult.status !== "completed") {
+    return {
+      kind: "result",
+      result: settleDeliberationStage(
+        repository,
+        claim,
+        "synthesis",
+        synthesisResult,
+        "Synthesizer input requests are not supported at the plan gate",
+      ),
+    };
+  }
+  if (synthesisInvocation === undefined) throw new Error("Completed synthesis invocation is missing");
+  let synthesisDecision;
+  try {
+    synthesisDecision = parsePlanningOutput(synthesisResult.output, "plan");
+  } catch (error) {
+    const failed = failedResult(repository, error);
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "synthesis", "failed", {
+      errorSummary: failed.status === "failed" ? failed.error : undefined,
+    });
+    return { kind: "result", result: failed };
+  }
+  if (synthesisDecision.decision !== "plan") throw new Error("Synthesizer did not produce a plan");
+  const artifact = persistPlan(
+    repository,
+    claim,
+    handlers.runDirectory,
+    round,
+    synthesisDecision.plan,
+  );
+  repository.recordDeliberationSynthesis(claim.run.id, claim.run.attemptToken, {
+    workItemId: claim.workItem.id,
+    round,
+    invocationId: synthesisInvocation.id,
+    synthesizedArtifactId: artifact.id,
+    candidateIds: candidateInputs.map(({ artifactId }) => artifactId),
+  });
+  const metadata = parsePlanMetadata(artifact, claim, round);
+  repository.pauseRunForPlanReview(claim.run.id, claim.run.attemptToken, {
+    artifactId: artifact.id,
+    artifactHash: metadata.sha256,
+  });
+  return { kind: "waiting_for_plan_review" };
+}
+
 export async function executePlanningStages(
   repository: AgentRepository,
   claim: ClaimedRun,
@@ -432,13 +932,22 @@ export async function executePlanningStages(
   if (prepared !== undefined) return { kind: "result", result: prepared };
   const stages = repository.listRunStages(claim.run.id);
   const plan = stages.find(({ stageKey }) => stageKey === "plan");
+  const synthesis = stages.find(({ stageKey }) => stageKey === "synthesis");
   const planReview = stages.find(({ stageKey }) => stageKey === "plan_review");
   if (!plan || !planReview) throw new Error("Planning run has no planning stages");
 
-  if (plan.status === "passed" && planReview.status === "waiting_for_human") {
+  if (
+    plan.status === "passed"
+    && (mode !== "deliberate" || synthesis?.status === "passed")
+    && planReview.status === "waiting_for_human"
+  ) {
     return { kind: "waiting_for_plan_review" };
   }
-  if (plan.status === "passed" && (planReview.status === "passed" || planReview.status === "skipped")) {
+  if (
+    plan.status === "passed"
+    && (mode !== "deliberate" || synthesis?.status === "passed")
+    && (planReview.status === "passed" || planReview.status === "skipped")
+  ) {
     if (mode === "plan_only") throw new Error("Plan-only run cannot execute");
     const result = await executeGeneralStages(repository, claim, {
       prepare: handlers.prepare,
@@ -457,6 +966,12 @@ export async function executePlanningStages(
     });
     return { kind: "result", result };
   }
+  if (mode === "deliberate") {
+    if (continuation?.inputGateId !== undefined) {
+      throw new Error("Planning workflow stages are out of order");
+    }
+    return executeDeliberatePlanning(repository, claim, handlers);
+  }
   if (
     (plan.status !== "pending" && plan.status !== "retrying")
     || planReview.status !== "pending"
@@ -467,7 +982,7 @@ export async function executePlanningStages(
 
   repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
   const history = planHistory(repository, claim, handlers.runDirectory);
-  const invocationMode = mode === "agent_selected" && history.length > 0 ? "plan" : mode;
+  const invocationMode: PlanningMode = mode === "agent_selected" && history.length > 0 ? "plan" : mode;
   const policy = frozenPolicy(claim);
   let plannerResult: AgentResult;
   try {

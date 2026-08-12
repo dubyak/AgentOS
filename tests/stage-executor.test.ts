@@ -24,7 +24,7 @@ afterEach(() => {
 function createClaim(
   sensitiveValues: readonly string[] = [],
   workflow: "general" | "coding" = "general",
-  mode: "direct" | "plan" = "direct",
+  mode: "direct" | "plan" | "deliberate" = "direct",
   yolo = false,
 ): {
   repository: AgentRepository;
@@ -198,6 +198,25 @@ describe("executeGeneralStages", () => {
       { stageKey: "execute", status: "running" },
       { stageKey: "review", status: "pending" },
     ]);
+  });
+
+  it("preserves deliberate selection as direct execution under YOLO", async () => {
+    const { repository, claim } = createClaim([], "general", "deliberate", true);
+
+    const result = await executeGeneralStages(repository, claim, {
+      prepare: () => {},
+      execute: async () => ({ status: "completed", artifacts: [], output: "fast", exitCode: 0 }),
+    });
+
+    expect(result).toMatchObject({ status: "completed", output: "fast" });
+    expect(repository.listRunStages(claim.run.id).map(({ stageKey, status }) => ({ stageKey, status })))
+      .toEqual([
+        { stageKey: "prepare", status: "passed" },
+        { stageKey: "plan", status: "skipped" },
+        { stageKey: "plan_review", status: "skipped" },
+        { stageKey: "execute", status: "running" },
+        { stageKey: "review", status: "skipped" },
+      ]);
   });
 
   it("starts execution after an approved plan without repeating passed stages", async () => {

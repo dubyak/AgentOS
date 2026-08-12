@@ -4,6 +4,7 @@ import type { WorkItem } from "../src/core/schema.js";
 import {
   buildExecutionPrompt,
   buildPlanningPrompt,
+  buildSynthesisPrompt,
   parsePlanningOutput,
 } from "../src/runner/planning.js";
 
@@ -143,6 +144,40 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`);
     });
 
     expect(prompt).toContain(`## Approved plan\n${approvedPlan}`);
+  });
+
+  it("builds synthesis context from labeled candidate plans", () => {
+    const prompt = buildSynthesisPrompt({
+      workItem: workItem(),
+      role: "Required capabilities: synthesis",
+      candidates: [
+        { label: "Planner 1 — codex_local (openai)", plan: "# Candidate one" },
+        { label: "Planner 2 — claude_local (anthropic)", plan: "# Candidate two" },
+      ],
+    });
+
+    expect(prompt).toBe(`# AgentOS plan synthesis invocation
+## Work item
+Title: Migrate the planner
+Workflow: coding
+Classification: internal
+Selected project: AgentOS
+## Original instructions
+Prepare a safe migration
+## Synthesis role
+Required capabilities: synthesis
+## Verified candidate plans
+### Planner 1 — codex_local (openai)
+# Candidate one
+### Planner 2 — claude_local (anthropic)
+# Candidate two
+## Current objective
+Synthesize the strongest parts of the verified candidates into one explicit plan.
+## Required result envelope
+Return exactly one JSON object and no surrounding prose.
+For completion: {"status":"completed","output":"{\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}","artifacts":[]}
+For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}
+For failure: {"status":"failed","error":"<error>","retryable":false}`);
   });
 
   it("enforces the 160000-byte UTF-8 context limit", () => {

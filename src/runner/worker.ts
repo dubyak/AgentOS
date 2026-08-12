@@ -1023,7 +1023,12 @@ export class Worker {
               return settledInvocation.result;
             };
             const startRecordedInvocation = async (
-              spec: { readonly stageKey: string; readonly role: string; readonly requiredCapabilities: readonly string[] },
+              spec: {
+                readonly stageKey: string;
+                readonly role: string;
+                readonly requiredCapabilities: readonly string[];
+                readonly resolvedProfile?: ResolvedAgentProfile;
+              },
             ) => {
               if (recoveredInvocation === undefined) return this.startInvocation(claim, spec);
               const invocation = recoveredInvocation;
@@ -1046,11 +1051,29 @@ export class Worker {
               };
             };
             if (versionedPolicyWorkflow) {
+              const preselectProfiles = async (spec: {
+                readonly role: "planner" | "synthesizer";
+                readonly requiredCapabilities: readonly string[];
+                readonly count: number;
+              }): Promise<readonly ResolvedAgentProfile[]> => {
+                const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
+                const request = {
+                  role: spec.role,
+                  requiredCapabilities: spec.requiredCapabilities,
+                  classification: claim.workItem.classification ?? "internal",
+                  requestedEngine: claim.workItem.requested_engine,
+                } as const;
+                return spec.count === 1
+                  ? [this.profileRegistry.resolve(request, availability)]
+                  : this.profileRegistry.resolveDiverse(request, availability, spec.count);
+              };
               const outcome = await executePlanningStages(this.repository, claim, {
                 runDirectory,
                 prepare: () => {},
+                preselectProfiles,
                 startInvocation: startRecordedInvocation,
                 plan: startProfileAdapter,
+                synthesize: startProfileAdapter,
                 execute: startProfileAdapter,
               }, options.continuationGateId === undefined
                 ? undefined

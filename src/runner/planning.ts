@@ -39,6 +39,18 @@ export interface ExecutionPromptInput {
   readonly sensitiveValues?: readonly string[];
 }
 
+export interface SynthesisCandidate {
+  readonly label: string;
+  readonly plan: string;
+}
+
+export interface SynthesisPromptInput {
+  readonly workItem: WorkItem;
+  readonly role: string;
+  readonly candidates: readonly SynthesisCandidate[];
+  readonly sensitiveValues?: readonly string[];
+}
+
 function originalInstructions(workItem: WorkItem): string {
   const { payload } = workItem;
   if (typeof payload === "string") return payload;
@@ -137,6 +149,27 @@ export function parsePlanningOutput(
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Planning output protocol error: ${message}`);
   }
+}
+
+export function buildSynthesisPrompt(input: SynthesisPromptInput): string {
+  const redactedInput = redactInput(input, input.sensitiveValues);
+  const lines = [
+    "# AgentOS plan synthesis invocation",
+    ...workItemLines(redactedInput.workItem),
+    "## Synthesis role",
+    redactedInput.role,
+    "## Verified candidate plans",
+  ];
+  for (const candidate of redactedInput.candidates) {
+    lines.push(`### ${candidate.label}`, candidate.plan);
+  }
+  lines.push(
+    "## Current objective",
+    "Synthesize the strongest parts of the verified candidates into one explicit plan.",
+    "## Required result envelope",
+    planningResultEnvelope("plan"),
+  );
+  return assertContextSize(lines.join("\n"), "Planning");
 }
 
 export function buildExecutionPrompt(input: ExecutionPromptInput): string {
