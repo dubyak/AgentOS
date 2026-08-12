@@ -3,6 +3,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -17,12 +18,14 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { ARTICLE_MANIFEST_END, ARTICLE_MANIFEST_START } from "../src/article/manifest.js";
 import { openDatabase } from "../src/db/database.js";
-import { AgentRepository } from "../src/db/repository.js";
+import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
 import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
+import { ProfileRegistry } from "../src/runner/profile-registry.js";
 import { parseAgentResultEnvelope } from "../src/runner/result-contract.js";
 import { Worker } from "../src/runner/worker.js";
 import { ArticleWorkflow } from "../src/workflows/article-workflow.js";
+import { ARTICLE_WORKFLOW_PACK } from "../src/workflows/pack.js";
 
 const SOURCE_EVENT_ID = `url:${"a".repeat(64)}`;
 const RAW_BASENAME = "article--aaaaaaaaaaaa.md";
@@ -50,7 +53,10 @@ function writeFile(path: string, content: string): void {
   writeFileSync(path, content);
 }
 
-function createFixture(sensitiveValues: readonly string[] = []) {
+function createFixture(
+  sensitiveValues: readonly string[] = [],
+  profileRegistry?: ProfileRegistry,
+) {
   const root = mkdtempSync(join(tmpdir(), "agentos-article-workflow-"));
   const database = openDatabase(join(root, "agentos.sqlite"));
   cleanups.push(() => {
@@ -65,7 +71,7 @@ function createFixture(sensitiveValues: readonly string[] = []) {
   writeFile(join(wikiRoot, "index.md"), ORIGINAL_INDEX);
   writeFile(join(wikiRoot, "wiki", "overview.md"), "# Overview\n");
   writeFile(join(wikiRoot, "raw", RAW_BASENAME), "# Agent Harnesses at Anthropic\n\nDurable article body.\n");
-  const repository = new AgentRepository(database, { sensitiveValues });
+  const repository = new AgentRepository(database, { sensitiveValues, profileRegistry });
   const item = repository.ingest({
     source: "openclaw_article",
     source_event_id: SOURCE_EVENT_ID,
@@ -159,15 +165,201 @@ function workerFor(
   fixture: ReturnType<typeof createFixture>,
   adapter: AgentAdapter,
   articleContextMaxBytes = 160_000,
+  options: { profileRegistry?: ProfileRegistry } = {},
 ): Worker {
   return new Worker(fixture.repository, {
     adapters: [adapter],
     runtimeDirectory: fixture.runtimeDirectory,
     article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes },
+    ...options,
   });
 }
 
 describe("article workflow orchestration", () => {
+  it("blocks an execution-only profile before Article provider launch", async () => {
+    const profileRegistry = new ProfileRegistry([{
+      id: "generic_fake",
+      version: "1.0.0",
+      adapter: "fake",
+      providerFamily: "test",
+      authMode: "fixture",
+      executionLocation: "local",
+      capabilities: ["execution"],
+      classifications: ["internal"],
+      fixtureOnly: true,
+    }]);
+    const fixture = createFixture([], profileRegistry);
+    const adapter = new StubAdapter([{ status: "completed", artifacts: [], output: manifestOutput() }]);
+    fixture.database.prepare("UPDATE work_items SET requested_engine = ? WHERE id = ?")
+      .run("generic_fake", fixture.item.id);
+
+    await workerFor(fixture, adapter, 160_000, { profileRegistry }).tick();
+
+    expect(adapter.calls).toBe(0);
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+  });
+
+  it("freezes the Article pack contract and exact provider prompt in immutable context", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([{
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "The target scope is required.",
+      suggestedAssumptions: [],
+    }]);
+
+    await workerFor(fixture, adapter).tick();
+
+    const run = fixture.repository.listRuns(fixture.item.id)[0]!;
+    const context = JSON.parse(readFileSync(
+      join(fixture.runtimeDirectory, "runs", run.id, "article-context.json"),
+      "utf8",
+    )) as Record<string, unknown>;
+    const providerPrompt = JSON.parse(readFileSync(
+      join(
+        fixture.runtimeDirectory,
+        "runs",
+        run.id,
+        "article-context",
+        "provider-prompts",
+        readdirSync(join(
+          fixture.runtimeDirectory,
+          "runs",
+          run.id,
+          "article-context",
+          "provider-prompts",
+        ))[0]!,
+      ),
+      "utf8",
+    )) as Record<string, unknown>;
+
+    expect(context.workflow_pack_contract_sha256).toBe(ARTICLE_WORKFLOW_PACK.contractHash);
+    expect(context.workflow_instructions).toEqual(expect.any(String));
+    expect(providerPrompt.workflow_pack_contract_sha256).toBe(ARTICLE_WORKFLOW_PACK.contractHash);
+    expect(providerPrompt.prompt_sha256).toBe(sha256(adapter.requests[0]!.prompt));
+  });
+
+  it("blocks recovery when the frozen Article pack contract no longer matches", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "The target scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: manifestOutput() },
+    ]);
+    const worker = workerFor(fixture, adapter);
+
+    await worker.tick();
+
+    const run = fixture.repository.listRuns(fixture.item.id)[0]!;
+    const manifestPath = join(fixture.runtimeDirectory, "runs", run.id, "article-context.json");
+    chmodSync(manifestPath, 0o600);
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+    manifest.workflow_pack_contract_sha256 = "b".repeat(64);
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    chmodSync(manifestPath, 0o400);
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "captured article");
+
+    await worker.tick();
+
+    expect(adapter.calls).toBe(1);
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+  });
+
+  it("reconciles a persisted Article context after a pre-recorder crash before provider launch", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([{
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "The target scope is required.",
+      suggestedAssumptions: [],
+    }]);
+    const originalRecordArtifact = fixture.repository.recordRunArtifact.bind(fixture.repository);
+    let interrupted = false;
+    fixture.repository.recordRunArtifact = (runId, attemptToken, input) => {
+      if (!interrupted && input.kind === "article.context") {
+        interrupted = true;
+        throw new RunAttemptNotActiveError();
+      }
+      return originalRecordArtifact(runId, attemptToken, input);
+    };
+
+    await workerFor(fixture, adapter).tick();
+
+    fixture.repository.recordRunArtifact = originalRecordArtifact;
+    const staleRun = fixture.repository.listRuns(fixture.item.id)[0]!;
+    expect(existsSync(join(fixture.runtimeDirectory, "runs", staleRun.id, "article-context.json"))).toBe(true);
+    expect(fixture.repository.listArtifacts(fixture.item.id)).toEqual([]);
+    fixture.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", staleRun.id);
+
+    await new Worker(fixture.repository, {
+      adapters: [adapter],
+      runtimeDirectory: fixture.runtimeDirectory,
+      article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes: 160_000 },
+      recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(adapter.calls).toBe(1);
+    expect(fixture.repository.listArtifacts(fixture.item.id).map(({ kind }) => kind)).toEqual([
+      "article.context",
+    ]);
+    expect(fixture.repository.events(fixture.item.id).filter(({ type }) => type === "article.context_selected"))
+      .toHaveLength(1);
+  });
+
+  it("continues an actual legacy unversioned Article run from its persisted context", async () => {
+    const fixture = createFixture();
+    const now = "2026-08-12T00:00:00.000Z";
+    const runId = crypto.randomUUID();
+    const attemptToken = crypto.randomUUID();
+    fixture.database.prepare("UPDATE work_items SET state = 'running' WHERE id = ?")
+      .run(fixture.item.id);
+    fixture.database.prepare(`
+      INSERT INTO runs (
+        id, work_item_id, status, engine, attempt_number, attempt_token, lease_expires_at, started_at,
+        created_at, updated_at
+      ) VALUES (?, ?, 'running', 'fake', 1, ?, '2099-01-01T00:00:00.000Z', ?, ?, ?)
+    `).run(runId, fixture.item.id, attemptToken, now, now, now);
+    mkdirSync(join(fixture.runtimeDirectory, "runs", runId, "home"), { recursive: true, mode: 0o700 });
+    const recorder = {
+      assertActive: () => fixture.repository.assertRunAttemptActive(runId, attemptToken),
+      event: (type: string, data: unknown) => fixture.repository.recordRunEvent(runId, attemptToken, type, data),
+      artifact: (input: Parameters<AgentRepository["recordRunArtifact"]>[2]) => (
+        fixture.repository.recordRunArtifact(runId, attemptToken, input)
+      ),
+    };
+    new ArticleWorkflow({
+      vaultRoot: fixture.vaultRoot,
+      wikiRoot: fixture.wikiRoot,
+      contextMaxBytes: 160_000,
+    }).prepare(fixture.item, join(fixture.runtimeDirectory, "runs", runId), recorder);
+    fixture.repository.ensureSyntheticAgentStage(runId, attemptToken);
+    fixture.repository.transitionRunStage(runId, attemptToken, "execute", "running");
+    const paused = fixture.repository.pauseRunForInput(runId, attemptToken, {
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "The target scope is required.",
+      suggestedAssumptions: [],
+    });
+    if (paused.kind !== "waiting") throw new Error("Expected legacy Article input gate");
+    fixture.repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, "captured article");
+
+    const adapter = new StubAdapter([{ status: "completed", artifacts: [], output: manifestOutput() }]);
+    await workerFor(fixture, adapter).tick();
+
+    expect(fixture.repository.listRuns(fixture.item.id)[0]).toMatchObject({
+      id: runId,
+      workflowId: undefined,
+      workflowVersion: undefined,
+    });
+    expect(adapter.calls).toBe(1);
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+  });
+
   it("redacts configured credentials from the Article context prompt", async () => {
     const credential = "article-credential-secret";
     const fixture = createFixture([credential]);

@@ -5,6 +5,7 @@ import {
   constants,
   fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readFileSync,
   writeFileSync,
@@ -40,6 +41,7 @@ export interface PreparedArticleWorkflow {
 export interface ArticlePreparationOptions {
   snapshot: "new" | "if_present" | "required";
   continuationPrompt?: string;
+  workflowPackContractHash?: string;
 }
 
 export interface CompletedArticleWorkflow {
@@ -149,6 +151,7 @@ export class ArticleWorkflow {
       ? loadArticleContextPack(item, {
           runDirectory,
           workflowInstructions,
+          workflowPackContractHash: preparation.workflowPackContractHash,
           wikiRoot: this.options.wikiRoot,
           maxBytes: this.options.contextMaxBytes,
         })
@@ -158,6 +161,7 @@ export class ArticleWorkflow {
           runDirectory,
           maxBytes: this.options.contextMaxBytes,
           workflowInstructions,
+          workflowPackContractHash: preparation.workflowPackContractHash,
         });
     const prompt = preparation.continuationPrompt === undefined
       ? context.prompt
@@ -175,6 +179,7 @@ export class ArticleWorkflow {
       metadata: {
         label: "Article context",
         media_type: "application/json",
+        sha256: context.manifestSha256,
         selected_paths: context.selectedPaths,
         total_bytes: context.totalBytes,
       },
@@ -184,6 +189,24 @@ export class ArticleWorkflow {
       total_bytes: context.totalBytes,
     });
     return { prompt, context };
+  }
+
+  freezeProviderPrompt(
+    runDirectory: string,
+    prompt: string,
+    workflowPackContractHash: string,
+  ): void {
+    const hash = createHash("sha256").update(prompt, "utf8").digest("hex");
+    const directory = join(runDirectory, "article-context", "provider-prompts");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    writeImmutable(
+      join(directory, `${hash}.json`),
+      `${JSON.stringify({
+        workflow_pack_contract_sha256: workflowPackContractHash,
+        prompt_sha256: hash,
+      }, null, 2)}\n`,
+      true,
+    );
   }
 
   complete(

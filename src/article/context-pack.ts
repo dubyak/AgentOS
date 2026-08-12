@@ -34,6 +34,7 @@ export class ArticleWorkflowBlockedError extends Error {
 export interface ArticleContextPack {
   prompt: string;
   manifestPath: string;
+  manifestSha256: string;
   selectedPaths: readonly string[];
   hashes: Readonly<Record<string, string>>;
   totalBytes: number;
@@ -53,6 +54,10 @@ interface CandidateFile extends ContextFile {
 
 const contextManifestSchema = z.object({
   source_event_id: z.string().min(1),
+  workflow_pack_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  workflow_instructions: z.string().min(1).optional(),
+  workflow_instructions_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  prompt_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   selected_paths: z.array(z.string().min(1)),
   total_bytes: z.number().int().nonnegative(),
   files: z.array(z.object({
@@ -308,6 +313,7 @@ export function buildArticleContextPack(
     runDirectory: string;
     maxBytes: number;
     workflowInstructions: string;
+    workflowPackContractHash?: string;
   },
 ): ArticleContextPack {
   if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) {
@@ -368,6 +374,12 @@ export function buildArticleContextPack(
   const manifestPath = join(options.runDirectory, "article-context.json");
   const manifest = {
     source_event_id: item.source_event_id,
+    ...(options.workflowPackContractHash === undefined ? {} : {
+      workflow_pack_contract_sha256: options.workflowPackContractHash,
+      workflow_instructions: options.workflowInstructions,
+      workflow_instructions_sha256: sha256(options.workflowInstructions),
+      prompt_sha256: sha256(prompt),
+    }),
     selected_paths: selectedPaths,
     total_bytes: totalBytes,
     files: [rawFile, ...selectedFiles].map((file) => ({
@@ -386,6 +398,7 @@ export function buildArticleContextPack(
   return {
     prompt,
     manifestPath,
+    manifestSha256: sha256(JSON.stringify(manifest, null, 2) + "\n"),
     selectedPaths,
     hashes,
     totalBytes,
@@ -397,6 +410,7 @@ export function loadArticleContextPack(
   options: {
     runDirectory: string;
     workflowInstructions: string;
+    workflowPackContractHash?: string;
     wikiRoot?: string;
     maxBytes?: number;
   },
@@ -426,6 +440,20 @@ export function loadArticleContextPack(
   const manifestResult = contextManifestSchema.safeParse(manifestValue);
   if (!manifestResult.success) throw blocked("Article context manifest is invalid");
   const manifest = manifestResult.data;
+  if (manifest.workflow_pack_contract_sha256 !== undefined) {
+    if (
+      options.workflowPackContractHash === undefined
+      || manifest.workflow_pack_contract_sha256 !== options.workflowPackContractHash
+      || manifest.workflow_instructions === undefined
+      || manifest.workflow_instructions_sha256 === undefined
+      || manifest.prompt_sha256 === undefined
+      || sha256(manifest.workflow_instructions) !== manifest.workflow_instructions_sha256
+    ) {
+      throw blocked("Article context workflow pack contract does not match the frozen context");
+    }
+  } else if (options.workflowPackContractHash !== undefined) {
+    throw blocked("Article context is missing the frozen workflow pack contract");
+  }
   if (manifest.source_event_id !== item.source_event_id) {
     throw blocked("Article context source event does not match the work item");
   }
@@ -475,19 +503,21 @@ export function loadArticleContextPack(
     item,
     rawFile,
     selectedFiles,
-    options.workflowInstructions,
+    manifest.workflow_instructions ?? options.workflowInstructions,
     options.wikiRoot ?? "",
   );
   const promptBytes = Buffer.byteLength(prompt, "utf8");
   if (
-    promptBytes > manifest.total_bytes
+    promptBytes !== manifest.total_bytes
     || (options.maxBytes !== undefined && promptBytes > options.maxBytes)
+    || (manifest.prompt_sha256 !== undefined && sha256(prompt) !== manifest.prompt_sha256)
   ) {
     throw blocked("Article context prompt exceeds the stored byte maximum");
   }
   return {
     prompt,
     manifestPath,
+    manifestSha256: sha256(manifestContent.toString("utf8")),
     selectedPaths: manifest.selected_paths,
     hashes: Object.fromEntries(selectedFiles.map((file) => [file.path, file.sha256])),
     totalBytes: manifest.total_bytes,

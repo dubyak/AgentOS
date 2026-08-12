@@ -235,7 +235,7 @@ const articlePolicy = {
   ...generalPolicy,
   defaultMode: "direct",
   roles: {
-    executor: { selectors: [{ capability: "execution" }] },
+    executor: { selectors: [{ capability: "article_writing" }, { capability: "obsidian_manifest" }] },
   },
   gates: {
     plan: "not_required",

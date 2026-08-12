@@ -200,7 +200,12 @@ function articleFinishInput(
 ): FinishRunInput {
   const output = redactedText(repository, result.output, maxOutputBytes);
   const errorSummary = redactedText(repository, result.errorSummary, maxOutputBytes);
-  if (result.state !== "completed" || claim.run.yolo) {
+  if (
+    result.state !== "completed"
+    || claim.run.yolo
+    || claim.run.workflowId !== "article"
+    || claim.run.workflowVersion === undefined
+  ) {
     return { state: result.state, output, errorSummary, exitCode: result.exitCode };
   }
   const payload = { output: output ?? null, exit_code: result.exitCode ?? null };
@@ -1095,11 +1100,43 @@ export class Worker {
                 ? "if_present"
                 : "new",
             continuationPrompt,
+            workflowPackContractHash: activeWorkflowPack?.workflowId === "article"
+              ? activeWorkflowPack.contractHash
+              : undefined,
           });
           prepared = {
             ...prepared,
             prompt: String(this.repository.sanitizeForPersistence(prepared.prompt)),
           };
+          const contextArtifacts = this.repository.listArtifacts(claim.workItem.id).filter((artifact) => (
+            artifact.runId === claim.run.id
+            && artifact.kind === "article.context"
+            && artifact.path === prepared!.context.manifestPath
+          ));
+          if (contextArtifacts.length > 1) {
+            throw new ArticleWorkflowBlockedError("Article context artifact checkpoint is ambiguous");
+          }
+          if (contextArtifacts.length === 0) {
+            recorder.artifact({
+              kind: "article.context",
+              path: prepared.context.manifestPath,
+              metadata: {
+                label: "Article context",
+                media_type: "application/json",
+                sha256: prepared.context.manifestSha256,
+                selected_paths: prepared.context.selectedPaths,
+                total_bytes: prepared.context.totalBytes,
+              },
+            });
+          }
+          if (!this.repository.events(claim.workItem.id).some((event) => (
+            event.runId === claim.run.id && event.type === "article.context_selected"
+          ))) {
+            recorder.event("article.context_selected", {
+              selected_paths: prepared.context.selectedPaths,
+              total_bytes: prepared.context.totalBytes,
+            });
+          }
           if (options.recoverArticleOutput) {
             const recoveredResult = recoveredArticleResult(
               this.repository,
@@ -1163,6 +1200,13 @@ export class Worker {
             ): Promise<AgentResult> => {
               if (profile === undefined || invocation === undefined) {
                 throw new Error("Recorded agent invocation is required before adapter launch");
+              }
+              if (activeWorkflowPack?.workflowId === "article") {
+                this.articleWorkflow.freezeProviderPrompt(
+                  runDirectory,
+                  prompt,
+                  activeWorkflowPack.contractHash,
+                );
               }
               if (invocation.status === "finished") {
                 if (invocation.result === undefined) {
