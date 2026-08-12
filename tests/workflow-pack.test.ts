@@ -32,7 +32,7 @@ import {
   PRESENTATION_WORKFLOW_V1,
   SLACK_TASK_WORKFLOW_V1,
 } from "../src/workflows/definition.js";
-import { buildExecutionPrompt, buildPlanningPrompt } from "../src/runner/planning.js";
+import { buildExecutionPrompt, buildPlanningPrompt, buildSynthesisPrompt } from "../src/runner/planning.js";
 
 const secret = "Bearer integration-secret";
 const payload = {
@@ -474,8 +474,26 @@ describe("Strategy workflow pack", () => {
       approvedPlan: "# Approved strategy plan",
       workflowPack: strategyPack,
     });
+    const plannerPrompt = buildPlanningPrompt({
+      workItem: strategyWorkItem(),
+      mode: "plan",
+      role: "planner",
+      workflowPack: strategyPack,
+    });
+    const synthesisPrompt = buildSynthesisPrompt({
+      workItem: strategyWorkItem(),
+      role: "synthesizer",
+      candidates: [
+        { label: "Candidate planner-a", plan: "# Candidate A\nStage the migration." },
+        { label: "Candidate planner-b", plan: "# Candidate B\nDelay until readiness is proven." },
+      ],
+    });
     expect(executionPrompt).toContain(STRATEGY_RESULT_SHAPE);
     expect(executionPrompt).toContain("Do not take, request, or dispatch any external action.");
+    expect(plannerPrompt).toContain('{\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}');
+    expect(plannerPrompt).not.toContain(STRATEGY_RESULT_SHAPE);
+    expect(synthesisPrompt).toContain("# Candidate A\nStage the migration.");
+    expect(synthesisPrompt).toContain("# Candidate B\nDelay until readiness is proven.");
     expect(parseWorkflowPackResult(strategyPack, JSON.stringify(fixtureStrategyResult)))
       .toMatchObject({ recommendation: "Launch in September with a staged migration and weekly risk review." });
     expect(() => parseWorkflowPackResult(strategyPack, JSON.stringify({

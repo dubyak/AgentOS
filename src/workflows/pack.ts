@@ -290,7 +290,7 @@ const strategyPackContract = workflowPackSchema.parse({
   outputReview: "required",
   resultArtifactKind: "strategy.memo",
   rolePrompts: {
-    planner: `Prepare a reviewable strategy plan only. Do not take, request, or dispatch any external action. The completed output must use exactly ${STRATEGY_RESULT_SHAPE}.`,
+    planner: "Prepare a reviewable strategy plan only. Do not take, request, or dispatch any external action. Use the required planning result envelope.",
     executor: `Produce a reviewable strategy memo only. Do not take, request, or dispatch any external action. The completed output must use exactly ${STRATEGY_RESULT_SHAPE}.`,
     direct: `Produce a reviewable strategy memo only. Do not take, request, or dispatch any external action. The completed output must use exactly ${STRATEGY_RESULT_SHAPE}.`,
   },

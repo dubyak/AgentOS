@@ -1353,10 +1353,34 @@ describe("Worker", () => {
     expect(run).toMatchObject({ workflowVersion: "1.0.0", resolvedMode: "deliberate" });
     expect(prompts.at(-1)).toContain("# Approved Strategy plan\nUse a staged September launch.");
     expect(prompts.at(-1)).not.toContain(strategySecret);
-    expect(profileRepository.listArtifacts(item.id).filter(({ kind }) => kind === "strategy.memo")).toHaveLength(1);
-    expect(profileRepository.listReviews(item.id).filter(({ action }) => action === "agent.output")).toHaveLength(1);
-    expect(profileRepository.listAgentInvocations(item.id).filter(({ stageKey }) => stageKey === "execute"))
-      .toHaveLength(1);
+    const execution = profileRepository.listAgentInvocations(item.id).find(({ stageKey }) => stageKey === "execute")!;
+    const memo = profileRepository.listArtifacts(item.id).filter(({ kind }) => kind === "strategy.memo");
+    const outputReviews = profileRepository.listReviews(item.id).filter(({ action }) => action === "agent.output");
+    const redactedOutput = JSON.stringify({
+      recommendation: "Launch in September with staged migration.",
+      options: [{ name: "Staged September launch", tradeoffs: ["Requires weekly risk review."] }],
+      assumptions: ["Readiness can be validated before the review."],
+      next_steps: ["Review the recommendation with leadership."],
+    });
+
+    expect(memo).toHaveLength(1);
+    expect(memo[0]).toMatchObject({
+      runId: run.id,
+      metadata: {
+        run_id: run.id,
+        execution_invocation_id: execution.id,
+        output_sha256: createHash("sha256").update(redactedOutput).digest("hex"),
+      },
+    });
+    expect(readFileSync(memo[0]!.path, "utf8")).not.toContain(strategySecret);
+    expect(outputReviews).toHaveLength(1);
+    expect(outputReviews[0]!.payload).toMatchObject({
+      output: redactedOutput,
+      workflow_pack_result: {
+        invocation_id: execution.id,
+        output_sha256: createHash("sha256").update(redactedOutput).digest("hex"),
+      },
+    });
   });
 
   it("executes Coding through the current direct compatibility path", async () => {
