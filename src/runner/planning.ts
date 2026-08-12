@@ -64,7 +64,9 @@ function originalInstructions(workItem: WorkItem): string {
     }
     if (workItem.workflow === "research") {
       const { project_files: _projectFiles, sources: _sources, ...remaining } = payload;
-      return JSON.stringify(remaining);
+      return Object.keys(remaining).length === 0
+        ? "No additional instructions were supplied."
+        : JSON.stringify(remaining);
     }
   }
   return JSON.stringify(payload);
@@ -90,7 +92,10 @@ function redactInput<T>(input: T, sensitiveValues: readonly string[] | undefined
   return redactForPersistence(input, sensitiveValues ?? []) as T;
 }
 
-function assertContextSize(context: string, kind: "Planning" | "Execution"): string {
+export function assertWorkflowPromptSize(
+  context: string,
+  kind: "Planning" | "Execution",
+): string {
   if (Buffer.byteLength(context, "utf8") > MAX_CONTEXT_BYTES) {
     throw new Error(`${kind} context exceeds ${MAX_CONTEXT_BYTES} bytes`);
   }
@@ -143,7 +148,7 @@ export function buildPlanningPrompt(input: PlanningPromptInput): string {
     "## Required result envelope",
     planningResultEnvelope(redactedInput.mode),
   );
-  return assertContextSize(lines.join("\n"), "Planning");
+  return assertWorkflowPromptSize(lines.join("\n"), "Planning");
 }
 
 export function parsePlanningOutput(
@@ -182,7 +187,7 @@ export function buildSynthesisPrompt(input: SynthesisPromptInput): string {
     "## Required result envelope",
     planningResultEnvelope("plan"),
   );
-  return assertContextSize(lines.join("\n"), "Planning");
+  return assertWorkflowPromptSize(lines.join("\n"), "Planning");
 }
 
 export function buildExecutionPrompt(input: ExecutionPromptInput): string {
@@ -203,5 +208,5 @@ export function buildExecutionPrompt(input: ExecutionPromptInput): string {
   if (redactedInput.continuationContext !== undefined) {
     lines.push("## Continuation context", redactedInput.continuationContext);
   }
-  return assertContextSize(lines.join("\n"), "Execution");
+  return assertWorkflowPromptSize(lines.join("\n"), "Execution");
 }

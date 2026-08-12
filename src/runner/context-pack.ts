@@ -26,6 +26,12 @@ function originalInstructions(workItem: WorkItem): string {
       const candidate = payload[key];
       if (typeof candidate === "string") return candidate;
     }
+    if (workItem.workflow === "research") {
+      const { project_files: _projectFiles, sources: _sources, ...remaining } = payload;
+      return Object.keys(remaining).length === 0
+        ? "No additional instructions were supplied."
+        : JSON.stringify(remaining);
+    }
   }
   return JSON.stringify(payload);
 }

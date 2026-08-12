@@ -1070,7 +1070,12 @@ export class Worker {
                 const manifestPath = join(runDirectory, "research-context-manifest.json");
                 researchContext = snapshotRequired || existsSync(manifestPath)
                   ? loadResearchContext(claim.workItem, runDirectory)
-                  : prepareResearchContext(claim.workItem, runDirectory, this.repository);
+                  : prepareResearchContext(
+                      claim.workItem,
+                      runDirectory,
+                      this.repository,
+                      claim.run.attemptToken,
+                    );
               };
               if (
                 claim.workItem.workflow === "research"

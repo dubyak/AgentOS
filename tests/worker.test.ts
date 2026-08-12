@@ -1364,6 +1364,87 @@ describe("Worker", () => {
     expect(repo.listAgentInvocations(item.id)).toEqual([]);
   });
 
+  it("fences Research snapshot writes with the claim token when a successor attempt wins", async () => {
+    const { repo, database, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Research reclaimed context",
+      workflow: "research",
+      payload: { project_files: [{ path: "notes.md", content: "stale bytes" }] },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const originalTransition = repo.transitionRunStage.bind(repo);
+    let reclaimed = false;
+    repo.transitionRunStage = (...arguments_) => {
+      const stage = originalTransition(...arguments_);
+      if (!reclaimed && arguments_[2] === "prepare" && arguments_[3] === "running") {
+        reclaimed = true;
+        database.prepare("UPDATE runs SET attempt_token = ? WHERE id = ?")
+          .run("successor-attempt-token", arguments_[0]);
+      }
+      return stage;
+    };
+    const adapter = new RecordingFakeAdapter([completedPlanningResult("# Must not run")]);
+
+    await expect(new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick())
+      .resolves.toBe(true);
+
+    const run = repo.listRuns(item.id)[0]!;
+    expect(reclaimed).toBe(true);
+    expect(run.attemptToken).toBe("successor-attempt-token");
+    expect(existsSync(join(directory, "runs", run.id, "research-context"))).toBe(false);
+    expect(existsSync(join(directory, "runs", run.id, "research-context-manifest.json"))).toBe(false);
+    expect(adapter.prompts).toEqual([]);
+  });
+
+  it("uses only one verified Research snapshot in direct execution and continuation prompts", async () => {
+    const { repo, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Research direct context",
+      workflow: "research",
+      mode: "direct",
+      payload: {
+        project_files: [{ path: "notes.md", content: "unique-project-snapshot-bytes" }],
+        sources: [{
+          url: "https://snapshot.example/source",
+          title: "Snapshot source",
+          excerpt: "unique-source-snapshot-bytes",
+        }],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      },
+      { status: "completed", artifacts: [], output: "continued", exitCode: 0 },
+    ]);
+    const worker = () => new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    await worker().tick();
+    const gate = repo.listHumanGates(item.id)[0]!;
+    repo.respondToInputGate(gate.id, gate.requestHash, "all projects");
+    await worker().tick();
+
+    expect(adapter.prompts).toHaveLength(2);
+    for (const prompt of adapter.prompts) {
+      expect(prompt.match(/unique-project-snapshot-bytes/g)).toHaveLength(1);
+      expect(prompt.match(/unique-source-snapshot-bytes/g)).toHaveLength(1);
+      expect(prompt.match(/https:\/\/snapshot\.example\/source/g)).toHaveLength(1);
+      expect(prompt).not.toContain("project_files");
+      expect(prompt).not.toContain('"sources"');
+    }
+    expect(adapter.prompts[1]).toContain("Response: all projects");
+  });
+
   it("does not reconstruct a missing Research snapshot after the prepare stage passed", async () => {
     const { repo, directory } = createStore();
     const item = repo.ingest({

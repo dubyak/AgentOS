@@ -7,6 +7,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -51,7 +52,12 @@ function fixture(payload: Record<string, unknown> = {}) {
   const runDirectory = join(directory, "runs", claim.run.id);
   mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
   mkdirSync(join(runDirectory, "home"), { mode: 0o700 });
-  return { repository, item: claim.workItem, runDirectory };
+  return {
+    repository,
+    item: claim.workItem,
+    runDirectory,
+    attemptToken: claim.run.attemptToken,
+  };
 }
 
 function sha256(content: Buffer | string): string {
@@ -68,7 +74,7 @@ function rewriteJson(path: string, change: (value: Record<string, unknown>) => v
 
 describe("Research context snapshot", () => {
   it("writes deterministic redacted immutable bytes and hashed descriptors", () => {
-    const { repository, item, runDirectory } = fixture({
+    const { repository, item, runDirectory, attemptToken } = fixture({
       project_files: [
         { path: "src/zeta.ts", content: "export const token = 'context-secret';\n" },
         { path: "README.md", content: "# Durable agents\n" },
@@ -88,7 +94,7 @@ describe("Research context snapshot", () => {
       ],
     };
 
-    const pack = prepareResearchContext(item, runDirectory, repository);
+    const pack = prepareResearchContext(item, runDirectory, repository, attemptToken);
 
     expect(pack.prompt).toBe(`# Research workflow context
 Use the verified snapshot below as supplied project and seed-source context.
@@ -146,16 +152,16 @@ Bearer [REDACTED]`);
     ["rejects too many sources", { sources: Array.from({ length: 51 }, (_, index) => ({ url: `https://example.com/${index}`, title: `S${index}` })) }, "at most 50"],
     ["rejects total context over 120000 bytes", { project_files: Array.from({ length: 6 }, (_, index) => ({ path: `f-${index}`, content: "x".repeat(20_000) })) }, "120000 bytes"],
   ])("%s", (_name, payload, message) => {
-    const { repository, item, runDirectory } = fixture(payload);
-    expect(() => prepareResearchContext(item, runDirectory, repository)).toThrow(message);
+    const { repository, item, runDirectory, attemptToken } = fixture(payload);
+    expect(() => prepareResearchContext(item, runDirectory, repository, attemptToken)).toThrow(message);
   });
 
   it("reloads immutable snapshot bytes after the intake object mutates", () => {
-    const { repository, item, runDirectory } = fixture({
+    const { repository, item, runDirectory, attemptToken } = fixture({
       project_files: [{ path: "notes.md", content: "original" }],
       sources: [{ url: "https://example.com/one", title: "One", excerpt: "first" }],
     });
-    const prepared = prepareResearchContext(item, runDirectory, repository);
+    const prepared = prepareResearchContext(item, runDirectory, repository, attemptToken);
     item.payload = {
       project_files: [{ path: "notes.md", content: "mutated" }],
       sources: [{ url: "https://example.com/two", title: "Two", excerpt: "second" }],
@@ -171,10 +177,10 @@ Bearer [REDACTED]`);
   it.each(["missing", "corrupt", "extra", "permissions", "symlink", "escape"] as const)(
     "rejects %s snapshot state",
     (alteration) => {
-      const { repository, item, runDirectory } = fixture({
+      const { repository, item, runDirectory, attemptToken } = fixture({
         project_files: [{ path: "notes.md", content: "original" }],
       });
-      const pack = prepareResearchContext(item, runDirectory, repository);
+      const pack = prepareResearchContext(item, runDirectory, repository, attemptToken);
       const filePath = join(runDirectory, ...pack.projectFiles[0]!.runPath.split("/"));
       if (alteration === "missing") unlinkSync(filePath);
       if (alteration === "corrupt") {
@@ -204,8 +210,8 @@ Bearer [REDACTED]`);
   );
 
   it("rejects a symlinked manifest", () => {
-    const { repository, item, runDirectory } = fixture();
-    const pack = prepareResearchContext(item, runDirectory, repository);
+    const { repository, item, runDirectory, attemptToken } = fixture();
+    const pack = prepareResearchContext(item, runDirectory, repository, attemptToken);
     const outside = join(runDirectory, "outside-manifest.json");
     writeFileSync(outside, readFileSync(pack.manifestPath), { mode: 0o400 });
     unlinkSync(pack.manifestPath);
@@ -215,7 +221,7 @@ Bearer [REDACTED]`);
   });
 
   it("asserts the active lease immediately before every file write and writes the manifest last", () => {
-    const { repository, item, runDirectory } = fixture({
+    const { repository, item, runDirectory, attemptToken } = fixture({
       project_files: [{ path: "a", content: "a" }, { path: "b", content: "b" }],
       sources: [{ url: "https://example.com", title: "Source", excerpt: "excerpt" }],
     });
@@ -228,12 +234,30 @@ Bearer [REDACTED]`);
       return original(...arguments_);
     });
 
-    expect(() => prepareResearchContext(item, runDirectory, repository)).toThrow(
+    expect(() => prepareResearchContext(item, runDirectory, repository, attemptToken)).toThrow(
       "Run attempt is no longer active",
     );
     expect(assertion).toHaveBeenCalledTimes(4);
     expect(readFileSync(join(runDirectory, "research-context", "project-files", "a"), "utf8")).toBe("a");
     expect(() => statSync(join(runDirectory, "research-context", "project-files", "b"))).toThrow();
     expect(() => statSync(join(runDirectory, "research-context-manifest.json"))).toThrow();
+  });
+
+  it("rejects oversized manifest and snapshot files from metadata before reading bytes", () => {
+    const { repository, item, runDirectory, attemptToken } = fixture({
+      project_files: [{ path: "notes.md", content: "original" }],
+    });
+    const pack = prepareResearchContext(item, runDirectory, repository, attemptToken);
+    const filePath = join(runDirectory, ...pack.projectFiles[0]!.runPath.split("/"));
+
+    chmodSync(filePath, 0o600);
+    truncateSync(filePath, 20_001);
+    chmodSync(filePath, 0o400);
+    expect(() => loadResearchContext(item, runDirectory)).toThrow("exceeds 20000 bytes");
+
+    chmodSync(pack.manifestPath, 0o600);
+    truncateSync(pack.manifestPath, 300_000);
+    chmodSync(pack.manifestPath, 0o400);
+    expect(() => loadResearchContext(item, runDirectory)).toThrow("manifest exceeds");
   });
 });

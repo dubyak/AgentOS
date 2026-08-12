@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants,
   fstatSync,
@@ -8,6 +9,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
@@ -22,6 +24,7 @@ const MAX_TOTAL_BYTES = 120_000;
 const MAX_ENTRY_BYTES = 20_000;
 const MAX_PROJECT_FILES = 50;
 const MAX_SOURCES = 50;
+const MAX_MANIFEST_BYTES = 256_000;
 const MANIFEST_RUN_PATH = "research-context-manifest.json";
 const CONTEXT_ROOT_RUN_PATH = "research-context";
 
@@ -367,11 +370,24 @@ function writeImmutable(
   const path = join(parent, basename(runPath));
   assertActive();
   try {
-    writeFileSync(path, content, { flag: "wx", mode: 0o400 });
+    writeFileSync(path, content, { flag: "wx", mode: 0o600 });
   } catch (error) {
     throw blocked((error as NodeJS.ErrnoException).code === "EEXIST"
       ? `Research snapshot path already exists: ${runPath}`
       : `Research snapshot write failed: ${runPath}`);
+  }
+  try {
+    chmodSync(path, 0o400);
+    verifyImmutableFile(
+      path,
+      `Research snapshot ${runPath}`,
+      Buffer.isBuffer(content) ? content.byteLength : utf8Bytes(content),
+    );
+  } catch (error) {
+    try {
+      unlinkSync(path);
+    } catch {}
+    throw error;
   }
   return path;
 }
@@ -399,20 +415,56 @@ function immutableRunPath(runDirectory: string, runPath: string, label: string):
   return path;
 }
 
-function readImmutable(path: string, label: string): Buffer {
+function immutableDescriptor(
+  path: string,
+  label: string,
+  maxBytes: number,
+  expectedBytes?: number,
+): number {
   let descriptor: number | undefined;
   try {
+    const pathStatus = lstatSync(path);
+    if (pathStatus.isSymbolicLink()) throw blocked(`${label} must not be a symlink`);
+    if (!pathStatus.isFile()) throw blocked(`${label} must be a regular file`);
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     const status = fstatSync(descriptor);
     if (!status.isFile()) throw blocked(`${label} must be a regular file`);
+    if (pathStatus.dev !== status.dev || pathStatus.ino !== status.ino) {
+      throw blocked(`${label} changed while it was being verified`);
+    }
     if ((status.mode & 0o777) !== 0o400) throw blocked(`${label} must have mode 0400`);
-    return readFileSync(descriptor);
+    if (status.size > maxBytes) throw blocked(`${label} exceeds ${maxBytes} bytes`);
+    if (expectedBytes !== undefined && status.size !== expectedBytes) {
+      throw blocked(`${label} byte count does not match`);
+    }
+    return descriptor;
   } catch (error) {
+    if (descriptor !== undefined) closeSync(descriptor);
     if (error instanceof ResearchContextBlockedError) throw error;
     if ((error as NodeJS.ErrnoException).code === "ELOOP") throw blocked(`${label} must not be a symlink`);
     throw blocked(`${label} is missing or unavailable`);
+  }
+}
+
+function verifyImmutableFile(path: string, label: string, expectedBytes: number): void {
+  closeSync(immutableDescriptor(path, label, expectedBytes, expectedBytes));
+}
+
+function readImmutable(
+  path: string,
+  label: string,
+  maxBytes: number,
+  expectedBytes?: number,
+): Buffer {
+  const descriptor = immutableDescriptor(path, label, maxBytes, expectedBytes);
+  try {
+    const content = readFileSync(descriptor);
+    if (expectedBytes !== undefined && content.byteLength !== expectedBytes) {
+      throw blocked(`${label} byte count does not match`);
+    }
+    return content;
   } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
+    closeSync(descriptor);
   }
 }
 
@@ -463,14 +515,16 @@ export function prepareResearchContext(
   workItem: WorkItem,
   runDirectory: string,
   repository: AgentRepository,
+  attemptToken: string,
 ): ResearchContextPack {
   if (workItem.workflow !== "research") throw blocked("Research context requires a Research work item");
   requirePhysicalDirectory(resolve(runDirectory), "Run directory");
   const runId = basename(resolve(runDirectory));
-  const run = repository.listRuns(workItem.id).find((candidate) => candidate.id === runId);
-  if (run === undefined) throw blocked("Research run directory does not match an active work item run");
   const assertActive = (): void => {
-    repository.assertRunAttemptActive(run.id, run.attemptToken);
+    const run = repository.assertRunAttemptActive(runId, attemptToken);
+    if (run.workItemId !== workItem.id) {
+      throw blocked("Research run directory does not match the work item");
+    }
   };
 
   const parsed = parsePayload(workItem.payload);
@@ -488,6 +542,9 @@ export function prepareResearchContext(
   }
   const manifest = manifestValue(workItem, projectFiles, sources, prompt);
   const serializedManifest = manifestBytes(manifest);
+  if (serializedManifest.byteLength > MAX_MANIFEST_BYTES) {
+    throw blocked(`Research context manifest exceeds ${MAX_MANIFEST_BYTES} bytes`);
+  }
 
   for (const file of projectFiles) {
     writeImmutable(runDirectory, file.runPath, file.content, assertActive);
@@ -564,7 +621,11 @@ export function loadResearchContext(
 ): ResearchContextPack {
   if (workItem.workflow !== "research") throw blocked("Research context requires a Research work item");
   const manifestPath = immutableRunPath(runDirectory, MANIFEST_RUN_PATH, "Research context manifest");
-  const serializedManifest = readImmutable(manifestPath, "Research context manifest");
+  const serializedManifest = readImmutable(
+    manifestPath,
+    "Research context manifest",
+    MAX_MANIFEST_BYTES,
+  );
   let value: unknown;
   try {
     value = JSON.parse(decodeUtf8(serializedManifest, "Research context manifest"));
@@ -604,8 +665,12 @@ export function loadResearchContext(
     if (file.run_path !== expectedRunPath) throw blocked("Research project snapshot path is invalid");
     expectedFiles.add(file.run_path);
     const path = immutableRunPath(runDirectory, file.run_path, `Research project file ${file.path}`);
-    const content = readImmutable(path, `Research project file ${file.path}`);
-    if (content.byteLength !== file.bytes) throw blocked(`Research project file ${file.path} byte count does not match`);
+    const content = readImmutable(
+      path,
+      `Research project file ${file.path}`,
+      MAX_ENTRY_BYTES,
+      file.bytes,
+    );
     if (sha256(content) !== file.sha256) throw blocked(`Research project file ${file.path} hash does not match`);
     return {
       path: file.path,
@@ -625,8 +690,12 @@ export function loadResearchContext(
     if (source.excerpt_run_path !== expectedRunPath) throw blocked("Research source excerpt path is invalid");
     expectedFiles.add(source.excerpt_run_path);
     const path = immutableRunPath(runDirectory, source.excerpt_run_path, `Research source excerpt ${source.url}`);
-    const content = readImmutable(path, `Research source excerpt ${source.url}`);
-    if (content.byteLength !== source.excerpt_bytes) throw blocked(`Research source excerpt ${source.url} byte count does not match`);
+    const content = readImmutable(
+      path,
+      `Research source excerpt ${source.url}`,
+      MAX_ENTRY_BYTES,
+      source.excerpt_bytes,
+    );
     if (sha256(content) !== source.excerpt_sha256) throw blocked(`Research source excerpt ${source.url} hash does not match`);
     return {
       url: source.url,

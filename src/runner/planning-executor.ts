@@ -24,6 +24,7 @@ import {
   buildExecutionPrompt,
   buildPlanningPrompt,
   buildSynthesisPrompt,
+  assertWorkflowPromptSize,
   parsePlanningOutput,
   type PlanningMode,
   type PriorPlan,
@@ -540,9 +541,10 @@ function directPrompt(
       ? "Complete the requested work."
       : "Continue the interrupted execution stage.",
   });
-  return workflowContext === undefined
+  const fullPrompt = workflowContext === undefined
     ? prompt
     : `${prompt}\n## Workflow context\n${workflowContext}`;
+  return assertWorkflowPromptSize(fullPrompt, "Execution");
 }
 
 function plannedExecutionPrompt(

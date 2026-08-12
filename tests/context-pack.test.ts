@@ -131,6 +131,28 @@ For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"
 For failure: {"status":"failed","error":"<error>","retryable":false}`);
   });
 
+  it("does not serialize raw Research project files or sources as original instructions", () => {
+    const prompt = buildInvocationContext(contextInput({
+      workItem: {
+        ...researchItem(),
+        payload: {
+          project_files: [{ path: "notes.md", content: "intake-only-project-bytes" }],
+          sources: [{
+            url: "https://intake-only.example/source",
+            title: "Intake-only source",
+            excerpt: "intake-only-excerpt-bytes",
+          }],
+        },
+      },
+    }));
+
+    expect(prompt).toContain("## Original instructions\nNo additional instructions were supplied.");
+    expect(prompt).not.toContain("project_files");
+    expect(prompt).not.toContain("intake-only-project-bytes");
+    expect(prompt).not.toContain("https://intake-only.example/source");
+    expect(prompt).not.toContain("intake-only-excerpt-bytes");
+  });
+
   it("does not restore values already redacted at the repository boundary", () => {
     const database = openDatabase(":memory:");
     try {

@@ -1074,6 +1074,21 @@ describe("executePlanningStages", () => {
     expect(calls).toEqual(["prepare", "execute"]);
   });
 
+  it("enforces the final direct prompt limit after workflow context is appended", async () => {
+    const { repository, claim, runDirectory } = createClaim("direct");
+    let executed = false;
+
+    await expect(executePlanningStages(repository, claim, handlers(runDirectory, {
+      workflowContext: "x".repeat(160_000),
+      execute: async () => {
+        executed = true;
+        return completed("must not execute");
+      },
+    }))).rejects.toThrow("Execution context exceeds 160000 bytes");
+
+    expect(executed).toBe(false);
+  });
+
   it("parks a read-only hash-bound plan and resumes its exact approved bytes", async () => {
     const { repository, claim, item, runDirectory } = createClaim("plan");
     const approvedPlan = "# Plan\n\n1. Test.\n2. Ship.";
