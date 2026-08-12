@@ -373,6 +373,47 @@ const MIGRATIONS: readonly Migration[] = [
       ON runs(work_item_id) WHERE status IN ('claimed','running','cancelling');
     `,
   },
+  {
+    version: 11,
+    sql: `
+      CREATE TABLE deliberation_candidates (
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        round INTEGER NOT NULL CHECK (round >= 1),
+        planner_ordinal INTEGER NOT NULL CHECK (planner_ordinal >= 1),
+        invocation_id TEXT NOT NULL REFERENCES agent_invocations(id) ON DELETE RESTRICT,
+        candidate_artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, round, planner_ordinal),
+        UNIQUE (invocation_id),
+        UNIQUE (candidate_artifact_id)
+      );
+
+      CREATE TABLE deliberation_syntheses (
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        round INTEGER NOT NULL CHECK (round >= 1),
+        invocation_id TEXT NOT NULL REFERENCES agent_invocations(id) ON DELETE RESTRICT,
+        synthesized_artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, round),
+        UNIQUE (invocation_id),
+        UNIQUE (synthesized_artifact_id)
+      );
+
+      CREATE TABLE deliberation_synthesis_candidates (
+        run_id TEXT NOT NULL,
+        round INTEGER NOT NULL CHECK (round >= 1),
+        candidate_artifact_id TEXT NOT NULL REFERENCES deliberation_candidates(candidate_artifact_id)
+          ON DELETE RESTRICT,
+        position INTEGER NOT NULL CHECK (position >= 0),
+        PRIMARY KEY (run_id, round, position),
+        UNIQUE (run_id, round, candidate_artifact_id),
+        FOREIGN KEY (run_id, round)
+          REFERENCES deliberation_syntheses(run_id, round) ON DELETE CASCADE
+      );
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

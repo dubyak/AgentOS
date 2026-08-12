@@ -146,6 +146,41 @@ function claimPlanningRun(
   return { item, claim };
 }
 
+function claimDeliberatingRun(repository: AgentRepository, sourceEventId: string) {
+  const item = repository.ingest({
+    ...generalEnvelope,
+    source_event_id: sourceEventId,
+    mode: "deliberate",
+  });
+  repository.transition(item.id, "ready");
+  const claim = repository.claimNext({ engine: "fake" })!;
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+  return { item, claim };
+}
+
+function recordDeliberationArtifact(
+  repository: AgentRepository,
+  runId: string,
+  attemptToken: string,
+  name: string,
+  kind: "agent.plan_candidate" | "agent.plan",
+  metadata: Record<string, unknown> = {},
+) {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-deliberation-artifact-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, `${name}.md`);
+  const text = `# ${name}\n`;
+  writeFileSync(path, text, { encoding: "utf8", mode: 0o600 });
+  chmodSync(path, 0o400);
+  return repository.recordRunArtifact(runId, attemptToken, {
+    kind,
+    path,
+    metadata,
+  });
+}
+
 function recordPlanArtifact(
   repository: AgentRepository,
   runId: string,
@@ -225,6 +260,9 @@ describe("AgentRepository", () => {
     expect(tables).toEqual([
       "agent_invocations",
       "artifacts",
+      "deliberation_candidates",
+      "deliberation_syntheses",
+      "deliberation_synthesis_candidates",
       "events",
       "human_gates",
       "reviews",
@@ -246,6 +284,7 @@ describe("AgentRepository", () => {
       { version: 8 },
       { version: 9 },
       { version: 10 },
+      { version: 11 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -297,6 +336,246 @@ describe("AgentRepository", () => {
     ).get()?.sql);
     expect(gateTableSql).toContain("UNIQUE(run_id, kind, round)");
     expect(gateTableSql).toContain("request_hash GLOB 'sha256:*'");
+  });
+
+  it("upgrades populated migration-10 databases with empty deliberation lineage tables", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-migration-11-upgrade-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    const legacyDatabase = openDatabase(databasePath);
+    const legacyRepository = new AgentRepository(legacyDatabase);
+    const item = legacyRepository.ingest({ ...generalEnvelope, source_event_id: "legacy-v10-lineage" });
+    legacyRepository.transition(item.id, "ready");
+    const claim = legacyRepository.claimNext({ engine: "fake" })!;
+    const artifact = legacyRepository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+      kind: "legacy.artifact",
+      path: "/tmp/legacy-v10.txt",
+    });
+    legacyDatabase.exec(`
+      DROP TABLE IF EXISTS deliberation_synthesis_candidates;
+      DROP TABLE IF EXISTS deliberation_syntheses;
+      DROP TABLE IF EXISTS deliberation_candidates;
+      DELETE FROM schema_migrations WHERE version = 11;
+    `);
+    legacyDatabase.close();
+
+    const database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const repository = new AgentRepository(database);
+
+    expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
+      .toEqual(Array.from({ length: 11 }, (_, index) => ({ version: index + 1 })));
+    expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
+    expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
+    expect(repository.getArtifact(artifact.id)).toEqual(artifact);
+    expect(database.prepare(`
+      SELECT name FROM sqlite_schema
+      WHERE type = 'table' AND name LIKE 'deliberation_%'
+      ORDER BY name
+    `).all()).toEqual([
+      { name: "deliberation_candidates" },
+      { name: "deliberation_syntheses" },
+      { name: "deliberation_synthesis_candidates" },
+    ]);
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  it("applies migrations 10 and 11 to migration-9 databases", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-migration-9-to-11-"));
+    const databasePath = join(directory, "agentos.sqlite");
+    const legacyDatabase = openDatabase(databasePath);
+    legacyDatabase.exec(`
+      DROP TABLE IF EXISTS deliberation_synthesis_candidates;
+      DROP TABLE IF EXISTS deliberation_syntheses;
+      DROP TABLE IF EXISTS deliberation_candidates;
+      DELETE FROM schema_migrations WHERE version IN (10, 11);
+    `);
+    legacyDatabase.close();
+
+    const database = openDatabase(databasePath);
+    cleanups.push(() => {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+
+    expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
+      .toEqual(Array.from({ length: 11 }, (_, index) => ({ version: index + 1 })));
+    expect(database.prepare("PRAGMA table_info(runs)").all()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "resolved_mode" }),
+    ]));
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  it("persists fenced ordered deliberation candidate and synthesis lineage", () => {
+    const { repository } = createSensitiveRepositoryFixture();
+    const first = claimDeliberatingRun(repository, "deliberation-lineage");
+    const firstInvocation = repository.startAgentInvocation(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      invocationInput(first.item.id, "plan"),
+    );
+    const firstArtifact = recordDeliberationArtifact(
+      repository,
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      "candidate-one",
+      "agent.plan_candidate",
+      { candidate_text: "Candidate contains installation-secret" },
+    );
+    const firstCandidate = repository.recordDeliberationCandidate(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      {
+        workItemId: first.item.id,
+        round: 1,
+        plannerOrdinal: 1,
+        invocationId: firstInvocation.id,
+        candidateArtifactId: firstArtifact.id,
+      },
+    );
+
+    expect(firstCandidate).toMatchObject({
+      runId: first.claim.run.id,
+      workItemId: first.item.id,
+      round: 1,
+      plannerOrdinal: 1,
+      invocationId: firstInvocation.id,
+      candidateArtifactId: firstArtifact.id,
+    });
+    expect(JSON.stringify(firstArtifact.metadata)).not.toContain("installation-secret");
+    expect(JSON.stringify(repository.events(first.item.id))).not.toContain("installation-secret");
+    expect(() => repository.verifyPlanArtifact(firstArtifact.id)).toThrow("Artifact is not an agent plan");
+
+    const duplicateInvocation = repository.startAgentInvocation(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      invocationInput(first.item.id, "plan"),
+    );
+    const duplicateArtifact = recordDeliberationArtifact(
+      repository,
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      "candidate-duplicate",
+      "agent.plan_candidate",
+    );
+    expect(() => repository.recordDeliberationCandidate(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      {
+        workItemId: first.item.id,
+        round: 1,
+        plannerOrdinal: 1,
+        invocationId: duplicateInvocation.id,
+        candidateArtifactId: duplicateArtifact.id,
+      },
+    )).toThrow(/UNIQUE constraint failed/);
+    expect(() => repository.recordDeliberationCandidate(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      {
+        workItemId: first.item.id,
+        round: 1,
+        plannerOrdinal: 2,
+        invocationId: firstInvocation.id,
+        candidateArtifactId: duplicateArtifact.id,
+      },
+    )).toThrow(/UNIQUE constraint failed/);
+
+    const secondInvocation = repository.startAgentInvocation(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      invocationInput(first.item.id, "plan"),
+    );
+    const secondArtifact = recordDeliberationArtifact(
+      repository,
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      "candidate-two",
+      "agent.plan_candidate",
+    );
+    const secondCandidate = repository.recordDeliberationCandidate(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      {
+        workItemId: first.item.id,
+        round: 1,
+        plannerOrdinal: 2,
+        invocationId: secondInvocation.id,
+        candidateArtifactId: secondArtifact.id,
+      },
+    );
+    const foreign = claimDeliberatingRun(repository, "deliberation-lineage-foreign");
+    const foreignArtifact = recordDeliberationArtifact(
+      repository,
+      foreign.claim.run.id,
+      foreign.claim.run.attemptToken,
+      "foreign-candidate",
+      "agent.plan_candidate",
+    );
+    expect(() => repository.recordDeliberationCandidate(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      {
+        workItemId: first.item.id,
+        round: 1,
+        plannerOrdinal: 3,
+        invocationId: duplicateInvocation.id,
+        candidateArtifactId: foreignArtifact.id,
+      },
+    )).toThrow("Candidate artifact does not belong to this run");
+    expect(() => repository.recordDeliberationCandidate(
+      first.claim.run.id,
+      "stale-token",
+      {
+        workItemId: first.item.id,
+        round: 1,
+        plannerOrdinal: 3,
+        invocationId: duplicateInvocation.id,
+        candidateArtifactId: duplicateArtifact.id,
+      },
+    )).toThrow(RunAttemptNotActiveError);
+
+    repository.transitionRunStage(first.claim.run.id, first.claim.run.attemptToken, "plan", "passed");
+    repository.transitionRunStage(first.claim.run.id, first.claim.run.attemptToken, "synthesis", "running");
+    const synthesisInvocation = repository.startAgentInvocation(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      invocationInput(first.item.id, "synthesis"),
+    );
+    const synthesisArtifact = recordDeliberationArtifact(
+      repository,
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      "synthesis",
+      "agent.plan",
+    );
+    const synthesis = repository.recordDeliberationSynthesis(
+      first.claim.run.id,
+      first.claim.run.attemptToken,
+      {
+        workItemId: first.item.id,
+        round: 1,
+        invocationId: synthesisInvocation.id,
+        synthesizedArtifactId: synthesisArtifact.id,
+        candidateIds: [secondCandidate.candidateArtifactId, firstCandidate.candidateArtifactId],
+      },
+    );
+
+    expect(repository.listDeliberationCandidates(first.item.id, first.claim.run.id)).toEqual([
+      firstCandidate,
+      secondCandidate,
+    ]);
+    expect(synthesis).toMatchObject({
+      runId: first.claim.run.id,
+      workItemId: first.item.id,
+      round: 1,
+      invocationId: synthesisInvocation.id,
+      synthesizedArtifactId: synthesisArtifact.id,
+      candidateIds: [secondCandidate.candidateArtifactId, firstCandidate.candidateArtifactId],
+    });
+    expect(repository.getDeliberationSynthesis(first.item.id, first.claim.run.id, 1)).toEqual(synthesis);
   });
 
   it("preserves version-4 rows and foreign keys while adding input gates", () => {
@@ -409,6 +688,7 @@ describe("AgentRepository", () => {
       { version: 8 },
       { version: 9 },
       { version: 10 },
+      { version: 11 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -479,7 +759,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 10 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 11 }, (_, index) => ({ version: index + 1 })));
     expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
       expect.objectContaining({
         id: "legacy-v7-invocation",
@@ -581,6 +861,7 @@ describe("AgentRepository", () => {
       { version: 8 },
       { version: 9 },
       { version: 10 },
+      { version: 11 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -688,6 +969,7 @@ describe("AgentRepository", () => {
       { version: 8 },
       { version: 9 },
       { version: 10 },
+      { version: 11 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);

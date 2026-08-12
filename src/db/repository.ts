@@ -274,6 +274,42 @@ export interface CreateArtifactInput {
   metadata?: unknown;
 }
 
+export interface DeliberationCandidateRecord {
+  workItemId: string;
+  runId: string;
+  round: number;
+  plannerOrdinal: number;
+  invocationId: string;
+  candidateArtifactId: string;
+  createdAt: string;
+}
+
+export interface RecordDeliberationCandidateInput {
+  workItemId: string;
+  round: number;
+  plannerOrdinal: number;
+  invocationId: string;
+  candidateArtifactId: string;
+}
+
+export interface DeliberationSynthesisRecord {
+  workItemId: string;
+  runId: string;
+  round: number;
+  invocationId: string;
+  synthesizedArtifactId: string;
+  candidateIds: string[];
+  createdAt: string;
+}
+
+export interface RecordDeliberationSynthesisInput {
+  workItemId: string;
+  round: number;
+  invocationId: string;
+  synthesizedArtifactId: string;
+  candidateIds: readonly string[];
+}
+
 export interface PausePlanReviewInput {
   artifactId: string;
   artifactHash: string;
@@ -594,6 +630,33 @@ function mapArtifact(row: Row): ArtifactRecord {
     kind: value(row, "kind"),
     path: value(row, "path"),
     metadata: metadata ? parseJson(metadata) : undefined,
+    createdAt: value(row, "created_at"),
+  };
+}
+
+function mapDeliberationCandidate(row: Row): DeliberationCandidateRecord {
+  return {
+    workItemId: value(row, "work_item_id"),
+    runId: value(row, "run_id"),
+    round: numberValue(row, "round"),
+    plannerOrdinal: numberValue(row, "planner_ordinal"),
+    invocationId: value(row, "invocation_id"),
+    candidateArtifactId: value(row, "candidate_artifact_id"),
+    createdAt: value(row, "created_at"),
+  };
+}
+
+function mapDeliberationSynthesis(
+  row: Row,
+  candidateIds: string[],
+): DeliberationSynthesisRecord {
+  return {
+    workItemId: value(row, "work_item_id"),
+    runId: value(row, "run_id"),
+    round: numberValue(row, "round"),
+    invocationId: value(row, "invocation_id"),
+    synthesizedArtifactId: value(row, "synthesized_artifact_id"),
+    candidateIds,
     createdAt: value(row, "created_at"),
   };
 }
@@ -1755,6 +1818,135 @@ export class AgentRepository {
       const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
       return this.insertArtifact(run.workItemId, run.id, input, timestamp);
     });
+  }
+
+  recordDeliberationCandidate(
+    runId: string,
+    attemptToken: string,
+    input: RecordDeliberationCandidateInput,
+    now = new Date(),
+  ): DeliberationCandidateRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      this.validateDeliberationInput(run, input.workItemId, input.round, {
+        invocationId: input.invocationId,
+        artifactId: input.candidateArtifactId,
+        plannerOrdinal: input.plannerOrdinal,
+      });
+      this.requireRunInvocation(run, input.invocationId);
+      this.requireRunArtifact(run, input.candidateArtifactId, "agent.plan_candidate", "Candidate");
+      this.database.prepare(`
+        INSERT INTO deliberation_candidates (
+          work_item_id, run_id, round, planner_ordinal, invocation_id, candidate_artifact_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        run.workItemId,
+        run.id,
+        input.round,
+        input.plannerOrdinal,
+        input.invocationId,
+        input.candidateArtifactId,
+        timestamp,
+      );
+      this.appendEvent(run.workItemId, run.id, "deliberation.candidate_recorded", {
+        round: input.round,
+        planner_ordinal: input.plannerOrdinal,
+        invocation_id: input.invocationId,
+        candidate_artifact_id: input.candidateArtifactId,
+      }, timestamp);
+      return mapDeliberationCandidate(this.database.prepare(`
+        SELECT * FROM deliberation_candidates
+        WHERE run_id = ? AND round = ? AND planner_ordinal = ?
+      `).get(run.id, input.round, input.plannerOrdinal)!);
+    });
+  }
+
+  listDeliberationCandidates(workItemId: string, runId: string): DeliberationCandidateRecord[] {
+    this.requireDeliberationRun(workItemId, runId);
+    return this.database.prepare(`
+      SELECT * FROM deliberation_candidates
+      WHERE work_item_id = ? AND run_id = ?
+      ORDER BY round, planner_ordinal
+    `).all(workItemId, runId).map(mapDeliberationCandidate);
+  }
+
+  recordDeliberationSynthesis(
+    runId: string,
+    attemptToken: string,
+    input: RecordDeliberationSynthesisInput,
+    now = new Date(),
+  ): DeliberationSynthesisRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      this.validateDeliberationInput(run, input.workItemId, input.round, {
+        invocationId: input.invocationId,
+        artifactId: input.synthesizedArtifactId,
+      });
+      if (input.candidateIds.length === 0) {
+        throw new Error("Deliberation synthesis requires at least one candidate");
+      }
+      if (new Set(input.candidateIds).size !== input.candidateIds.length) {
+        throw new Error("Deliberation synthesis candidates must be unique");
+      }
+      this.requireRunInvocation(run, input.invocationId);
+      this.requireRunArtifact(run, input.synthesizedArtifactId, "agent.plan", "Synthesis");
+      for (const candidateId of input.candidateIds) {
+        this.controlValue(candidateId, "candidate artifact id");
+        const candidate = this.database.prepare(`
+          SELECT candidate_artifact_id FROM deliberation_candidates
+          WHERE run_id = ? AND round = ? AND candidate_artifact_id = ?
+        `).get(run.id, input.round, candidateId);
+        if (!candidate) throw new Error("Synthesis candidate does not belong to this run and round");
+      }
+      this.database.prepare(`
+        INSERT INTO deliberation_syntheses (
+          work_item_id, run_id, round, invocation_id, synthesized_artifact_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        run.workItemId,
+        run.id,
+        input.round,
+        input.invocationId,
+        input.synthesizedArtifactId,
+        timestamp,
+      );
+      const insertCandidate = this.database.prepare(`
+        INSERT INTO deliberation_synthesis_candidates (run_id, round, candidate_artifact_id, position)
+        VALUES (?, ?, ?, ?)
+      `);
+      input.candidateIds.forEach((candidateId, position) => {
+        insertCandidate.run(run.id, input.round, candidateId, position);
+      });
+      this.appendEvent(run.workItemId, run.id, "deliberation.synthesis_recorded", {
+        round: input.round,
+        invocation_id: input.invocationId,
+        synthesized_artifact_id: input.synthesizedArtifactId,
+        candidate_ids: input.candidateIds,
+      }, timestamp);
+      return this.requireDeliberationSynthesis(run.workItemId, run.id, input.round);
+    });
+  }
+
+  getDeliberationSynthesis(
+    workItemId: string,
+    runId: string,
+    round: number,
+  ): DeliberationSynthesisRecord | undefined {
+    this.requireDeliberationRun(workItemId, runId);
+    if (!Number.isSafeInteger(round) || round < 1) throw new Error("Deliberation round must be positive");
+    const row = this.database.prepare(`
+      SELECT * FROM deliberation_syntheses
+      WHERE work_item_id = ? AND run_id = ? AND round = ?
+    `).get(workItemId, runId, round);
+    if (!row) return undefined;
+    const candidateIds = this.database.prepare(`
+      SELECT candidate_artifact_id FROM deliberation_synthesis_candidates
+      WHERE run_id = ? AND round = ?
+      ORDER BY position
+    `).all(runId, round).map((candidate) => value(candidate, "candidate_artifact_id"));
+    return mapDeliberationSynthesis(row, candidateIds);
   }
 
   recordProcessIdentity(
@@ -3517,6 +3709,69 @@ export class AgentRepository {
     const row = this.database.prepare("SELECT * FROM runs WHERE id = ?").get(id);
     if (!row) throw new Error(`Run not found: ${id}`);
     return mapRun(row);
+  }
+
+  private requireDeliberationRun(workItemId: string, runId: string): RunRecord {
+    this.controlValue(workItemId, "work item id");
+    this.controlValue(runId, "run id");
+    this.requireWorkItem(workItemId);
+    const run = this.requireRun(runId);
+    if (run.workItemId !== workItemId) throw new Error("Run does not belong to work item");
+    return run;
+  }
+
+  private validateDeliberationInput(
+    run: RunRecord,
+    workItemId: string,
+    round: number,
+    input: { invocationId: string; artifactId: string; plannerOrdinal?: number },
+  ): void {
+    if (workItemId !== run.workItemId) throw new Error("Deliberation work item does not match run");
+    if (!Number.isSafeInteger(round) || round < 1) throw new Error("Deliberation round must be positive");
+    if (
+      input.plannerOrdinal !== undefined
+      && (!Number.isSafeInteger(input.plannerOrdinal) || input.plannerOrdinal < 1)
+    ) {
+      throw new Error("Planner ordinal must be positive");
+    }
+    this.controlValue(workItemId, "work item id");
+    this.controlValue(input.invocationId, "invocation id");
+    this.controlValue(input.artifactId, "artifact id");
+  }
+
+  private requireRunInvocation(run: RunRecord, invocationId: string): AgentInvocationRecord {
+    const row = this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?").get(invocationId);
+    if (!row) throw new Error(`Agent invocation not found: ${invocationId}`);
+    const invocation = mapAgentInvocation(row);
+    if (invocation.workItemId !== run.workItemId || invocation.runId !== run.id) {
+      throw new Error("Agent invocation does not belong to this run");
+    }
+    return invocation;
+  }
+
+  private requireRunArtifact(
+    run: RunRecord,
+    artifactId: string,
+    kind: "agent.plan_candidate" | "agent.plan",
+    label: "Candidate" | "Synthesis",
+  ): ArtifactRecord {
+    const artifact = this.getArtifact(artifactId);
+    if (!artifact) throw new Error(`${label} artifact not found: ${artifactId}`);
+    if (artifact.workItemId !== run.workItemId || artifact.runId !== run.id) {
+      throw new Error(`${label} artifact does not belong to this run`);
+    }
+    if (artifact.kind !== kind) throw new Error(`${label} artifact has invalid kind`);
+    return artifact;
+  }
+
+  private requireDeliberationSynthesis(
+    workItemId: string,
+    runId: string,
+    round: number,
+  ): DeliberationSynthesisRecord {
+    const synthesis = this.getDeliberationSynthesis(workItemId, runId, round);
+    if (!synthesis) throw new Error("Deliberation synthesis was not persisted");
+    return synthesis;
   }
 
   private requireHumanGate(id: string): HumanGateRecord {
