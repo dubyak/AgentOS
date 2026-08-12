@@ -34,9 +34,6 @@ function validateGeneralStages(
   definition: WorkflowDefinition,
   stages: readonly RunStageRecord[],
 ): { prepare: RunStageRecord; execute: RunStageRecord; review: RunStageRecord } {
-  if (definition.id !== "general" && definition.id !== "coding" && definition.id !== "research") {
-    throw new Error(`Unsupported staged workflow: ${definition.id}@${definition.version}`);
-  }
   const exactStages = stages.length === definition.stages.length
     && stages.every((stage, position) => {
       const expected = definition.stages[position];
@@ -61,7 +58,7 @@ function validateGeneralStages(
     || plan?.status === "skipped"
       && (synthesis === undefined || synthesis.status === "skipped")
       && planReview?.status === "skipped"
-    || plan?.status === "passed" && synthesis === undefined && planReview?.status === "passed"
+    || plan?.status === "passed" && (synthesis === undefined || synthesis.status === "skipped") && planReview?.status === "passed"
     || plan?.status === "passed" && synthesis?.status === "passed" && planReview?.status === "passed"
     || claim.run.resolvedMode === "agent_selected"
       && plan?.status === "passed"

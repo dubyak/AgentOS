@@ -69,6 +69,14 @@ import {
   researchReportMarkdown,
   researchSourcesJson,
 } from "../research/result-contract.js";
+import {
+  loadWorkflowPackContext,
+  prepareWorkflowPackContext,
+  type WorkflowPackContext,
+} from "../workflows/pack-context.js";
+import { workflowPackForDefinition } from "../workflows/pack.js";
+import { parseWorkflowPackResult, writeWorkflowPackResult } from "../workflows/pack-result.js";
+import { workflowDefinition } from "../workflows/registry.js";
 
 export interface WorkerOptions {
   adapters?: readonly AgentAdapter[];
@@ -125,7 +133,12 @@ function finishInput(
   result: FinalAgentResult,
   maxOutputBytes: number,
 ): FinishRunInput {
-  const output = redactedText(repository, result.output, maxOutputBytes);
+  const pack = claim.run.workflowId === claim.workItem.workflow
+    ? workflowPackForDefinition(claim.run.workflowId, claim.run.workflowVersion)
+    : undefined;
+  const output = result.status === "completed" && pack !== undefined
+    ? result.output
+    : redactedText(repository, result.output, maxOutputBytes);
   const diagnostics = "diagnostics" in result ? result.diagnostics?.join("\n") : undefined;
   const error = "error" in result ? result.error : undefined;
   const errorSummary = redactedText(
@@ -788,8 +801,9 @@ export class Worker {
         if (
           (
             (
-              (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding" || claimedRun.workflowId === "research")
+              claimedRun.workflowId !== undefined
               && claimedRun.workflowVersion !== undefined
+              && workflowDefinition(claimedRun.workflowId, claimedRun.workflowVersion) !== undefined
             )
             || inputContinuation
             || checkpoint !== undefined
@@ -825,9 +839,23 @@ export class Worker {
             if (recoveredResearchContext) {
               loadResearchContext(recoveredWorkItem, runDirectory);
             }
+            const recoveredWorkflowPackContext = recoveredWorkItem !== undefined
+              && claimedRun.workflowId === recoveredWorkItem.workflow
+              && workflowPackForDefinition(claimedRun.workflowId, claimedRun.workflowVersion) !== undefined
+              && this.repository.listRunStages(claimedRun.id).some((stage) => (
+                stage.stageKey === "prepare"
+                && (stage.status === "running" || stage.status === "retrying")
+              ))
+              && existsSync(join(runDirectory, "workflow-pack-context.json"));
+            if (recoveredWorkflowPackContext) {
+              loadWorkflowPackContext(recoveredWorkItem!, runDirectory, this.repository);
+            }
             if (
               recoveredWorkItem !== undefined
-              && (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding" || claimedRun.workflowId === "research")
+              && claimedRun.workflowId !== undefined
+              && claimedRun.workflowVersion !== undefined
+              && workflowDefinition(claimedRun.workflowId, claimedRun.workflowVersion) !== undefined
+              && claimedRun.policySnapshot !== undefined
               && recoverPlanningCheckpoint(
                 this.repository,
                 { run: claimedRun, workItem: recoveredWorkItem },
@@ -1017,10 +1045,15 @@ export class Worker {
     let waitingForPlanReview = false;
     let prepared: PreparedArticleWorkflow | undefined;
     let researchContext: ResearchContextPack | undefined;
+    let workflowContextPack: WorkflowPackContext | undefined;
     let articleResult: CompletedArticleWorkflow | undefined;
     let preparationInput: FinishRunInput | undefined;
     let recoveredInvocation = options.recoveredInvocation;
     let researchExecutionInvocationId: string | undefined;
+    let workflowPackExecutionInvocationId: string | undefined;
+    const activeWorkflowPack = claim.run.workflowId === claim.workItem.workflow
+      ? workflowPackForDefinition(claim.run.workflowId, claim.run.workflowVersion)
+      : undefined;
     try {
       if (claim.workItem.workflow === "article") {
         try {
@@ -1078,13 +1111,9 @@ export class Worker {
       }
 
       if (!fenced && preparationInput === undefined) {
-        const versionedStagedWorkflow = (
-          claim.workItem.workflow === "general"
-            || claim.workItem.workflow === "coding"
-            || claim.workItem.workflow === "research"
-        )
-          && claim.run.workflowId === claim.workItem.workflow
-          && claim.run.workflowVersion !== undefined;
+        const versionedStagedWorkflow = claim.run.workflowId === claim.workItem.workflow
+          && claim.run.workflowVersion !== undefined
+          && workflowDefinition(claim.run.workflowId, claim.run.workflowVersion) !== undefined;
         const versionedPolicyWorkflow = versionedStagedWorkflow
           && claim.run.resolvedMode !== undefined
           && claim.run.policySnapshot !== undefined;
@@ -1124,6 +1153,9 @@ export class Worker {
                 if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
                   researchExecutionInvocationId = invocation.id;
                 }
+                if (activeWorkflowPack !== undefined && invocation.stageKey === "execute") {
+                  workflowPackExecutionInvocationId = invocation.id;
+                }
                 return invocation.result;
               }
               const request: AgentRequest = {
@@ -1162,6 +1194,20 @@ export class Worker {
               } catch (error) {
                 invocationResult = failedAgentResult(error, true);
               }
+              if (
+                activeWorkflowPack !== undefined
+                && invocation.stageKey === "execute"
+                && invocationResult.status === "completed"
+              ) {
+                try {
+                  const rawOutput = JSON.parse(invocationResult.output);
+                  const persistedOutput = JSON.stringify(this.repository.sanitizeForPersistence(rawOutput));
+                  parseWorkflowPackResult(activeWorkflowPack, persistedOutput);
+                  invocationResult = { ...invocationResult, output: persistedOutput };
+                } catch (error) {
+                  invocationResult = failedAgentResult(error, false);
+                }
+              }
               const settledInvocation = this.repository.finishAgentInvocation(
                 invocation.id,
                 claim.run.id,
@@ -1177,6 +1223,9 @@ export class Worker {
               }
               if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
                 researchExecutionInvocationId = invocation.id;
+              }
+              if (activeWorkflowPack !== undefined && invocation.stageKey === "execute") {
+                workflowPackExecutionInvocationId = invocation.id;
               }
               return settledInvocation.result;
             };
@@ -1209,6 +1258,33 @@ export class Worker {
               };
             };
             if (versionedPolicyWorkflow) {
+              const refreshWorkflowPackContext = (snapshotRequired = false): void => {
+                if (activeWorkflowPack === undefined) return;
+                const manifestPath = join(runDirectory, "workflow-pack-context.json");
+                workflowContextPack = snapshotRequired || existsSync(manifestPath)
+                  ? loadWorkflowPackContext(claim.workItem, runDirectory, this.repository)
+                  : prepareWorkflowPackContext(
+                      claim.workItem,
+                      runDirectory,
+                      this.repository,
+                      claim.run.attemptToken,
+                    );
+                if (!this.repository.listArtifacts(claim.workItem.id).some((artifact) => (
+                  artifact.runId === claim.run.id
+                  && artifact.kind === "workflow.pack_context"
+                  && artifact.path === workflowContextPack!.manifestPath
+                ))) {
+                  this.repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+                    kind: "workflow.pack_context",
+                    path: workflowContextPack.manifestPath,
+                    metadata: {
+                      bytes: workflowContextPack.totalBytes,
+                      sha256: workflowContextPack.manifestSha256,
+                      sources: workflowContextPack.selectedSources,
+                    },
+                  });
+                }
+              };
               const refreshResearchContext = (snapshotRequired = false): void => {
                 const manifestPath = join(runDirectory, "research-context-manifest.json");
                 researchContext = snapshotRequired || existsSync(manifestPath)
@@ -1226,6 +1302,13 @@ export class Worker {
                   .find(({ stageKey }) => stageKey === "prepare")?.status === "passed"
               ) {
                 refreshResearchContext(true);
+              }
+              if (
+                activeWorkflowPack !== undefined
+                && this.repository.listRunStages(claim.run.id)
+                  .find(({ stageKey }) => stageKey === "prepare")?.status === "passed"
+              ) {
+                refreshWorkflowPackContext(true);
               }
               const preselectProfiles = async (spec: {
                 readonly role: "planner" | "synthesizer";
@@ -1285,9 +1368,11 @@ export class Worker {
                 runDirectory,
                 prepare: claim.workItem.workflow === "research"
                   ? () => refreshResearchContext()
-                  : () => {},
+                  : activeWorkflowPack === undefined
+                    ? () => {}
+                    : () => refreshWorkflowPackContext(),
                 get workflowContext() {
-                  return researchContext?.prompt;
+                  return researchContext?.prompt ?? workflowContextPack?.prompt;
                 },
                 preselectProfiles,
                 startInvocation: startRecordedInvocation,
@@ -1487,10 +1572,68 @@ export class Worker {
           result = finalResult;
         }
       }
+      let workflowPackResult: ReturnType<typeof writeWorkflowPackResult> | undefined;
+      if (activeWorkflowPack !== undefined && finalResult?.status === "completed") {
+        try {
+          if (workflowPackExecutionInvocationId === undefined) {
+            const invocation = this.repository.listAgentInvocations(claim.workItem.id, claim.run.id)
+              .filter((candidate) => (
+                candidate.stageKey === "execute"
+                && candidate.role === "executor"
+                && candidate.status === "finished"
+                && candidate.resultStatus === "completed"
+              ))
+              .at(-1);
+            if (invocation?.result?.status !== "completed" || invocation.result.output !== finalResult.output) {
+              throw new Error("Workflow pack result has no matching finished execution invocation");
+            }
+            workflowPackExecutionInvocationId = invocation.id;
+          }
+          parseWorkflowPackResult(activeWorkflowPack, finalResult.output);
+          workflowPackResult = writeWorkflowPackResult(
+            activeWorkflowPack,
+            finalResult.output,
+            runDirectory,
+            claim.run.id,
+            workflowPackExecutionInvocationId,
+          );
+        } catch (error) {
+          finalResult = failedAgentResult(error, false) as FinalAgentResult;
+          result = finalResult;
+        }
+      }
       const input = preparationInput
         ?? (articleResult === undefined
           ? finishInput(this.repository, claim, finalResult!, this.maxOutputBytes)
           : articleFinishInput(this.repository, articleResult, this.maxOutputBytes));
+      if (workflowPackResult !== undefined) {
+        input.artifacts = [{
+          kind: activeWorkflowPack!.resultArtifactKind,
+          path: workflowPackResult.path,
+          metadata: {
+            bytes: workflowPackResult.bytes,
+            sha256: workflowPackResult.sha256,
+            output_sha256: createHash("sha256").update(finalResult!.output).digest("hex"),
+            run_id: workflowPackResult.runId,
+            execution_invocation_id: workflowPackResult.invocationId,
+          },
+        }];
+      }
+      if (workflowPackResult !== undefined && input.review !== undefined) {
+        const payload = {
+          output: input.output ?? null,
+          exit_code: input.exitCode ?? null,
+          workflow_pack_result: {
+            invocation_id: workflowPackResult.invocationId,
+            output_sha256: createHash("sha256").update(finalResult!.output).digest("hex"),
+          },
+        };
+        input.review = {
+          ...input.review,
+          payload,
+          payloadHash: this.repository.workflowPackReviewPayloadHash(payload),
+        };
+      }
       let artifactPath: string | undefined;
       if (
         claim.workItem.workflow !== "article"
@@ -1500,7 +1643,7 @@ export class Worker {
         artifactPath = join(runDirectory, "final.txt");
         writeFileSync(artifactPath, input.output ?? "", { encoding: "utf8", flag: "wx", mode: 0o600 });
         chmodSync(artifactPath, 0o400);
-        input.artifacts = [{
+        input.artifacts = [...(input.artifacts ?? []), {
           kind: "agent.final_text",
           path: artifactPath,
           metadata: { label: "Final response", media_type: "text/plain" },

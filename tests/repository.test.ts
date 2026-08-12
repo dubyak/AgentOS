@@ -19,6 +19,8 @@ import {
 import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-registry.js";
 import { canonicalProfileBytes, parseAgentProfile, profileHash } from "../src/runner/profile.js";
 import { GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
+import { CODING_WORKFLOW_PACK } from "../src/workflows/pack.js";
+import { writeWorkflowPackResult } from "../src/workflows/pack-result.js";
 
 const slackEnvelope = {
   source: "slack",
@@ -1604,6 +1606,161 @@ describe("AgentRepository", () => {
     ]);
   });
 
+  it("recovers a Coding pack execution waiting for responded input", () => {
+    const { repository } = createRepositoryFixture();
+    const item = repository.ingest({
+      ...codingEnvelope,
+      source_event_id: "coding-waiting-recovery",
+      mode: "direct",
+      yolo: false,
+      payload: {
+        instructions: "Continue the Coding task.",
+        repository: "agentos/recovery",
+        relevant_specs: ["docs/recovery.md"],
+      },
+    });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    const paused = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, inputGateRequest);
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting input gate");
+    repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, "Use the existing module.");
+    const claimedAt = new Date("2026-08-12T12:00:00.000Z");
+    const stale = repository.claimInputContinuation({ leaseMs: 1_000, now: claimedAt })!;
+    const recoveredAt = new Date("2026-08-12T12:00:02.000Z");
+    const recovery = repository.claimStaleRun(
+      repository.listStaleRuns(recoveredAt)[0]!,
+      recoveredAt,
+    )!;
+
+    const resumed = repository.resumeRecoveredStagedRun(
+      stale.run.id,
+      recovery.recoveryToken,
+      "not_running",
+      recoveredAt,
+    );
+
+    expect(resumed.kind).toBe("resumed");
+    expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "execute"))
+      .toMatchObject({ status: "waiting_for_human" });
+  });
+
+  it("does not preserve an adversarial workflow-pack review marker without a run-bound result artifact", () => {
+    const { repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...generalEnvelope, source_event_id: "adversarial-pack-review" });
+    const payload = {
+      output: JSON.stringify({ summary: "Bearer review-secret" }),
+      workflow_pack_result: {
+        invocation_id: "not-a-run-bound-invocation",
+        output_sha256: "0".repeat(64),
+      },
+    };
+
+    expect(() => repository.createReview(item.id, {
+      action: "agent.output",
+      payload,
+      payloadHash: repository.workflowPackReviewPayloadHash(payload),
+    })).toThrow(/review payload hash mismatch/i);
+    expect(repository.listReviews(item.id)).toEqual([]);
+  });
+
+  it("authorizes a Coding review only when its read-only result file binds the run and execution", () => {
+    const { database, directory, repository } = createRepositoryFixture();
+    const item = repository.ingest({
+      ...codingEnvelope,
+      source_event_id: "coding-review-result-proof",
+      mode: "direct",
+      yolo: false,
+      payload: { instructions: "Implement it.", repository: "agentos/service" },
+      requested_engine: "fake",
+    });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    const profile = defaultProfileRegistry.resolve({
+      role: "executor",
+      requiredCapabilities: ["coding"],
+      classification: "internal",
+      requestedEngine: "fake",
+    }, { fake: { status: "ready" } });
+    const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+      workItemId: item.id,
+      stageKey: "execute",
+      role: "executor",
+      resolvedProfile: profile,
+    });
+    const output = JSON.stringify({ summary: "Implemented.", changes: [], verification: ["npm test"] });
+    repository.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+      status: "completed",
+      result: { status: "completed", output, artifacts: [] },
+    });
+    const runDirectory = join(directory, claim.run.id);
+    mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
+    const checkpoint = writeWorkflowPackResult(
+      CODING_WORKFLOW_PACK,
+      output,
+      runDirectory,
+      claim.run.id,
+      invocation.id,
+    );
+    const artifact = repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+      kind: "coding.result",
+      path: checkpoint.path,
+      metadata: {
+        bytes: checkpoint.bytes,
+        sha256: checkpoint.sha256,
+        output_sha256: createHash("sha256").update(output).digest("hex"),
+        run_id: claim.run.id,
+        execution_invocation_id: invocation.id,
+      },
+    });
+    const payload = {
+      output,
+      workflow_pack_result: {
+        invocation_id: invocation.id,
+        output_sha256: createHash("sha256").update(output).digest("hex"),
+      },
+    };
+
+    const validReview = repository.createReview(item.id, {
+      runId: claim.run.id,
+      action: "agent.output",
+      payload,
+      payloadHash: repository.workflowPackReviewPayloadHash(payload),
+    });
+    expect(validReview.payload).toMatchObject({ output, workflow_pack_result: payload.workflow_pack_result });
+
+    const forgedContent = `${JSON.stringify({
+      workflow: "coding",
+      version: "3.0.0",
+      run_id: "forged-run",
+      invocation_id: invocation.id,
+      output_sha256: payload.workflow_pack_result.output_sha256,
+      output: JSON.parse(output),
+    }, null, 2)}\n`;
+    chmodSync(checkpoint.path, 0o600);
+    writeFileSync(checkpoint.path, forgedContent, "utf8");
+    chmodSync(checkpoint.path, 0o400);
+    database.prepare("UPDATE artifacts SET metadata_json = ? WHERE id = ?").run(JSON.stringify({
+      bytes: Buffer.byteLength(forgedContent, "utf8"),
+      sha256: createHash("sha256").update(forgedContent).digest("hex"),
+      output_sha256: payload.workflow_pack_result.output_sha256,
+      run_id: claim.run.id,
+      execution_invocation_id: invocation.id,
+    }), artifact.id);
+
+    expect(() => repository.createReview(item.id, {
+      runId: claim.run.id,
+      action: "agent.output",
+      payload,
+      payloadHash: repository.workflowPackReviewPayloadHash(payload),
+    })).toThrow(/workflow pack review authorization/i);
+  });
+
   it("verifies input request bytes before responding and continues the same fenced run", () => {
     const { database, repository } = createRepositoryFixture();
     const { item, claim } = claimExecutingGeneralRun(repository, "respond-input-gate");
@@ -2000,7 +2157,7 @@ describe("AgentRepository", () => {
 
     expect(codingClaim.run).toMatchObject({
       workflowId: "coding",
-      workflowVersion: "1.0.0",
+      workflowVersion: "3.0.0",
       selectedMode: "workflow_default",
       resolvedMode: "plan",
       yolo: false,

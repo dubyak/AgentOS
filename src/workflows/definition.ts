@@ -200,6 +200,11 @@ const deliberateCodingPolicy = {
   fallback: { insufficientPlanners: "block" },
 } as const;
 
+const codingPackPolicy = {
+  ...deliberateCodingPolicy,
+  defaultMode: "plan",
+} as const;
+
 const deliberateResearchPolicy = {
   ...deliberateGeneralPolicy,
   roles: {
@@ -255,6 +260,14 @@ export const CODING_WORKFLOW_V2 = parseWorkflowDefinition({
   stages: deliberateStages,
   completionGate: "review",
   policy: deliberateCodingPolicy,
+});
+
+export const CODING_WORKFLOW_V3 = parseWorkflowDefinition({
+  id: "coding",
+  version: "3.0.0",
+  stages: deliberateStages,
+  completionGate: "review",
+  policy: codingPackPolicy,
 });
 
 export const RESEARCH_WORKFLOW_V1 = parseWorkflowDefinition({

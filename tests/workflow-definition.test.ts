@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   CODING_WORKFLOW_V2,
+  CODING_WORKFLOW_V3,
   GENERAL_WORKFLOW_V1,
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
@@ -115,6 +116,31 @@ describe("workflow definitions", () => {
     }
     expect(GENERAL_WORKFLOW_V3.policy?.fallback.insufficientPlanners).toBe("single_planner");
     expect(CODING_WORKFLOW_V2.policy?.fallback.insufficientPlanners).toBe("block");
+  });
+
+  it("defines the immutable Coding 3.0.0 pack workflow with the required coding executor", () => {
+    expect(CODING_WORKFLOW_V3).toMatchObject({
+      id: "coding",
+      version: "3.0.0",
+      stages: [
+        { key: "prepare" },
+        { key: "plan" },
+        { key: "synthesis" },
+        { key: "plan_review" },
+        { key: "execute" },
+        { key: "review" },
+      ],
+      policy: {
+        defaultMode: "plan",
+        planning: { count: 2, diversityGroup: "provider_family" },
+        roles: {
+          executor: { selectors: [{ capability: "coding" }] },
+          synthesizer: { selectors: [{ capability: "synthesis" }] },
+        },
+        gates: { plan: "required", output: "required" },
+      },
+    });
+    expect(Object.isFrozen(CODING_WORKFLOW_V3)).toBe(true);
   });
 
   it("defines an immutable deliberate Research workflow with both public-web executor capabilities", () => {

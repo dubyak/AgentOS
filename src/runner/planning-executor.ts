@@ -27,11 +27,13 @@ import {
   assertWorkflowPromptSize,
   executionResultEnvelope,
   parsePlanningOutput,
+  workflowPackRolePrompt,
   type PlanningMode,
   type PriorPlan,
 } from "./planning.js";
 import { executeGeneralStages } from "./stage-executor.js";
 import type { AgentInvocationSpec, StartedAgentInvocation } from "./stage-executor.js";
+import { workflowPackForDefinition, type WorkflowPack } from "../workflows/pack.js";
 
 export interface PlanningStageHandlers {
   readonly runDirectory: string;
@@ -532,6 +534,7 @@ function directPrompt(
   continuation: PlanningContinuation | undefined,
   workflowContext?: string,
 ): string {
+  const pack = activeWorkflowPack(claim);
   const prompt = buildInvocationContext({
     workItem: safeWorkItem(repository, claim.workItem),
     humanGates: continuation?.inputGateId === undefined
@@ -545,6 +548,11 @@ function directPrompt(
   });
   const sections = [prompt];
   if (workflowContext !== undefined) sections.push("## Workflow context", workflowContext);
+  const directRolePrompt = workflowPackRolePrompt(pack, "direct");
+  if (directRolePrompt !== undefined) sections.push("## Workflow role contract", directRolePrompt);
+  if (pack !== undefined) {
+    sections.push("## Required result envelope", executionResultEnvelope("coding", pack));
+  }
   if (claim.workItem.workflow === "research") {
     sections.push("## Required result envelope", executionResultEnvelope("research"));
   }
@@ -571,11 +579,18 @@ function plannedExecutionPrompt(
     role: role(policy.policy.roles.executor.selectors),
     approvedPlan: plan,
     workflowContext: handlers.workflowContext,
+    workflowPack: activeWorkflowPack(claim),
     continuationContext: continuation?.inputGateId === undefined
       ? undefined
       : directPrompt(repository, claim, continuation),
   });
   return prompt;
+}
+
+function activeWorkflowPack(claim: ClaimedRun): WorkflowPack | undefined {
+  return claim.run.workflowId === claim.workItem.workflow
+    ? workflowPackForDefinition(claim.run.workflowId, claim.run.workflowVersion)
+    : undefined;
 }
 
 function prepareStage(
@@ -952,6 +967,7 @@ async function executeDeliberatePlanning(
           role: role(policy.policy.planning.selectors),
           priorPlans: history,
           workflowContext: handlers.workflowContext,
+          workflowPack: activeWorkflowPack(claim),
         }),
         started.profile,
         invocation,
@@ -1193,6 +1209,7 @@ export async function executePlanningStages(
       role: role(policy.policy.planning.selectors),
       priorPlans: history,
       workflowContext: handlers.workflowContext,
+      workflowPack: activeWorkflowPack(claim),
     });
     const started = await handlers.startInvocation?.({
       stageKey: "plan",

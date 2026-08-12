@@ -47,6 +47,7 @@ import {
 } from "../workflows/definition.js";
 import { workflowDefinition, workflowDefinitionForMode } from "../workflows/registry.js";
 import { resolveWorkflowPolicy, type ResolvedWorkflowPolicy } from "../workflows/policy.js";
+import { workflowPackForDefinition } from "../workflows/pack.js";
 
 type Row = Record<string, SQLOutputValue>;
 type JsonValue = z.infer<ReturnType<typeof z.json>>;
@@ -113,6 +114,14 @@ const researchReviewPayloadSchema = z.strictObject({
   sources_artifact_sha256: artifactSha256Schema,
 });
 
+const workflowPackResultArtifactMetadataSchema = z.object({
+  bytes: z.number().int().nonnegative(),
+  sha256: artifactSha256Schema,
+  output_sha256: artifactSha256Schema,
+  run_id: z.string().min(1),
+  execution_invocation_id: z.string().min(1),
+}).strict();
+
 const frozenPlanLimitSchema = z.object({
   policy: z.object({
     limits: z.object({
@@ -156,6 +165,51 @@ export function readVerifiedPlanFile(
     throw new Error("Plan artifact hash does not match metadata");
   }
   return content;
+}
+
+function readVerifiedWorkflowPackResultFile(
+  path: string,
+  expectedBytes: number,
+  expectedHash: string,
+): Record<string, unknown> {
+  if (basename(path) !== "workflow-pack-result.json") {
+    throw new Error("Workflow pack result artifact has an unexpected filename");
+  }
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (
+      pathStatus.isSymbolicLink()
+      || !pathStatus.isFile()
+      || (pathStatus.mode & 0o777) !== 0o400
+    ) {
+      throw new Error("Workflow pack result artifact is not a read-only physical file");
+    }
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (
+      !status.isFile()
+      || status.dev !== pathStatus.dev
+      || status.ino !== pathStatus.ino
+      || (status.mode & 0o777) !== 0o400
+    ) {
+      throw new Error("Workflow pack result artifact is not a read-only physical file");
+    }
+    const content = readFileSync(descriptor);
+    if (content.byteLength !== expectedBytes) {
+      throw new Error("Workflow pack result artifact bytes do not match metadata");
+    }
+    if (createHash("sha256").update(content).digest("hex") !== expectedHash) {
+      throw new Error("Workflow pack result artifact hash does not match metadata");
+    }
+    const parsed = JSON.parse(content.toString("utf8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Workflow pack result artifact is malformed");
+    }
+    return parsed as Record<string, unknown>;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
 }
 
 function readVerifiedResearchFile(
@@ -766,6 +820,12 @@ function claimWorkflowDefinition(
   return workflowDefinitionForMode(workflowId, yolo ? "direct" : mode);
 }
 
+function hasRegisteredWorkflowDefinition(run: Pick<RunRecord, "workflowId" | "workflowVersion">): boolean {
+  return run.workflowId !== undefined
+    && run.workflowVersion !== undefined
+    && workflowDefinition(run.workflowId, run.workflowVersion) !== undefined;
+}
+
 function isFrozenApplicabilitySkip(
   run: RunRecord,
   stage: Pick<RunStageRecord, "stageKey" | "status">,
@@ -774,7 +834,10 @@ function isFrozenApplicabilitySkip(
   if (stage.stageKey === "plan_review" && run.resolvedMode === "agent_selected") {
     return true;
   }
-  if (stage.stageKey === "plan" || stage.stageKey === "synthesis" || stage.stageKey === "plan_review") {
+  if (stage.stageKey === "synthesis") {
+    return run.resolvedMode !== "deliberate";
+  }
+  if (stage.stageKey === "plan" || stage.stageKey === "plan_review") {
     return run.resolvedMode === "direct";
   }
   if (stage.stageKey === "execute") return run.resolvedMode === "plan_only";
@@ -786,7 +849,10 @@ function initialStageStatus(
   stageKey: string,
   policy: ResolvedWorkflowPolicy,
 ): "pending" | "skipped" {
-  if (stageKey === "plan" || stageKey === "synthesis" || stageKey === "plan_review") {
+  if (stageKey === "synthesis") {
+    return policy.resolvedMode === "deliberate" ? "pending" : "skipped";
+  }
+  if (stageKey === "plan" || stageKey === "plan_review") {
     return policy.resolvedMode === "direct" ? "skipped" : "pending";
   }
   if (stageKey === "execute") {
@@ -1199,7 +1265,7 @@ export class AgentRepository {
       const startingNonHumanStage = stage.kind !== "human_gate" && status === "running";
       if (
         startingNonHumanStage
-        && (run.workflowId === "general" || run.workflowId === "coding" || run.workflowId === "research")
+        && hasRegisteredWorkflowDefinition(run)
       ) {
         const definition = this.getRunWorkflowDefinition(runId);
         const stageDefinition = definition.stages.find((candidate) => candidate.key === stageKey);
@@ -1494,11 +1560,12 @@ export class AgentRepository {
       const synthesisStage = synthesisStageRow === undefined
         ? undefined
         : mapRunStage(synthesisStageRow);
-      if (synthesisStage === undefined && planStage.status !== "running") {
+      const hasActiveSynthesis = synthesisStage !== undefined && synthesisStage.status !== "skipped";
+      if (!hasActiveSynthesis && planStage.status !== "running") {
         throw new Error(`Invalid stage transition: ${planStage.status} -> passed`);
       }
       if (
-        synthesisStage !== undefined
+        hasActiveSynthesis
         && (planStage.status !== "passed" || synthesisStage.status !== "running")
       ) {
         throw new Error("Deliberate plan review requires completed candidates and active synthesis");
@@ -1508,7 +1575,7 @@ export class AgentRepository {
       }
       if (this.hasPendingReview(item.id)) throw new Error("Work item already has a pending review");
 
-      if (synthesisStage === undefined) {
+      if (!hasActiveSynthesis) {
         this.updateSettledStage(run, planStage, "passed", timestamp);
       } else {
         this.updateSettledStage(run, synthesisStage, "passed", timestamp);
@@ -2300,7 +2367,7 @@ export class AgentRepository {
       `).get(run.workItemId) !== undefined;
       const protectedYoloReview = staged
         && run.yolo
-        && (run.workflowId === "general" || run.workflowId === "coding" || run.workflowId === "research")
+        && hasRegisteredWorkflowDefinition(run)
         && effectiveResult.state === "completed"
         && pendingProtectedReview;
       if (protectedYoloReview) {
@@ -2308,11 +2375,11 @@ export class AgentRepository {
       }
       const yoloSettlement = staged
         && run.yolo
-        && (run.workflowId === "general" || run.workflowId === "coding" || run.workflowId === "research")
+        && hasRegisteredWorkflowDefinition(run)
         && (effectiveResult.state === "completed" || protectedYoloReview);
       if (
         staged
-        && (run.workflowId === "general" || run.workflowId === "coding" || run.workflowId === "research")
+        && hasRegisteredWorkflowDefinition(run)
         && effectiveResult.state === "completed"
         && !yoloSettlement
       ) {
@@ -2422,6 +2489,12 @@ export class AgentRepository {
         },
         now,
       );
+      const packResultArtifacts = (effectiveResult.artifacts ?? []).filter((artifact) => (
+        artifact.kind === "coding.result"
+      ));
+      for (const artifact of packResultArtifacts) {
+        this.insertArtifact(run.workItemId, run.id, artifact, now);
+      }
       if (effectiveResult.review) {
         if (effectiveResult.state !== "needs_review") {
           throw new Error("A run review requires the needs_review state");
@@ -2468,6 +2541,7 @@ export class AgentRepository {
         }
       }
       for (const artifact of effectiveResult.artifacts ?? []) {
+        if (artifact.kind === "coding.result") continue;
         this.insertArtifact(run.workItemId, run.id, artifact, now);
       }
       if (requeue && effectiveResult.state === "failed") {
@@ -2744,8 +2818,7 @@ export class AgentRepository {
         const execute = stages.find((stage) => stage.stageKey === "execute");
         const review = stages.find((stage) => stage.stageKey === "review");
         if (
-          (definition.id !== "general" && definition.id !== "coding" && definition.id !== "research")
-          || prepare?.stageKey !== "prepare"
+          prepare?.stageKey !== "prepare"
           || prepare.status !== "passed"
           || execute?.stageKey !== "execute"
           || execute.status !== "waiting_for_human"
@@ -2784,7 +2857,8 @@ export class AgentRepository {
       `).run(timestamp, run.id, recoveryToken);
 
       const stageDefinition = definition.stages[firstUnfinishedIndex]!;
-      const reusingCheckpoint = checkpointStageKey === firstUnfinished.stageKey;
+      const reusingCheckpoint = checkpointStageKey === firstUnfinished.stageKey
+        || (firstUnfinished.kind === "deterministic" && firstUnfinished.stageKey === "prepare");
       if (
         (firstUnfinished.status === "running" || firstUnfinished.status === "retrying")
         && firstUnfinished.attemptCount >= stageDefinition.maxAttempts
@@ -3026,7 +3100,7 @@ export class AgentRepository {
     if (input.runId && this.requireRun(input.runId).workItemId !== workItemId) {
       throw new Error("Run does not belong to work item");
     }
-    const payload = z.json().parse(this.redact(input.payload));
+    const payload = this.sanitizeReviewPayload(input.payload, input.runId, workItemId);
     const action = this.controlValue(input.action, "review action");
     if (action === "agent.plan" && !allowPlanReview) {
       throw new Error("Plan reviews must be created through pauseRunForPlanReview");
@@ -3143,8 +3217,104 @@ export class AgentRepository {
   }
 
   reviewPayloadHash(payload: unknown): string {
-    const sanitized = z.json().parse(this.redact(payload));
+    const sanitized = this.sanitizeReviewPayload(payload);
     return this.hashPayload(JSON.stringify(sanitized));
+  }
+
+  workflowPackReviewPayloadHash(payload: unknown): string {
+    return this.hashPayload(JSON.stringify(z.json().parse(payload)));
+  }
+
+  private sanitizeReviewPayload(
+    input: unknown,
+    runId?: string,
+    workItemId?: string,
+  ): JsonValue {
+    const rawPayload = input !== null && typeof input === "object" && !Array.isArray(input)
+      ? input as Record<string, unknown>
+      : undefined;
+    const packResult = rawPayload?.workflow_pack_result;
+    if (
+      rawPayload !== undefined
+      && packResult !== null
+      && typeof packResult === "object"
+      && !Array.isArray(packResult)
+      && typeof rawPayload.output === "string"
+      && runId !== undefined
+      && workItemId !== undefined
+      && this.isTrustedWorkflowPackReviewPayload(runId, workItemId, rawPayload, packResult)
+    ) {
+      return z.json().parse({
+        ...(this.redact({ ...rawPayload, output: null }) as Record<string, unknown>),
+        output: rawPayload.output,
+      });
+    }
+    if (rawPayload !== undefined && packResult !== null && typeof packResult === "object" && !Array.isArray(packResult)
+      && typeof rawPayload.output === "string" && runId !== undefined && workItemId !== undefined) {
+      throw new Error("Workflow pack review authorization is invalid");
+    }
+    return z.json().parse(this.redact(input));
+  }
+
+  private isTrustedWorkflowPackReviewPayload(
+    runId: string,
+    workItemId: string,
+    payload: Record<string, unknown>,
+    marker: object,
+  ): boolean {
+    const markerRecord = marker as Record<string, unknown>;
+    const invocationId = markerRecord.invocation_id;
+    const outputHash = markerRecord.output_sha256;
+    if (
+      typeof invocationId !== "string"
+      || typeof outputHash !== "string"
+      || !/^[0-9a-f]{64}$/.test(outputHash)
+    ) return false;
+    const run = this.requireRun(runId);
+    const pack = run.workItemId === workItemId && run.workflowId === "coding"
+      ? workflowPackForDefinition(run.workflowId, run.workflowVersion)
+      : undefined;
+    if (pack === undefined || createHash("sha256").update(payload.output as string).digest("hex") !== outputHash) {
+      return false;
+    }
+    const invocationRow = this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?").get(invocationId);
+    if (!invocationRow) return false;
+    const invocation = mapAgentInvocation(invocationRow);
+    if (
+      invocation.runId !== runId
+      || invocation.workItemId !== workItemId
+      || invocation.stageKey !== "execute"
+      || invocation.role !== "executor"
+      || invocation.status !== "finished"
+      || invocation.resultStatus !== "completed"
+      || invocation.result?.status !== "completed"
+      || invocation.result.output !== payload.output
+    ) return false;
+    const artifact = this.listArtifacts(workItemId).find((candidate) => (
+      candidate.runId === runId && candidate.kind === pack.resultArtifactKind
+    ));
+    const metadata = workflowPackResultArtifactMetadataSchema.safeParse(artifact?.metadata);
+    if (!artifact || !metadata.success) return false;
+    if (
+      metadata.data.run_id !== runId
+      || metadata.data.execution_invocation_id !== invocationId
+      || metadata.data.output_sha256 !== outputHash
+    ) return false;
+    try {
+      const result = readVerifiedWorkflowPackResultFile(
+        artifact.path,
+        metadata.data.bytes,
+        metadata.data.sha256,
+      );
+      return result.workflow === pack.workflowId
+        && result.version === pack.definitionVersion
+        && result.run_id === runId
+        && result.invocation_id === invocationId
+        && result.output_sha256 === outputHash
+        && JSON.stringify(result.output) === JSON.stringify(JSON.parse(payload.output as string));
+    } catch {
+      return false;
+    }
   }
 
   sanitizeForPersistence(value: unknown): unknown {
@@ -3241,7 +3411,7 @@ export class AgentRepository {
       if (planStage.status !== "passed" || reviewStage.status !== "waiting_for_human") {
         throw new Error("Plan review decision requires the current waiting plan stage");
       }
-      if (synthesisStage !== undefined && synthesisStage.status !== "passed") {
+      if (synthesisStage !== undefined && synthesisStage.status !== "skipped" && synthesisStage.status !== "passed") {
         throw new Error("Plan review decision requires the current synthesized plan");
       }
 
@@ -3356,7 +3526,7 @@ export class AgentRepository {
       if (planStage.status !== "passed" || reviewStage.status !== "waiting_for_human") {
         throw new Error("Plan review decision requires the current waiting plan stage");
       }
-      if (synthesisStage !== undefined && synthesisStage.status !== "passed") {
+      if (synthesisStage !== undefined && synthesisStage.status !== "skipped" && synthesisStage.status !== "passed") {
         throw new Error("Plan review decision requires the current synthesized plan");
       }
 
@@ -3420,7 +3590,7 @@ export class AgentRepository {
             output_text = NULL, error_summary = NULL
         WHERE id = ? AND status = 'waiting_for_human'
       `).run(reviewStage.id);
-      const updatedSynthesis = synthesisStage === undefined
+      const updatedSynthesis = synthesisStage === undefined || synthesisStage.status === "skipped"
         ? { changes: 1 }
         : this.database.prepare(`
             UPDATE run_stages
@@ -3447,7 +3617,7 @@ export class AgentRepository {
         to: "pending",
         attempt_count: reviewStage.attemptCount,
       }, timestamp);
-      if (synthesisStage !== undefined) {
+      if (synthesisStage !== undefined && synthesisStage.status !== "skipped") {
         this.appendEvent(item.id, run.id, "stage.transitioned", {
           stage_key: "synthesis",
           from: "passed",
@@ -4131,7 +4301,19 @@ export class AgentRepository {
         throw new Error("Agent invocation result status mismatch");
       }
       try {
-        checkpoint = parseAgentInvocationResult(this.redact(originalCheckpoint));
+        const run = this.requireRun(invocation.runId);
+        const pack = run.workflowId === "coding"
+          ? workflowPackForDefinition(run.workflowId, run.workflowVersion)
+          : undefined;
+        if (pack !== undefined && originalCheckpoint.status === "completed") {
+          const output = JSON.stringify(this.redact(JSON.parse(originalCheckpoint.output)));
+          checkpoint = parseAgentInvocationResult({
+            ...(this.redact({ ...originalCheckpoint, output: "" }) as Record<string, unknown>),
+            output,
+          });
+        } else {
+          checkpoint = parseAgentInvocationResult(this.redact(originalCheckpoint));
+        }
       } catch {
         status = "failed";
         errorSummary = "Agent result was invalid after redaction";

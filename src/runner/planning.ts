@@ -3,6 +3,7 @@ import { z } from "zod";
 import { redactForPersistence } from "../core/redaction.js";
 import type { WorkItem } from "../core/schema.js";
 import type { WorkflowMode } from "../workflows/definition.js";
+import { CODING_RESULT_SHAPE, type WorkflowPack } from "../workflows/pack.js";
 
 const MAX_CONTEXT_BYTES = 160_000;
 
@@ -30,6 +31,7 @@ export interface PlanningPromptInput {
   readonly priorPlans?: readonly PriorPlan[];
   readonly workflowContext?: string;
   readonly sensitiveValues?: readonly string[];
+  readonly workflowPack?: WorkflowPack;
 }
 
 export interface ExecutionPromptInput {
@@ -39,6 +41,7 @@ export interface ExecutionPromptInput {
   readonly continuationContext?: string;
   readonly workflowContext?: string;
   readonly sensitiveValues?: readonly string[];
+  readonly workflowPack?: WorkflowPack;
 }
 
 export interface SynthesisCandidate {
@@ -120,8 +123,26 @@ const RESEARCH_RESULT_ENVELOPE = [
   "Cite claims with [source:<id>]. Every citation must resolve and every declared source must be cited.",
 ].join("\n");
 
-export function executionResultEnvelope(workflow: string): string {
-  return workflow === "research" ? RESEARCH_RESULT_ENVELOPE : STANDARD_RESULT_ENVELOPE;
+const CODING_RESULT_ENVELOPE = [
+  "Return exactly one JSON object and no surrounding prose.",
+  `For completion: {"status":"completed","output":${JSON.stringify(CODING_RESULT_SHAPE)},"artifacts":[]}`,
+  'For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}',
+  'For failure: {"status":"failed","error":"<error>","retryable":false}',
+  "The completed output must use exactly this inner JSON shape:",
+  CODING_RESULT_SHAPE,
+].join("\n");
+
+export function workflowPackRolePrompt(
+  pack: WorkflowPack | undefined,
+  role: "planner" | "executor" | "direct",
+): string | undefined {
+  return pack?.rolePrompts[role];
+}
+
+export function executionResultEnvelope(workflow: string, pack?: WorkflowPack): string {
+  if (workflow === "research") return RESEARCH_RESULT_ENVELOPE;
+  if (pack?.workflowId === "coding") return CODING_RESULT_ENVELOPE;
+  return STANDARD_RESULT_ENVELOPE;
 }
 
 function planningResultEnvelope(mode: PlanningMode): string {
@@ -145,6 +166,9 @@ export function buildPlanningPrompt(input: PlanningPromptInput): string {
     redactedInput.role,
     "## Mode",
     redactedInput.mode,
+    ...(workflowPackRolePrompt(redactedInput.workflowPack, "planner") === undefined
+      ? []
+      : ["## Workflow role contract", workflowPackRolePrompt(redactedInput.workflowPack, "planner")!]),
     ...workflowContextLines(redactedInput.workflowContext),
     "## Prior plan history",
   ];
@@ -212,13 +236,16 @@ export function buildExecutionPrompt(input: ExecutionPromptInput): string {
     ...workItemLines(redactedInput.workItem),
     "## Execution role",
     redactedInput.role,
+    ...(workflowPackRolePrompt(redactedInput.workflowPack, "executor") === undefined
+      ? []
+      : ["## Workflow role contract", workflowPackRolePrompt(redactedInput.workflowPack, "executor")!]),
     "## Approved plan",
     redactedInput.approvedPlan,
     ...workflowContextLines(redactedInput.workflowContext),
     "## Current objective",
     "Execute the approved plan and return the requested deliverable.",
     "## Required result envelope",
-    executionResultEnvelope(redactedInput.workItem.workflow),
+    executionResultEnvelope(redactedInput.workItem.workflow, redactedInput.workflowPack),
   ];
   if (redactedInput.continuationContext !== undefined) {
     lines.push("## Continuation context", redactedInput.continuationContext);

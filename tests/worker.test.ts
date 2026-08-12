@@ -977,6 +977,116 @@ describe("Worker", () => {
     },
   );
 
+  it("validates deliberate YOLO Coding output through the V3 pack contract", async () => {
+    const { repo, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Implement deliberate YOLO change",
+      workflow: "coding",
+      mode: "deliberate",
+      yolo: true,
+      payload: {
+        instructions: "Implement the approved change.",
+        repository: "agentos/service",
+        relevant_specs: ["docs/api.md"],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([{
+      status: "completed",
+      artifacts: [],
+      output: JSON.stringify({ summary: "Malformed", changes: [], verification: [], unexpected: true }),
+    }]);
+
+    await new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick();
+
+    expect(repo.listRuns(item.id)[0]).toMatchObject({ workflowVersion: "3.0.0", resolvedMode: "direct" });
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+  });
+
+  it("uses the Coding V3 pack for a non-YOLO deliberate selection", async () => {
+    const { database, directory } = createStore();
+    const profiles = new ProfileRegistry([
+      {
+        id: "coding_planner_a", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "planner-a", authMode: "subscription", executionLocation: "local",
+        capabilities: ["planning"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "coding_planner_b", version: "1.0.0", adapter: "claude_code_cli",
+        providerFamily: "planner-b", authMode: "subscription", executionLocation: "local",
+        capabilities: ["planning"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "coding_synthesizer", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "synthesis", authMode: "subscription", executionLocation: "local",
+        capabilities: ["synthesis"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "coding_executor", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "coding", authMode: "subscription", executionLocation: "local",
+        capabilities: ["coding"], classifications: ["internal"], fixtureOnly: false,
+      },
+    ]);
+    const repo = new AgentRepository(database, { profileRegistry: profiles });
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Implement deliberate Coding change",
+      workflow: "coding",
+      mode: "deliberate",
+      payload: {
+        instructions: "Implement the approved change.",
+        repository: "agentos/service",
+        relevant_specs: ["docs/api.md"],
+      },
+    });
+    repo.transition(item.id, "ready");
+    const codexResults: AgentResult[] = [
+      completedPlanningResult("# Candidate A"),
+      completedPlanningResult("# Approved Coding plan"),
+      {
+        status: "completed", artifacts: [], output: JSON.stringify({
+          summary: "Implemented.", changes: [], verification: ["npm test"],
+        }),
+      },
+    ];
+    const worker = () => new Worker(repo, {
+      profileRegistry: profiles,
+      profiles: profiles.profiles,
+      adapterRegistry: new AdapterRegistry([
+        {
+          id: "codex_cli", name: "codex", availability: async () => ({ status: "ready" }),
+          start: async () => codexResults.shift()!,
+        },
+        {
+          id: "claude_code_cli", name: "claude", availability: async () => ({ status: "ready" }),
+          start: async () => completedPlanningResult("# Candidate B"),
+        },
+      ]),
+      runtimeDirectory: directory,
+    });
+
+    await worker().tick();
+    const run = repo.listRuns(item.id)[0]!;
+    expect(run).toMatchObject({ workflowVersion: "3.0.0", selectedMode: "deliberate", resolvedMode: "deliberate" });
+    expect(repo.listAgentInvocations(item.id).map(({ role, providerFamily }) => ({ role, providerFamily }))).toEqual([
+      { role: "planner", providerFamily: "planner-a" },
+      { role: "planner", providerFamily: "planner-b" },
+      { role: "synthesizer", providerFamily: "synthesis" },
+    ]);
+    const planReview = repo.listReviews(item.id)[0]!;
+    repo.approvePlanReview(planReview.id, planReview.payloadHash, "reviewer");
+    await worker().tick();
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listArtifacts(item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "coding.result" }),
+    ]));
+  });
+
   it("executes Coding through the current direct compatibility path", async () => {
     const repo = createRepository();
     const item = repo.ingest({
@@ -986,7 +1096,11 @@ describe("Worker", () => {
       workflow: "coding",
       mode: "direct",
       yolo: false,
-      payload: { prompt: "Fix the test" },
+      payload: {
+        instructions: "Fix the test",
+        repository: "agentos/tests",
+        relevant_specs: ["docs/tests.md"],
+      },
       requested_engine: "fake",
     });
     repo.transition(item.id, "ready");
@@ -994,7 +1108,11 @@ describe("Worker", () => {
       adapters: [new StubAdapter([{
         status: "completed",
         artifacts: [],
-        output: "fixed",
+        output: JSON.stringify({
+          summary: "Fixed the test.",
+          changes: [{ path: "tests/example.test.ts", purpose: "Fixes the test." }],
+          verification: ["npm test"],
+        }),
         exitCode: 0,
       }])],
     });
@@ -1007,6 +1125,7 @@ describe("Worker", () => {
     }))).toEqual([
       { stageKey: "prepare", status: "passed" },
       { stageKey: "plan", status: "skipped" },
+      { stageKey: "synthesis", status: "skipped" },
       { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "passed" },
       { stageKey: "review", status: "waiting_for_human" },
@@ -1022,7 +1141,11 @@ describe("Worker", () => {
       workflow: "coding",
       mode: "direct",
       yolo: false,
-      payload: { prompt: "Fix the test" },
+      payload: {
+        instructions: "Fix the test",
+        repository: "agentos/tests",
+        relevant_specs: ["docs/tests.md"],
+      },
       requested_engine: "fake",
     });
     repo.transition(item.id, "ready");
@@ -1035,7 +1158,11 @@ describe("Worker", () => {
       }, {
         status: "completed",
         artifacts: [],
-        output: "fixed",
+        output: JSON.stringify({
+          summary: "Fixed the test.",
+          changes: [{ path: "tests/example.test.ts", purpose: "Fixes the test." }],
+          verification: ["npm test"],
+        }),
         exitCode: 0,
       }])],
     });
@@ -1053,10 +1180,187 @@ describe("Worker", () => {
     }))).toEqual([
       { stageKey: "prepare", status: "passed" },
       { stageKey: "plan", status: "skipped" },
+      { stageKey: "synthesis", status: "skipped" },
       { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "passed" },
       { stageKey: "review", status: "waiting_for_human" },
     ]);
+  });
+
+  it("binds the Coding pack result and output review to the completed execution invocation", async () => {
+    const { repo, database, directory } = createStore(["pack-secret"]);
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Implement approved change",
+      workflow: "coding",
+      mode: "plan",
+      payload: {
+        instructions: "Implement the approved change.",
+        repository: "agentos/service Authorization: Bearer pack-secret",
+        relevant_specs: ["docs/api.md Authorization: Bearer pack-secret"],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([
+      completedPlanningResult("# Approved change"),
+      {
+        status: "completed",
+        artifacts: [],
+        output: JSON.stringify({
+          summary: "Implemented the change with Bearer pack-secret.",
+          changes: [{
+            path: "src/pack-secret.ts",
+            purpose: "Authorization: Bearer pack-secret",
+          }],
+          verification: ["Bearer pack-secret verification"],
+        }),
+        exitCode: 0,
+      },
+    ]);
+    const worker = () => new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    await worker().tick();
+    const planReview = repo.listReviews(item.id)[0]!;
+    expect(adapter.prompts[0]).toContain("Approved repository boundary");
+    expect(adapter.prompts[0]).not.toContain("pack-secret");
+    expect(readFileSync(repo.listArtifacts(item.id)[0]!.path, "utf8")).not.toContain("pack-secret");
+    repo.approvePlanReview(planReview.id, planReview.payloadHash, "reviewer");
+
+    const originalFinishRun = repo.finishRun.bind(repo);
+    let crashed = false;
+    repo.finishRun = (...arguments_) => {
+      if (!crashed) {
+        crashed = true;
+        database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", arguments_[0]);
+        throw new RunAttemptNotActiveError();
+      }
+      return originalFinishRun(...arguments_);
+    };
+    await worker().tick();
+    repo.finishRun = originalFinishRun;
+
+    expect(crashed).toBe(true);
+    expect(adapter.prompts).toHaveLength(2);
+    await worker().tick();
+
+    const resultArtifact = repo.listArtifacts(item.id).find(({ kind }) => kind === "coding.result")!;
+    const outputReview = repo.listReviews(item.id).find(({ action }) => action === "agent.output")!;
+    expect(adapter.prompts).toHaveLength(2);
+    expect(repo.listRuns(item.id)[0]?.errorSummary).toBeUndefined();
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(resultArtifact.metadata).toMatchObject({ execution_invocation_id: expect.any(String) });
+    expect(outputReview.payload).toMatchObject({
+      workflow_pack_result: { invocation_id: resultArtifact.metadata && expect.any(String) },
+    });
+    expect(JSON.stringify({
+      artifact: readFileSync(resultArtifact.path, "utf8"),
+      review: outputReview.payload,
+      run: repo.listRuns(item.id)[0]?.output,
+    })).not.toContain("pack-secret");
+    const reviewOutput = (outputReview.payload as { output: string }).output;
+    expect(reviewOutput).toBe(JSON.stringify(JSON.parse(readFileSync(resultArtifact.path, "utf8")).output));
+    expect(resultArtifact.metadata).toMatchObject({
+      output_sha256: createHash("sha256").update(reviewOutput).digest("hex"),
+    });
+  });
+
+  it.each([
+    [{
+      summary: "Implemented the change.",
+      changes: [{ path: "src/change.ts", purpose: "Implements the change." }],
+      verification: ["npm test"],
+    }, "completed"],
+    [{ summary: "Malformed", changes: [], verification: [], unexpected: true }, "failed"],
+  ] as const)(
+    "validates direct YOLO Coding output through the pack contract",
+    async (output, expectedState) => {
+      const { repo, directory } = createStore();
+      const item = repo.ingest({
+        source: "test",
+        source_event_id: crypto.randomUUID(),
+        title: "Implement direct change",
+        workflow: "coding",
+        mode: "direct",
+        yolo: true,
+        payload: {
+          instructions: "Implement the approved change.",
+          repository: "agentos/service",
+          relevant_specs: ["docs/api.md"],
+        },
+        requested_engine: "fake",
+      });
+      repo.transition(item.id, "ready");
+      const adapter = new RecordingFakeAdapter([{
+        status: "completed",
+        artifacts: [],
+        output: JSON.stringify(output),
+        exitCode: 0,
+      }]);
+
+      await new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick();
+
+      expect(repo.getWorkItem(item.id)?.state).toBe(expectedState);
+      expect(adapter.prompts[0]).toContain('{"summary":"...","changes":[{"path":"...","purpose":"..."}],"verification":["..."]}');
+      if (expectedState === "completed") {
+        expect(repo.listArtifacts(item.id)).toEqual(expect.arrayContaining([
+          expect.objectContaining({ kind: "coding.result" }),
+        ]));
+      }
+    },
+  );
+
+  it("recovers a durable Coding context snapshot before the prepare checkpoint commits", async () => {
+    const { repo, database, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Recover Coding context",
+      workflow: "coding",
+      mode: "plan",
+      payload: {
+        instructions: "Use the durable Coding context.",
+        repository: "agentos/recovery-boundary",
+        relevant_specs: ["docs/recovery.md"],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const originalTransition = repo.transitionRunStage.bind(repo);
+    let crashed = false;
+    repo.transitionRunStage = (...arguments_) => {
+      if (!crashed && arguments_[2] === "prepare" && arguments_[3] === "passed") {
+        crashed = true;
+        database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", arguments_[0]);
+        throw new RunAttemptNotActiveError();
+      }
+      return originalTransition(...arguments_);
+    };
+    const adapter = new RecordingFakeAdapter([completedPlanningResult("# Recovered Coding plan")]);
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000,
+    }).tick();
+
+    const run = repo.listRuns(item.id)[0]!;
+    expect(crashed).toBe(true);
+    expect(adapter.prompts).toEqual([]);
+    expect(existsSync(join(directory, "runs", run.id, "workflow-pack-context.json"))).toBe(true);
+    repo.transitionRunStage = originalTransition;
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000,
+      recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(repo.listRuns(item.id)[0]?.errorSummary).toBeUndefined();
+    expect(adapter.prompts).toHaveLength(1);
+    expect(adapter.prompts[0]).toContain("agentos/recovery-boundary");
+    expect(repo.listRunStages(run.id).find(({ stageKey }) => stageKey === "prepare"))
+      .toMatchObject({ status: "passed", attemptCount: 1 });
   });
 
   it("fails execute and skips review when a general adapter fails", async () => {

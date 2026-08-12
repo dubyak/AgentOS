@@ -1,0 +1,15 @@
+{
+  "instructions": "Add the approved greeting endpoint.",
+  "repository": "agentos/services/greeting",
+  "relevant_specs": [
+    "docs/greeting-api.md",
+    "docs/error-handling.md"
+  ],
+  "result": {
+    "summary": "Added the greeting endpoint.",
+    "changes": [
+      { "path": "src/greeting.ts", "purpose": "Adds the greeting handler." }
+    ],
+    "verification": ["npm test"]
+  }
+}
