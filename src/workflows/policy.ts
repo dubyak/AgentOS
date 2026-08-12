@@ -25,6 +25,13 @@ export const workflowPolicySelectionSchema = z.object({
 
 export type WorkflowPolicySelection = Readonly<z.infer<typeof workflowPolicySelectionSchema>>;
 
+export class UnsupportedWorkflowModeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsupportedWorkflowModeError";
+  }
+}
+
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (value && typeof value === "object") {
@@ -56,7 +63,9 @@ export function resolveWorkflowPolicy(
   const selectedMode = parsedSelection.mode;
   const requestedMode = selectedMode === "workflow_default" ? policy.defaultMode : selectedMode;
   if (policy.gates.plan === "not_required" && !parsedSelection.yolo && requestedMode !== "direct") {
-    throw new Error(`Workflow ${definition.id} does not support planning mode ${requestedMode}`);
+    throw new UnsupportedWorkflowModeError(
+      `Workflow ${definition.id} does not support planning mode ${requestedMode}`,
+    );
   }
   if (requestedMode === "plan_only" && parsedSelection.yolo) {
     throw new Error("plan_only mode cannot be used with YOLO");

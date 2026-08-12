@@ -1447,30 +1447,40 @@ describe("Worker", () => {
     expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).not.toContain("slack.draft");
   });
 
-  it.each(["plan", "plan_only", "agent_selected", "deliberate"] as const)(
-    "rejects the unsupported Slack %s mode before claiming work",
-    (mode) => {
-      const repo = createRepository();
-      const item = repo.ingest({
-        source: "test",
-        source_event_id: crypto.randomUUID(),
-        title: "Draft launch update",
-        workflow: "slack_task",
-        mode,
-        payload: {
-          instructions: "Draft the response.",
-          work_item: "Respond to the launch question.",
-          slack_thread: [{ ts: "1723420800.000100", author: "Maya", text: "Can we share timing?" }],
-          channel_policy: { channel: "#launch-updates", guidance: "Use approved facts only." },
-        },
-      });
-      repo.transition(item.id, "ready");
+  it("blocks an unsupported Slack mode and advances to the next ready item without a run", async () => {
+    const { repo, database, directory } = createStore();
+    const unsupported = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Unsupported Slack plan",
+      workflow: "slack_task",
+      mode: "plan",
+      payload: {
+        instructions: "Draft the response.",
+        work_item: "Respond to the launch question.",
+        slack_thread: [{ ts: "1723420800.000100", author: "Maya", text: "Can we share timing?" }],
+        channel_policy: { channel: "#launch-updates", guidance: "Use approved facts only." },
+      },
+    });
+    repo.transition(unsupported.id, "ready");
+    database.prepare("UPDATE work_items SET created_at = ? WHERE id = ?")
+      .run("2026-08-12T00:00:00.000Z", unsupported.id);
+    const valid = enqueue(repo);
+    const adapter = new StubAdapter([{ status: "completed", artifacts: [], output: "valid result" }]);
 
-      expect(() => repo.claimNext({ engine: "fake" })).toThrow(/does not support planning mode/i);
-      expect(repo.getWorkItem(item.id)?.state).toBe("ready");
-      expect(repo.listRuns(item.id)).toEqual([]);
-    },
-  );
+    await expect(new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick()).resolves.toBe(true);
+
+    expect(repo.getWorkItem(unsupported.id)?.state).toBe("blocked");
+    expect(repo.listRuns(unsupported.id)).toEqual([]);
+    expect(repo.events(unsupported.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "work.rejected",
+        data: { reason: "Workflow slack_task does not support planning mode plan" },
+      }),
+    ]));
+    expect(repo.getWorkItem(valid.id)?.state).toBe("needs_review");
+    expect(adapter.calls).toBe(1);
+  });
 
   it("recovers a completed Slack post candidate checkpoint without relaunching or posting", async () => {
     const { repo, database, directory } = createStore();

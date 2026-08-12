@@ -46,7 +46,11 @@ import {
   type WorkflowStageKind,
 } from "../workflows/definition.js";
 import { workflowDefinition, workflowDefinitionForMode } from "../workflows/registry.js";
-import { resolveWorkflowPolicy, type ResolvedWorkflowPolicy } from "../workflows/policy.js";
+import {
+  resolveWorkflowPolicy,
+  UnsupportedWorkflowModeError,
+  type ResolvedWorkflowPolicy,
+} from "../workflows/policy.js";
 import { type WorkflowPack, workflowPackForDefinition } from "../workflows/pack.js";
 import {
   parseWorkflowPackResultArtifact,
@@ -1827,6 +1831,7 @@ export class AgentRepository {
 
   claimNext(options: ClaimOptions = {}): ClaimedRun | undefined {
     return transaction(this.database, () => {
+      for (;;) {
       const candidate = this.database
         .prepare(`
           SELECT id, state, workflow, requested_engine, mode_override, yolo
@@ -1861,12 +1866,26 @@ export class AgentRepository {
       const selectedMode = (optionalString(candidate, "mode_override") ?? "workflow_default") as WorkflowMode;
       const yolo = booleanValue(candidate, "yolo");
       const definition = claimWorkflowDefinition(workflow, selectedMode, yolo);
-      const policy = definition === undefined
-        ? undefined
-        : resolveWorkflowPolicy(definition, {
-            mode: selectedMode,
-            yolo,
-          });
+      let policy: ResolvedWorkflowPolicy | undefined;
+      try {
+        policy = definition === undefined
+          ? undefined
+          : resolveWorkflowPolicy(definition, {
+              mode: selectedMode,
+              yolo,
+            });
+      } catch (error) {
+        if (!(error instanceof UnsupportedWorkflowModeError)) throw error;
+        const reason = String(this.sanitizeForPersistence(error.message));
+        assertTransition(value(candidate, "state") as WorkState, "blocked");
+        this.database.prepare("UPDATE work_items SET state = 'blocked', updated_at = ? WHERE id = ? AND state = 'ready'")
+          .run(now, workItemId);
+        this.appendEvent(workItemId, undefined, "work.rejected", { reason }, now);
+        this.appendEvent(workItemId, undefined, "work.transitioned", {
+          from: value(candidate, "state"), to: "blocked",
+        }, now);
+        continue;
+      }
       if (definition) this.registerWorkflowDefinition(definition, now);
 
       assertTransition(value(candidate, "state") as WorkState, "running");
@@ -1924,6 +1943,7 @@ export class AgentRepository {
         workItem: this.requireWorkItem(workItemId),
         run: this.requireRun(id),
       };
+      }
     });
   }
 
