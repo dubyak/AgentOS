@@ -14,6 +14,7 @@ import {
   prepareWorkflowPackContext,
 } from "../src/workflows/pack-context.js";
 import {
+  ARTICLE_WORKFLOW_PACK,
   CODING_WORKFLOW_PACK,
   MEETING_FOLLOWUP_WORKFLOW_PACK,
   MEETING_FOLLOWUP_RESULT_SHAPE,
@@ -25,6 +26,7 @@ import {
   workflowPackForDefinition,
 } from "../src/workflows/pack.js";
 import {
+  ARTICLE_WORKFLOW_V1,
   CODING_WORKFLOW_V1,
   CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V3,
@@ -65,6 +67,10 @@ const strategyFixture = JSON.parse(readFileSync(
 )) as Record<string, unknown>;
 const { result: rawStrategyResult, ...strategyPayload } = strategyFixture;
 const fixtureStrategyResult = rawStrategyResult as Record<string, unknown>;
+const articleFixture = JSON.parse(readFileSync(
+  new URL("./fixtures/workflow-packs/article.json", import.meta.url),
+  "utf8",
+)) as Record<string, unknown>;
 
 function slackWorkItem() {
   return workItemSchema.parse({
@@ -142,6 +148,39 @@ function strategyWorkItem() {
     updated_at: "2026-08-12T00:00:00.000Z",
   });
 }
+
+function articleWorkItem() {
+  return workItemSchema.parse({
+    id: "article-pack-item",
+    source: "test",
+    source_event_id: "url:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    title: "Agent Harnesses at Anthropic",
+    workflow: "article",
+    payload: articleFixture,
+    state: "ready",
+    created_at: "2026-08-12T00:00:00.000Z",
+    updated_at: "2026-08-12T00:00:00.000Z",
+  });
+}
+
+describe("Article workflow pack", () => {
+  it("registers an immutable direct Article pack with protected Obsidian publication", () => {
+    const item = articleWorkItem();
+
+    expect(workflowPack("article")).toBe(ARTICLE_WORKFLOW_PACK);
+    expect(ARTICLE_WORKFLOW_PACK).toMatchObject({
+      definitionVersion: "1.0.0",
+      contextSources: ["captured_article", "selected_wiki_pages", "publication_policy"],
+      executorCapabilities: ["article_writing", "obsidian_manifest"],
+      protectedActions: ["obsidian.publish"],
+      gates: { plan: "not_required", output: "required", protectedActions: "required" },
+    });
+    expect(workflowPackForDefinition("article", ARTICLE_WORKFLOW_V1.version))
+      .toBe(ARTICLE_WORKFLOW_PACK);
+    expect(Object.isFrozen(ARTICLE_WORKFLOW_PACK)).toBe(true);
+    expect(item.workflow).toBe("article");
+  });
+});
 
 describe("Coding workflow pack", () => {
   it("registers the immutable coding pack with the coding executor capability", () => {

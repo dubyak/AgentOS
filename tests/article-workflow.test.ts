@@ -50,7 +50,7 @@ function writeFile(path: string, content: string): void {
   writeFileSync(path, content);
 }
 
-function createFixture() {
+function createFixture(sensitiveValues: readonly string[] = []) {
   const root = mkdtempSync(join(tmpdir(), "agentos-article-workflow-"));
   const database = openDatabase(join(root, "agentos.sqlite"));
   cleanups.push(() => {
@@ -65,7 +65,7 @@ function createFixture() {
   writeFile(join(wikiRoot, "index.md"), ORIGINAL_INDEX);
   writeFile(join(wikiRoot, "wiki", "overview.md"), "# Overview\n");
   writeFile(join(wikiRoot, "raw", RAW_BASENAME), "# Agent Harnesses at Anthropic\n\nDurable article body.\n");
-  const repository = new AgentRepository(database);
+  const repository = new AgentRepository(database, { sensitiveValues });
   const item = repository.ingest({
     source: "openclaw_article",
     source_event_id: SOURCE_EVENT_ID,
@@ -168,6 +168,49 @@ function workerFor(
 }
 
 describe("article workflow orchestration", () => {
+  it("redacts configured credentials from the Article context prompt", async () => {
+    const credential = "article-credential-secret";
+    const fixture = createFixture([credential]);
+    writeFileSync(
+      join(fixture.wikiRoot, "raw", RAW_BASENAME),
+      `# Agent Harnesses at Anthropic\n\nCredential: ${credential}\n`,
+    );
+    const adapter = new StubAdapter([{
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "The target scope is required.",
+      suggestedAssumptions: [],
+    }]);
+
+    await workerFor(fixture, adapter).tick();
+
+    expect(adapter.requests[0]?.prompt).toContain("Credential: [REDACTED]");
+    expect(adapter.requests[0]?.prompt).not.toContain(credential);
+  });
+
+  it("freezes Article direct intake on the staged rail with the bounded context prompt", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([{
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "The target scope is required.",
+      suggestedAssumptions: [],
+    }]);
+
+    await workerFor(fixture, adapter).tick();
+
+    const run = fixture.repository.listRuns(fixture.item.id)[0]!;
+    expect(run).toMatchObject({
+      workflowId: "article",
+      workflowVersion: "1.0.0",
+      resolvedMode: "direct",
+    });
+    expect(fixture.repository.listRunStages(run.id).map(({ stageKey }) => stageKey)).toEqual([
+      "prepare", "execute", "review",
+    ]);
+    expect(adapter.requests[0]?.prompt).toContain("Durable article body.");
+  });
+
   it("resumes from the original context snapshot and records preparation once", async () => {
     const fixture = createFixture();
     const adapter = new SerializedEnvelopeAdapter([
@@ -196,7 +239,7 @@ describe("article workflow orchestration", () => {
 
     await worker.tick();
 
-    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("needs_review");
     expect(fixture.repository.listRuns(fixture.item.id)).toHaveLength(1);
     expect(fixture.repository.listRuns(fixture.item.id)[0]).toMatchObject({
       id: parkedRun.id,
@@ -224,7 +267,9 @@ describe("article workflow orchestration", () => {
       ({ type }) => type === "article.context_selected",
     )).toHaveLength(1);
     expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
-    expect(fixture.repository.listReviews(fixture.item.id)).toEqual([]);
+    expect(fixture.repository.listReviews(fixture.item.id)).toEqual([
+      expect.objectContaining({ action: "agent.output", status: "pending" }),
+    ]);
   });
 
   it("validates continued publication against the original context hashes", async () => {
@@ -347,7 +392,7 @@ describe("article workflow orchestration", () => {
 
     await recoveryWorker.tick();
 
-    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("needs_review");
     expect(fixture.repository.listRuns(fixture.item.id)).toEqual([
       expect.objectContaining({ id: stale.run.id, attemptNumber: 1, status: "completed" }),
     ]);
@@ -409,7 +454,7 @@ describe("article workflow orchestration", () => {
 
     await recoveryWorker.tick();
 
-    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("needs_review");
     expect(fixture.repository.listRuns(fixture.item.id)).toEqual([
       expect.objectContaining({ id: staleRun.id, attemptNumber: 1, status: "completed" }),
     ]);
@@ -469,7 +514,7 @@ describe("article workflow orchestration", () => {
 
     await recoveryWorker.tick();
 
-    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("needs_review");
     expect(fixture.repository.listRuns(fixture.item.id)).toEqual([
       expect.objectContaining({ id: staleRun.id, attemptNumber: 1, status: "completed" }),
     ]);
@@ -653,7 +698,7 @@ describe("article workflow orchestration", () => {
       recoverProcess: async () => "not_running",
     }).tick();
 
-    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("needs_review");
     expect(fixture.repository.listRuns(fixture.item.id)).toEqual([
       expect.objectContaining({ id: staleRun.id, attemptNumber: 1, status: "completed" }),
     ]);
@@ -762,8 +807,10 @@ describe("article workflow orchestration", () => {
 
     await workerFor(fixture, adapter).tick();
 
-    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
-    expect(fixture.repository.listReviews(fixture.item.id)).toEqual([]);
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("needs_review");
+    expect(fixture.repository.listReviews(fixture.item.id)).toEqual([
+      expect.objectContaining({ action: "agent.output", status: "pending" }),
+    ]);
     expect(adapter.requests[0]?.prompt).not.toContain(fixture.wikiRoot);
     expect(adapter.requests[0]).not.toHaveProperty("vaultRoot");
     expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
@@ -795,7 +842,7 @@ describe("article workflow orchestration", () => {
     expect(eventTypes).toContain("obsidian.file_published");
     expect(eventTypes.indexOf("article.context_selected")).toBeLessThan(eventTypes.indexOf("article.manifest_validated"));
     expect(eventTypes.indexOf("article.manifest_validated")).toBeLessThan(eventTypes.indexOf("obsidian.publish_started"));
-    expect(eventTypes.at(-1)).toBe("run.finished");
+    expect(eventTypes.at(-1)).toBe("review.requested");
     expect(fixture.repository.listRuns(fixture.item.id)[0]?.output).toBe("Published article knowledge.");
   });
 
@@ -947,7 +994,7 @@ describe("article workflow orchestration", () => {
     fixture.repository.transition(fixture.item.id, "ready");
     await worker.tick();
 
-    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("needs_review");
     expect(adapter.calls).toBe(2);
     const runs = fixture.repository.listRuns(fixture.item.id);
     const retryArtifacts = fixture.repository.listArtifacts(fixture.item.id)

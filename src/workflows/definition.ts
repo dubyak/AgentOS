@@ -231,6 +231,19 @@ const meetingFollowupPolicy = {
   },
 } as const;
 
+const articlePolicy = {
+  ...generalPolicy,
+  defaultMode: "direct",
+  roles: {
+    executor: { selectors: [{ capability: "execution" }] },
+  },
+  gates: {
+    plan: "not_required",
+    output: "required",
+    protectedActions: "required",
+  },
+} as const;
+
 const deliberateResearchPolicy = {
   ...deliberateGeneralPolicy,
   roles: {
@@ -332,6 +345,14 @@ export const MEETING_FOLLOWUP_WORKFLOW_V1 = parseWorkflowDefinition({
   stages: directStages,
   completionGate: "review",
   policy: meetingFollowupPolicy,
+});
+
+export const ARTICLE_WORKFLOW_V1 = parseWorkflowDefinition({
+  id: "article",
+  version: "1.0.0",
+  stages: directStages,
+  completionGate: "review",
+  policy: articlePolicy,
 });
 
 export const RESEARCH_WORKFLOW_V1 = parseWorkflowDefinition({

@@ -20,6 +20,9 @@ const sourceSchema = z.enum([
   "objectives",
   "constraints",
   "evidence",
+  "captured_article",
+  "selected_wiki_pages",
+  "publication_policy",
 ]);
 const rolePromptSchema = z.strictObject({
   planner: z.string().trim().min(1),
@@ -106,6 +109,8 @@ const strategyResultSchema = z.strictObject({
   next_steps: z.array(z.string().trim().min(1)).min(1),
 });
 
+const articleResultSchema = z.string().trim().min(1);
+
 const workflowPackBaseSchema = z.strictObject({
   contextSources: z.array(sourceSchema).min(1),
   executorCapabilities: z.array(z.string().trim().min(1)).min(1),
@@ -138,10 +143,14 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     workflowId: z.literal("strategy"),
     definitionVersion: z.literal("1.0.0"),
   }),
+  workflowPackBaseSchema.extend({
+    workflowId: z.literal("article"),
+    definitionVersion: z.literal("1.0.0"),
+  }),
 ]);
 
 export interface WorkflowPack {
-  readonly workflowId: "coding" | "slack_task" | "meeting_followup" | "presentation" | "strategy";
+  readonly workflowId: "coding" | "slack_task" | "meeting_followup" | "presentation" | "strategy" | "article";
   readonly definitionVersion: "3.0.0" | "1.0.0";
   readonly contextSources: readonly z.infer<typeof sourceSchema>[];
   readonly executorCapabilities: readonly string[];
@@ -310,12 +319,42 @@ export const STRATEGY_WORKFLOW_PACK: WorkflowPack = deepFreeze({
   resultSchema: strategyResultSchema,
 });
 
+const articlePackContract = workflowPackSchema.parse({
+  workflowId: "article",
+  definitionVersion: "1.0.0",
+  contextSources: ["captured_article", "selected_wiki_pages", "publication_policy"],
+  executorCapabilities: ["article_writing", "obsidian_manifest"],
+  protectedActions: ["obsidian.publish"],
+  outputReview: "required",
+  resultArtifactKind: "article.publication_manifest",
+  rolePrompts: {
+    planner: "Prepare an Article publication proposal only. Preserve the immutable article context and do not publish.",
+    executor: "Write only the requested Article result using the immutable context and exact publication-manifest instructions. Do not publish directly.",
+    direct: "Write only the requested Article result using the immutable context and exact publication-manifest instructions. Do not publish directly.",
+  },
+  gates: { plan: "not_required", output: "required", protectedActions: "required" },
+  limits: {
+    clarificationRounds: 3,
+    planRevisions: 2,
+    outputRevisions: 2,
+    contextBytes: WORKFLOW_PACK_CONTEXT_LIMIT_BYTES,
+    resultBytes: WORKFLOW_PACK_RESULT_LIMIT_BYTES,
+  },
+});
+
+export const ARTICLE_WORKFLOW_PACK: WorkflowPack = deepFreeze({
+  ...articlePackContract,
+  contractHash: createHash("sha256").update(JSON.stringify(articlePackContract)).digest("hex"),
+  resultSchema: articleResultSchema,
+});
+
 export function workflowPack(workflowId: string): WorkflowPack | undefined {
   if (workflowId === "coding") return CODING_WORKFLOW_PACK;
   if (workflowId === "slack_task") return SLACK_TASK_WORKFLOW_PACK;
   if (workflowId === "meeting_followup") return MEETING_FOLLOWUP_WORKFLOW_PACK;
   if (workflowId === "presentation") return PRESENTATION_WORKFLOW_PACK;
   if (workflowId === "strategy") return STRATEGY_WORKFLOW_PACK;
+  if (workflowId === "article") return ARTICLE_WORKFLOW_PACK;
   return undefined;
 }
 

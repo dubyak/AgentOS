@@ -194,14 +194,26 @@ function finishInput(
 
 function articleFinishInput(
   repository: AgentRepository,
+  claim: ClaimedRun,
   result: CompletedArticleWorkflow,
   maxOutputBytes: number,
 ): FinishRunInput {
+  const output = redactedText(repository, result.output, maxOutputBytes);
+  const errorSummary = redactedText(repository, result.errorSummary, maxOutputBytes);
+  if (result.state !== "completed" || claim.run.yolo) {
+    return { state: result.state, output, errorSummary, exitCode: result.exitCode };
+  }
+  const payload = { output: output ?? null, exit_code: result.exitCode ?? null };
   return {
-    state: result.state,
-    output: redactedText(repository, result.output, maxOutputBytes),
-    errorSummary: redactedText(repository, result.errorSummary, maxOutputBytes),
+    state: "needs_review",
+    output,
+    errorSummary,
     exitCode: result.exitCode,
+    review: {
+      action: "agent.output",
+      payload,
+      payloadHash: repository.reviewPayloadHash(payload),
+    },
   };
 }
 
@@ -841,6 +853,7 @@ export class Worker {
             }
             const recoveredWorkflowPackContext = recoveredWorkItem !== undefined
               && claimedRun.workflowId === recoveredWorkItem.workflow
+              && recoveredWorkItem.workflow !== "article"
               && workflowPackForDefinition(claimedRun.workflowId, claimedRun.workflowVersion) !== undefined
               && this.repository.listRunStages(claimedRun.id).some((stage) => (
                 stage.stageKey === "prepare"
@@ -1083,14 +1096,19 @@ export class Worker {
                 : "new",
             continuationPrompt,
           });
+          prepared = {
+            ...prepared,
+            prompt: String(this.repository.sanitizeForPersistence(prepared.prompt)),
+          };
           if (options.recoverArticleOutput) {
-            result = recoveredArticleResult(
+            const recoveredResult = recoveredArticleResult(
               this.repository,
               claim.workItem.id,
               claim.run.id,
               runDirectory,
               this.maxOutputBytes,
             );
+            if (claim.run.workflowVersion === undefined) result = recoveredResult;
           }
         } catch (error) {
           if (error instanceof RunAttemptNotActiveError) {
@@ -1153,7 +1171,11 @@ export class Worker {
                 if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
                   researchExecutionInvocationId = invocation.id;
                 }
-                if (activeWorkflowPack !== undefined && invocation.stageKey === "execute") {
+                if (
+                  activeWorkflowPack !== undefined
+                  && activeWorkflowPack.workflowId !== "article"
+                  && invocation.stageKey === "execute"
+                ) {
                   workflowPackExecutionInvocationId = invocation.id;
                 }
                 return invocation.result;
@@ -1196,6 +1218,7 @@ export class Worker {
               }
               if (
                 activeWorkflowPack !== undefined
+                && activeWorkflowPack.workflowId !== "article"
                 && invocation.stageKey === "execute"
                 && invocationResult.status === "completed"
               ) {
@@ -1224,7 +1247,11 @@ export class Worker {
               if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
                 researchExecutionInvocationId = invocation.id;
               }
-              if (activeWorkflowPack !== undefined && invocation.stageKey === "execute") {
+              if (
+                activeWorkflowPack !== undefined
+                && activeWorkflowPack.workflowId !== "article"
+                && invocation.stageKey === "execute"
+              ) {
                 workflowPackExecutionInvocationId = invocation.id;
               }
               return settledInvocation.result;
@@ -1305,6 +1332,7 @@ export class Worker {
               }
               if (
                 activeWorkflowPack !== undefined
+                && claim.workItem.workflow !== "article"
                 && this.repository.listRunStages(claim.run.id)
                   .find(({ stageKey }) => stageKey === "prepare")?.status === "passed"
               ) {
@@ -1368,11 +1396,13 @@ export class Worker {
                 runDirectory,
                 prepare: claim.workItem.workflow === "research"
                   ? () => refreshResearchContext()
+                  : claim.workItem.workflow === "article"
+                    ? () => {}
                   : activeWorkflowPack === undefined
                     ? () => {}
                     : () => refreshWorkflowPackContext(),
                 get workflowContext() {
-                  return researchContext?.prompt ?? workflowContextPack?.prompt;
+                  return prepared?.prompt ?? researchContext?.prompt ?? workflowContextPack?.prompt;
                 },
                 preselectProfiles,
                 startInvocation: startRecordedInvocation,
@@ -1573,7 +1603,11 @@ export class Worker {
         }
       }
       let workflowPackResult: ReturnType<typeof writeWorkflowPackResult> | undefined;
-      if (activeWorkflowPack !== undefined && finalResult?.status === "completed") {
+      if (
+        activeWorkflowPack !== undefined
+        && activeWorkflowPack.workflowId !== "article"
+        && finalResult?.status === "completed"
+      ) {
         try {
           if (workflowPackExecutionInvocationId === undefined) {
             const invocation = this.repository.listAgentInvocations(claim.workItem.id, claim.run.id)
@@ -1605,7 +1639,7 @@ export class Worker {
       const input = preparationInput
         ?? (articleResult === undefined
           ? finishInput(this.repository, claim, finalResult!, this.maxOutputBytes)
-          : articleFinishInput(this.repository, articleResult, this.maxOutputBytes));
+          : articleFinishInput(this.repository, claim, articleResult, this.maxOutputBytes));
       if (workflowPackResult !== undefined) {
         input.artifacts = [{
           kind: activeWorkflowPack!.resultArtifactKind,

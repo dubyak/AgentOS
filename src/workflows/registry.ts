@@ -1,4 +1,5 @@
 import {
+  ARTICLE_WORKFLOW_V1,
   GENERAL_WORKFLOW_V1,
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
@@ -28,6 +29,7 @@ const definitions = [
   RESEARCH_WORKFLOW_V1_1,
   SLACK_TASK_WORKFLOW_V1,
   MEETING_FOLLOWUP_WORKFLOW_V1,
+  ARTICLE_WORKFLOW_V1,
   PRESENTATION_WORKFLOW_V1,
   STRATEGY_WORKFLOW_V1,
 ] as const;
@@ -41,6 +43,7 @@ const defaults = new Map([
   [RESEARCH_WORKFLOW_V1.id, RESEARCH_WORKFLOW_V1],
   [SLACK_TASK_WORKFLOW_V1.id, SLACK_TASK_WORKFLOW_V1],
   [MEETING_FOLLOWUP_WORKFLOW_V1.id, MEETING_FOLLOWUP_WORKFLOW_V1],
+  [ARTICLE_WORKFLOW_V1.id, ARTICLE_WORKFLOW_V1],
   [PRESENTATION_WORKFLOW_V1.id, PRESENTATION_WORKFLOW_V1],
   [STRATEGY_WORKFLOW_V1.id, STRATEGY_WORKFLOW_V1],
 ]);
@@ -73,6 +76,7 @@ export function workflowDefinitionForMode(
   if (workflowId === "coding") return CODING_WORKFLOW_V3;
   if (workflowId === "slack_task") return SLACK_TASK_WORKFLOW_V1;
   if (workflowId === "meeting_followup") return MEETING_FOLLOWUP_WORKFLOW_V1;
+  if (workflowId === "article") return ARTICLE_WORKFLOW_V1;
   if (workflowId === "presentation") return PRESENTATION_WORKFLOW_V1;
   if (workflowId === "strategy") return STRATEGY_WORKFLOW_V1;
   return undefined;
