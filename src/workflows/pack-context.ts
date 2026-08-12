@@ -20,6 +20,7 @@ import type { WorkItem } from "../core/schema.js";
 import { WORKFLOW_PACK_CONTEXT_LIMIT_BYTES, workflowPack } from "./pack.js";
 
 const MANIFEST_FILENAME = "workflow-pack-context.json";
+const REDACTED = "[REDACTED]";
 const manifestSchema = z.strictObject({
   manifest_version: z.literal(1),
   work_item_id: z.string().min(1),
@@ -159,6 +160,19 @@ function parsePayload(item: WorkItem): WorkflowPackPayload {
     return parsed.data;
   }
   throw blocked("Workflow pack context requires a declarative pack work item");
+}
+
+function redactMeetingSensitiveMetadata(
+  payload: z.infer<typeof meetingFollowupPayloadSchema>,
+): z.infer<typeof meetingFollowupPayloadSchema> {
+  return {
+    ...payload,
+    meeting_transcript: payload.meeting_transcript.map((entry) => ({
+      ...entry,
+      speaker: { ...entry.speaker, email: REDACTED },
+    })),
+    attendees: payload.attendees.map((attendee) => ({ ...attendee, email: REDACTED })),
+  };
 }
 
 function physicalFile(path: string, label: string, maximum: number): Buffer {
@@ -328,7 +342,11 @@ export function prepareWorkflowPackContext(
 ): WorkflowPackContext {
   if (workflowPack(item.workflow) === undefined) throw blocked("Workflow has no declarative pack");
   const parsed = parsePayload(item);
-  const sanitized = repository.sanitizeForPersistence(parsed);
+  const sanitized = repository.sanitizeForPersistence(
+    item.workflow === "meeting_followup"
+      ? redactMeetingSensitiveMetadata(parsed as z.infer<typeof meetingFollowupPayloadSchema>)
+      : parsed,
+  );
   const safe = workflowPackPayloadSchema.safeParse(sanitized);
   if (!safe.success) throw blocked("Redacted workflow pack payload is invalid");
   if (

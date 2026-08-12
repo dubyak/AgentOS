@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,6 +6,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { workItemSchema } from "../src/core/schema.js";
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository } from "../src/db/repository.js";
 import { parseWorkflowPackResult } from "../src/workflows/pack-result.js";
 import {
   loadWorkflowPackContext,
@@ -13,6 +16,7 @@ import {
 import {
   CODING_WORKFLOW_PACK,
   MEETING_FOLLOWUP_WORKFLOW_PACK,
+  MEETING_FOLLOWUP_RESULT_SHAPE,
   SLACK_TASK_WORKFLOW_PACK,
   workflowPack,
   workflowPackForDefinition,
@@ -287,13 +291,13 @@ describe("Meeting follow-up workflow pack", () => {
       .toBe(MEETING_FOLLOWUP_WORKFLOW_PACK);
   });
 
-  it("snapshots a redacted transcript and attendees in deterministic source order", () => {
+  it("redacts deterministic attendee metadata before snapshotting provenance and prompting", () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-meeting-pack-"));
     const item = meetingWorkItem();
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    const realRepository = new AgentRepository(database);
     const repository = {
-      sanitizeForPersistence: (value: unknown) => JSON.parse(JSON.stringify(value)
-        .replaceAll("maya@example.com", "[REDACTED]")
-        .replaceAll("jon@example.com", "[REDACTED]")),
+      sanitizeForPersistence: realRepository.sanitizeForPersistence.bind(realRepository),
       assertRunAttemptActive: () => ({ workItemId: item.id }),
     };
     try {
@@ -304,7 +308,6 @@ describe("Meeting follow-up workflow pack", () => {
         approvedPlan: "Direct execution; produce a reviewable follow-up only.",
         workflowPack: MEETING_FOLLOWUP_WORKFLOW_PACK,
         workflowContext: prepared.prompt,
-        sensitiveValues: ["maya@example.com", "jon@example.com"],
       });
 
       expect(prompt.indexOf("## Work item")).toBeLessThan(prompt.indexOf("## Meeting transcript"));
@@ -313,10 +316,37 @@ describe("Meeting follow-up workflow pack", () => {
       expect(prompt).toContain("Maya <[REDACTED]>");
       expect(prompt).not.toContain("maya@example.com");
       expect(prompt).not.toContain("jon@example.com");
+      const manifest = JSON.parse(readFileSync(prepared.manifestPath, "utf8")) as {
+        sources: Array<{ source: string; sha256: string }>;
+      };
+      expect(JSON.stringify(manifest)).not.toContain("maya@example.com");
+      expect(JSON.stringify(manifest)).not.toContain("jon@example.com");
+      expect(manifest.sources.map(({ source }) => source)).toEqual([
+        "work_item", "meeting_transcript", "attendees", "linked_material",
+      ]);
+      expect(manifest.sources[1]?.sha256).toBe(createHash("sha256").update(JSON.stringify([{
+        timestamp: "2026-08-12T14:00:00.000Z",
+        speaker: { name: "Maya", email: "[REDACTED]" },
+        text: "Release remains on track; Maya will publish the checklist by Friday.",
+      }])).digest("hex"));
       expect(loadWorkflowPackContext(item, directory)).toEqual(prepared);
     } finally {
+      database.close();
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it("encodes the strict Meeting result shape in the execution envelope", () => {
+    const prompt = buildExecutionPrompt({
+      workItem: meetingWorkItem(),
+      role: "executor",
+      approvedPlan: "Direct execution; produce a reviewable follow-up only.",
+      workflowPack: MEETING_FOLLOWUP_WORKFLOW_PACK,
+    });
+
+    expect(prompt).toContain(`For completion: {"status":"completed","output":${JSON.stringify(MEETING_FOLLOWUP_RESULT_SHAPE)},"artifacts":[]}`);
+    expect(prompt).toContain("The completed output must use exactly this inner JSON shape:");
+    expect(prompt).not.toContain('For completion: {"status":"completed","output":"<final output>","artifacts":[]}');
   });
 
   it("rejects duplicate or malformed action items", () => {
