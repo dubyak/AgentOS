@@ -518,7 +518,7 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     store.close();
   });
 
-  it("defers deliberate execution until multi-provider orchestration is installed", async () => {
+  it("blocks strict deliberate execution before a single-provider adapter starts", async () => {
     const directory = runtime();
     let store = openStore(directory);
     const itemId = enqueue(store.repository, { mode: "deliberate" });
@@ -527,7 +527,7 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
 
     store = reopen(store, directory);
     const run = store.repository.listRuns(itemId)[0]!;
-    expect(store.repository.getWorkItem(itemId)?.state).toBe("failed");
+    expect(store.repository.getWorkItem(itemId)?.state).toBe("blocked");
     expect(run).toMatchObject({
       workflowVersion: "3.0.0",
       selectedMode: "deliberate",
@@ -536,8 +536,8 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     });
     expect(adapter.prompts).toEqual([]);
     expect(stageStatuses(store.repository, run.id)).toEqual([
-      { stageKey: "prepare", status: "failed" },
-      { stageKey: "plan", status: "skipped" },
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "failed" },
       { stageKey: "synthesis", status: "skipped" },
       { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "skipped" },

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ import { CodexAdapter } from "../src/runner/codex-adapter.js";
 import { CursorFixtureAdapter } from "../src/runner/cursor-fixture-adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { OpenRouterFixtureAdapter } from "../src/runner/openrouter-fixture-adapter.js";
+import { executePlanningStages } from "../src/runner/planning-executor.js";
 import { AGENT_PROFILES, parseAgentProfile, profileHash } from "../src/runner/profile.js";
 import {
   defaultProfileRegistry,
@@ -84,6 +85,98 @@ class CountingAdapter implements AgentAdapter {
     this.starts += 1;
     return this.delegate.start(request, signal, profile);
   }
+}
+
+class ScriptedProviderAdapter implements AgentAdapter {
+  readonly starts: string[] = [];
+  available = true;
+  private nextResult = 0;
+
+  constructor(
+    readonly id: AgentAdapter["id"],
+    readonly name: AgentAdapter["name"],
+    private readonly results: readonly AgentResult[],
+  ) {}
+
+  async availability() {
+    return this.available
+      ? { status: "ready" as const }
+      : { status: "unavailable" as const, reason: "fixture unavailable after checkpoint" };
+  }
+
+  async start(
+    _request: AgentRequest,
+    _signal: AbortSignal,
+    profile?: Parameters<AgentAdapter["start"]>[2],
+  ): Promise<AgentResult> {
+    if (!profile) throw new Error("Scripted provider start requires a resolved profile");
+    this.starts.push(profile.profile.id);
+    const result = this.results[this.nextResult];
+    if (!result) throw new Error(`No scripted result for ${profile.profile.id}`);
+    this.nextResult += 1;
+    return result;
+  }
+}
+
+function deliberateProfiles(): ProfileRegistry {
+  return new ProfileRegistry([
+    parseAgentProfile({
+      id: "codex_planner",
+      version: "4.0.0",
+      adapter: "codex_cli",
+      providerFamily: "openai",
+      authMode: "fixture",
+      executionLocation: "local",
+      capabilities: ["planning"],
+      classifications: ["internal"],
+      modelId: "codex-planner-fixture",
+      fixtureOnly: false,
+    }),
+    parseAgentProfile({
+      id: "claude_planner",
+      version: "4.0.0",
+      adapter: "claude_code_cli",
+      providerFamily: "anthropic",
+      authMode: "fixture",
+      executionLocation: "local",
+      capabilities: ["planning"],
+      classifications: ["internal"],
+      modelId: "claude-planner-fixture",
+      fixtureOnly: false,
+    }),
+    parseAgentProfile({
+      id: "codex_synthesizer",
+      version: "4.0.0",
+      adapter: "codex_cli",
+      providerFamily: "openai",
+      authMode: "fixture",
+      executionLocation: "local",
+      capabilities: ["synthesis"],
+      classifications: ["internal"],
+      modelId: "codex-synthesizer-fixture",
+      fixtureOnly: false,
+    }),
+    parseAgentProfile({
+      id: "claude_executor",
+      version: "4.0.0",
+      adapter: "claude_code_cli",
+      providerFamily: "anthropic",
+      authMode: "fixture",
+      executionLocation: "local",
+      capabilities: ["execution"],
+      classifications: ["internal"],
+      modelId: "claude-executor-fixture",
+      fixtureOnly: false,
+    }),
+  ]);
+}
+
+function plannedResult(plan: string): AgentResult {
+  return completed(JSON.stringify({ decision: "plan", plan }));
+}
+
+function profileStartCount(adapter: ScriptedProviderAdapter, profileId: string): number {
+  return adapter.starts.filter((id) => id === profileId).length;
 }
 
 describe("provider-neutral orchestration acceptance", () => {
@@ -725,6 +818,463 @@ describe("provider-neutral orchestration acceptance", () => {
       rmSync(runtimeDirectory, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it.each([
+    "planner 1",
+    "planner 2",
+    "synthesis pending",
+    "synthesis",
+    "synthesis record",
+    "approval",
+  ] as const)(
+    "resumes deliberate orchestration after the %s checkpoint without repeating completed starts",
+    async (checkpoint) => {
+      const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-deliberate-recovery-"));
+      const databasePath = join(runtimeDirectory, "agentos.sqlite");
+      const profiles = deliberateProfiles();
+      const codex = new ScriptedProviderAdapter("codex_cli", "codex", [
+        plannedResult("# OpenAI candidate"),
+        plannedResult("# Synthesized plan"),
+      ]);
+      const claude = new ScriptedProviderAdapter("claude_code_cli", "claude", [
+        plannedResult("# Anthropic candidate"),
+        completed("Executed approved synthesis"),
+      ]);
+      const adapters = new AdapterRegistry([codex, claude]);
+      let database = openDatabase(databasePath);
+
+      try {
+        let repository = new AgentRepository(database, { profileRegistry: profiles });
+        const item = repository.ingest({
+          source: "acceptance",
+          source_event_id: crypto.randomUUID(),
+          title: "Recover deliberate checkpoints",
+          workflow: "general",
+          mode: "deliberate",
+          classification: "internal",
+          payload: { prompt: "Compare independent plans, synthesize, and execute." },
+        });
+        repository.transition(item.id, "ready");
+        const claim = repository.claimNext({ leaseMs: 60_000 })!;
+        const runDirectory = join(runtimeDirectory, "runs", claim.run.id);
+        const homeDirectory = join(runDirectory, "home");
+        mkdirSync(homeDirectory, { recursive: true, mode: 0o700 });
+
+        const preselectProfiles = async (spec: {
+          role: "planner" | "synthesizer";
+          requiredCapabilities: readonly string[];
+          count: number;
+        }) => {
+          const availability = await adapters.availabilitySnapshot(profiles.profiles);
+          const request = {
+            role: spec.role,
+            requiredCapabilities: spec.requiredCapabilities,
+            classification: "internal" as const,
+          };
+          return spec.count === 1
+            ? [profiles.resolve(request, availability)]
+            : profiles.resolveDiverse(request, availability, spec.count);
+        };
+        const startInvocation = async (spec: {
+          stageKey: string;
+          role: string;
+          requiredCapabilities: readonly string[];
+          resolvedProfile?: ReturnType<ProfileRegistry["resolve"]>;
+        }) => {
+          if (
+            checkpoint === "planner 1"
+            && spec.resolvedProfile?.profile.id === "claude_planner"
+          ) {
+            throw new Error("simulated restart after planner 1");
+          }
+          if (
+            (checkpoint === "planner 2" || checkpoint === "synthesis pending")
+            && spec.role === "synthesizer"
+          ) {
+            throw new Error(`simulated restart after ${checkpoint}`);
+          }
+          if (!spec.resolvedProfile) throw new Error("Expected preselected profile");
+          const invocation = repository.startAgentInvocation(
+            claim.run.id,
+            claim.run.attemptToken,
+            {
+              workItemId: item.id,
+              stageKey: spec.stageKey,
+              role: spec.role,
+              resolvedProfile: spec.resolvedProfile,
+            },
+          );
+          return { profile: spec.resolvedProfile, invocation };
+        };
+        const invoke = async (
+          prompt: string,
+          profile: ReturnType<ProfileRegistry["resolve"]> | undefined,
+          invocation: AgentInvocationRecord | undefined,
+        ) => {
+          if (!profile || !invocation) throw new Error("Expected materialized invocation");
+          const result = await adapters.resolve(profile.profile).start({
+            prompt,
+            cwd: runDirectory,
+            homeDirectory,
+            onProcessStarted: () => {},
+            onProcessFinished: () => {},
+          }, new AbortController().signal, profile);
+          repository.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+            status: result.status,
+            result,
+          });
+          return result;
+        };
+
+        const originalPauseRunForPlanReview = repository.pauseRunForPlanReview
+          .bind(repository);
+        if (checkpoint === "synthesis record") {
+          repository.pauseRunForPlanReview = () => {
+            throw new Error("simulated restart after synthesis record");
+          };
+        }
+        const planning = executePlanningStages(repository, claim, {
+          runDirectory,
+          prepare: () => {},
+          preselectProfiles,
+          startInvocation,
+          plan: invoke,
+          synthesize: async (prompt, profile, invocation) => {
+            const result = await invoke(prompt, profile, invocation);
+            if (checkpoint === "synthesis") {
+              throw new Error("simulated restart after synthesis");
+            }
+            return result;
+          },
+          execute: invoke,
+        });
+        if (checkpoint === "approval") {
+          await expect(planning).resolves.toEqual({ kind: "waiting_for_plan_review" });
+          const review = repository.listReviews(item.id)[0]!;
+          repository.approvePlanReview(review.id, review.payloadHash, "acceptance-reviewer");
+        } else {
+          await expect(planning).rejects.toThrow(`simulated restart after ${checkpoint}`);
+          repository.pauseRunForPlanReview = originalPauseRunForPlanReview;
+          if (checkpoint === "synthesis pending") {
+            database.prepare(`
+              UPDATE run_stages SET status = 'pending', attempt_count = 0, started_at = NULL
+              WHERE run_id = ? AND stage_key = 'synthesis'
+            `).run(claim.run.id);
+          }
+          if (checkpoint === "synthesis" || checkpoint === "synthesis record") {
+            codex.available = false;
+          }
+          database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+            .run(new Date(Date.now() - 1_000).toISOString(), claim.run.id);
+        }
+
+        const checkpointInvocations = repository.listAgentInvocations(item.id, claim.run.id);
+        const completedProfileStarts = new Map(checkpointInvocations.map((invocation) => [
+          invocation.profileId,
+          invocation.adapter === "codex_cli"
+            ? profileStartCount(codex, invocation.profileId)
+            : profileStartCount(claude, invocation.profileId),
+        ]));
+        database.close();
+        database = openDatabase(databasePath);
+        repository = new AgentRepository(database, { profileRegistry: profiles });
+
+        const worker = () => new Worker(repository, {
+          adapterRegistry: adapters,
+          profileRegistry: profiles,
+          profiles: profiles.profiles,
+          runtimeDirectory,
+          recoverProcess: async () => "not_running",
+        });
+        expect(await worker().tick()).toBe(true);
+        for (const [profileId, starts] of completedProfileStarts) {
+          const adapter = profileId.startsWith("codex") ? codex : claude;
+          expect(profileStartCount(adapter, profileId)).toBe(starts);
+        }
+        expect(repository.listAgentInvocations(item.id, claim.run.id)
+          .slice(0, checkpointInvocations.length)).toEqual(checkpointInvocations);
+
+        if (checkpoint !== "approval") {
+          expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+          const review = repository.listReviews(item.id).at(-1)!;
+          expect(review.action).toBe("agent.plan");
+          repository.approvePlanReview(review.id, review.payloadHash, "acceptance-reviewer");
+          database.close();
+          database = openDatabase(databasePath);
+          repository = new AgentRepository(database, { profileRegistry: profiles });
+          expect(await worker().tick()).toBe(true);
+        }
+
+        expect(codex.starts).toEqual(["codex_planner", "codex_synthesizer"]);
+        expect(claude.starts).toEqual(["claude_planner", "claude_executor"]);
+        const invocations = repository.listAgentInvocations(item.id, claim.run.id);
+        expect(invocations.map(({ role, profileId, providerFamily, modelId }) => ({
+          role,
+          profileId,
+          providerFamily,
+          modelId,
+        }))).toEqual([
+          {
+            role: "planner",
+            profileId: "codex_planner",
+            providerFamily: "openai",
+            modelId: "codex-planner-fixture",
+          },
+          {
+            role: "planner",
+            profileId: "claude_planner",
+            providerFamily: "anthropic",
+            modelId: "claude-planner-fixture",
+          },
+          {
+            role: "synthesizer",
+            profileId: "codex_synthesizer",
+            providerFamily: "openai",
+            modelId: "codex-synthesizer-fixture",
+          },
+          {
+            role: "executor",
+            profileId: "claude_executor",
+            providerFamily: "anthropic",
+            modelId: "claude-executor-fixture",
+          },
+        ]);
+        expect(new Set(invocations.map((invocation) => JSON.stringify(provenance(invocation)))).size)
+          .toBe(4);
+        expect(repository.listDeliberationCandidates(item.id, claim.run.id)).toHaveLength(2);
+        expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 1)).toBeDefined();
+        expect(repository.listRuns(item.id)[0]?.reducedDeliberation).toBe(false);
+        const outputReview = repository.listReviews(item.id).at(-1)!;
+        expect(outputReview.action).toBe("agent.output");
+        repository.approveReview(outputReview.id, outputReview.payloadHash, "acceptance-reviewer");
+        expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+      } finally {
+        database.close();
+        rmSync(runtimeDirectory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("does not write an immutable candidate after the planning lease is lost", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-deliberate-fenced-file-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    try {
+      const profiles = deliberateProfiles();
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: crypto.randomUUID(),
+        title: "Fence candidate persistence",
+        workflow: "general",
+        mode: "deliberate",
+        classification: "internal",
+        payload: { prompt: "Do not persist after lease loss." },
+      });
+      repository.transition(item.id, "ready");
+      const claim = repository.claimNext({ leaseMs: 60_000 })!;
+      const runDirectory = join(runtimeDirectory, "runs", claim.run.id);
+      mkdirSync(join(runDirectory, "home"), { recursive: true, mode: 0o700 });
+      const codexPlanner = profiles.resolve({
+        role: "planner",
+        requiredCapabilities: ["planning"],
+        classification: "internal",
+        requestedEngine: "codex_planner",
+      }, { codex_planner: { status: "ready" } });
+      const claudePlanner = profiles.resolve({
+        role: "planner",
+        requiredCapabilities: ["planning"],
+        classification: "internal",
+        requestedEngine: "claude_planner",
+      }, { claude_planner: { status: "ready" } });
+      const synthesizer = profiles.resolve({
+        role: "synthesizer",
+        requiredCapabilities: ["synthesis"],
+        classification: "internal",
+        requestedEngine: "codex_synthesizer",
+      }, { codex_synthesizer: { status: "ready" } });
+
+      await expect(executePlanningStages(repository, claim, {
+        runDirectory,
+        prepare: () => {},
+        preselectProfiles: async (spec) => spec.role === "planner"
+          ? [codexPlanner, claudePlanner]
+          : [synthesizer],
+        startInvocation: async (spec) => {
+          const invocation = repository.startAgentInvocation(
+            claim.run.id,
+            claim.run.attemptToken,
+            {
+              workItemId: item.id,
+              stageKey: spec.stageKey,
+              role: spec.role,
+              resolvedProfile: spec.resolvedProfile!,
+            },
+          );
+          return { profile: spec.resolvedProfile!, invocation };
+        },
+        plan: async (_prompt, _profile, invocation) => {
+          const result = plannedResult("# Must not persist");
+          repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+            status: result.status,
+            result,
+          });
+          database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+            .run(new Date(Date.now() - 1_000).toISOString(), claim.run.id);
+          return result;
+        },
+        synthesize: async () => plannedResult("# Must not synthesize"),
+        execute: async () => completed("must not execute"),
+      })).rejects.toThrow();
+
+      expect(existsSync(join(runDirectory, "plans", "round-1", "candidate-1.md"))).toBe(false);
+      expect(repository.listArtifacts(item.id)).toEqual([]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("persists one-family fallback before starting one candidate and synthesis", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-deliberate-reduced-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    try {
+      const profile = parseAgentProfile({
+        id: "solo_provider",
+        version: "1.0.0",
+        adapter: "codex_cli",
+        providerFamily: "openai",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning", "synthesis", "execution"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      });
+      const profiles = new ProfileRegistry([profile]);
+      const adapter = new ScriptedProviderAdapter("codex_cli", "codex", [
+        plannedResult("# Solo candidate"),
+        plannedResult("# Solo synthesis"),
+      ]);
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: crypto.randomUUID(),
+        title: "Use one-family fallback",
+        workflow: "general",
+        mode: "deliberate",
+        classification: "internal",
+        payload: { prompt: "Use the permitted reduced deliberation." },
+      });
+      repository.transition(item.id, "ready");
+      const claim = repository.claimNext({ leaseMs: 60_000 })!;
+      const snapshot = JSON.parse(claim.run.policySnapshot!) as {
+        policy: { fallback: { insufficientPlanners: string } };
+      };
+      snapshot.policy.fallback.insufficientPlanners = "single_planner";
+      const policySnapshot = JSON.stringify(snapshot);
+      database.prepare(`
+        UPDATE runs
+        SET policy_snapshot_json = ?, policy_snapshot_hash = ?, lease_expires_at = ?
+        WHERE id = ?
+      `).run(
+        policySnapshot,
+        createHash("sha256").update(policySnapshot).digest("hex"),
+        new Date(Date.now() - 1_000).toISOString(),
+        claim.run.id,
+      );
+      mkdirSync(join(runtimeDirectory, "runs", claim.run.id, "home"), {
+        recursive: true,
+        mode: 0o700,
+      });
+
+      expect(await new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([adapter]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+        recoverProcess: async () => "not_running",
+      }).tick()).toBe(true);
+
+      expect(adapter.starts).toEqual(["solo_provider", "solo_provider"]);
+      expect(repository.listRuns(item.id)[0]?.reducedDeliberation).toBe(true);
+      expect(repository.listDeliberationCandidates(item.id, claim.run.id)).toHaveLength(1);
+      expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 1)).toBeDefined();
+      expect(repository.listReviews(item.id).at(-1)?.action).toBe("agent.plan");
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks strict one-family deliberation with sanitized diagnostics and zero starts", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-deliberate-strict-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    try {
+      const profile = parseAgentProfile({
+        id: "only_openai",
+        version: "1.0.0",
+        adapter: "codex_cli",
+        providerFamily: "openai",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning", "synthesis", "execution"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      });
+      const profiles = new ProfileRegistry([profile]);
+      profiles.resolveDiverse = () => {
+        throw new ProfileSelectionError(
+          "insufficient_provider_diversity",
+          "Need two provider families selection-secret",
+        );
+      };
+      const adapter = new ScriptedProviderAdapter("codex_cli", "codex", [
+        completed("must not start selection-secret"),
+      ]);
+      const repository = new AgentRepository(database, {
+        profileRegistry: profiles,
+        sensitiveValues: ["selection-secret"],
+      });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: crypto.randomUUID(),
+        title: "Enforce strict provider diversity",
+        workflow: "general",
+        mode: "deliberate",
+        classification: "internal",
+        payload: { prompt: "Require two provider families." },
+      });
+      repository.transition(item.id, "ready");
+
+      expect(await new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([adapter]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      }).tick()).toBe(true);
+
+      expect(adapter.starts).toEqual([]);
+      expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
+      expect(repository.listRuns(item.id)[0]).toMatchObject({
+        reducedDeliberation: false,
+        errorSummary: "Need two provider families [REDACTED]",
+      });
+      expect(repository.events(item.id)).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          type: "agent.profile_selection_failed",
+          data: {
+            stage_key: "plan",
+            role: "planner",
+            code: "insufficient_provider_diversity",
+            requested_engine: null,
+          },
+        }),
+      ]));
+      expect(persistedRows(database)).not.toContain("selection-secret");
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
 
   it("blocks missing, unavailable, and incompatible explicit profiles before adapter launch", async () => {
     const cases = [

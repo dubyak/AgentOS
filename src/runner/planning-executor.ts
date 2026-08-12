@@ -323,6 +323,7 @@ function persistPlan(
   const safePlan = String(repository.sanitizeForPersistence(plan));
   const content = Buffer.from(safePlan, "utf8");
   const path = planPath(runDirectory, round);
+  repository.assertRunAttemptActive(claim.run.id, claim.run.attemptToken);
   ensurePhysicalDirectory(resolve(runDirectory, "plans"));
   ensurePhysicalDirectory(dirname(path));
   persistReadOnlyFile(path, content);
@@ -349,6 +350,7 @@ function persistCandidate(
   const safePlan = String(repository.sanitizeForPersistence(plan));
   const content = Buffer.from(safePlan, "utf8");
   const path = candidatePath(runDirectory, round, ordinal);
+  repository.assertRunAttemptActive(claim.run.id, claim.run.attemptToken);
   ensurePhysicalDirectory(resolve(runDirectory, "plans"));
   ensurePhysicalDirectory(dirname(path));
   persistReadOnlyFile(path, content);
@@ -642,9 +644,20 @@ async function executeDeliberatePlanning(
       planStage.status !== "pending"
       && planStage.status !== "retrying"
       && planStage.status !== "running"
-      && !(planStage.status === "passed" && synthesisStage.status === "running")
+      && !(
+        planStage.status === "passed"
+        && (
+          synthesisStage.status === "pending"
+          || synthesisStage.status === "running"
+          || synthesisStage.status === "retrying"
+        )
+      )
     )
-    || (synthesisStage.status !== "pending" && synthesisStage.status !== "running")
+    || (
+      synthesisStage.status !== "pending"
+      && synthesisStage.status !== "running"
+      && synthesisStage.status !== "retrying"
+    )
     || planReview.status !== "pending"
   ) {
     throw new Error("Deliberate planning stages are out of order");
@@ -663,6 +676,20 @@ async function executeDeliberatePlanning(
   const currentCandidates = allCandidates.filter((candidate) => candidate.round === round);
   const invocations = repository.listAgentInvocations(claim.workItem.id, claim.run.id);
   const invocationById = new Map(invocations.map((invocation) => [invocation.id, invocation]));
+  const existingSynthesis = repository.getDeliberationSynthesis(
+    claim.workItem.id,
+    claim.run.id,
+    round,
+  );
+  const synthesisIds = new Set(Array.from({ length: round - 1 }, (_, offset) => (
+    repository.getDeliberationSynthesis(claim.workItem.id, claim.run.id, offset + 1)?.invocationId
+  )).filter((id): id is string => id !== undefined));
+  let synthesisInvocation = invocations.find((invocation) => (
+    invocation.stageKey === "synthesis"
+    && invocation.role === "synthesizer"
+    && invocation.status === "finished"
+    && !synthesisIds.has(invocation.id)
+  ));
   const usedInvocationIds = new Set(allCandidates.map(({ invocationId }) => invocationId));
   const checkpointInvocations = new Map<number, AgentInvocationRecord>();
   for (const candidate of currentCandidates) {
@@ -698,7 +725,7 @@ async function executeDeliberatePlanning(
   let missingOrdinals = Array.from({ length: targetPlannerCount }, (_, index) => index + 1)
     .filter((ordinal) => !checkpointInvocations.has(ordinal));
   let plannerProfiles: readonly ResolvedAgentProfile[] = [];
-  let synthesizerProfiles: readonly ResolvedAgentProfile[];
+  let synthesizerProfiles: readonly ResolvedAgentProfile[] = [];
   try {
     try {
       if (missingOrdinals.length > 0) {
@@ -742,15 +769,17 @@ async function executeDeliberatePlanning(
         plannerProfiles = [];
       }
     }
-    synthesizerProfiles = validatePreselection(
-      await handlers.preselectProfiles({
-        role: "synthesizer",
-        requiredCapabilities: synthesizerCapabilities,
-        count: 1,
-      }),
-      1,
-      false,
-    );
+    if (!existingSynthesis && !synthesisInvocation) {
+      synthesizerProfiles = validatePreselection(
+        await handlers.preselectProfiles({
+          role: "synthesizer",
+          requiredCapabilities: synthesizerCapabilities,
+          count: 1,
+        }),
+        1,
+        false,
+      );
+    }
     if (targetPlannerCount < policy.policy.planning.count && !claim.run.reducedDeliberation) {
       const run = repository.recordReducedDeliberation(claim.run.id, claim.run.attemptToken);
       claim = { ...claim, run };
@@ -866,10 +895,19 @@ async function executeDeliberatePlanning(
   if (synthesisStage.status !== "running") {
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "synthesis", "running");
   }
-  const existingSynthesis = repository.getDeliberationSynthesis(claim.workItem.id, claim.run.id, round);
   if (existingSynthesis) {
+    const invocation = invocationById.get(existingSynthesis.invocationId);
     const artifact = repository.getArtifact(existingSynthesis.synthesizedArtifactId);
-    if (!artifact) throw new Error("Deliberation synthesis checkpoint is incomplete");
+    if (
+      !invocation
+      || invocation.stageKey !== "synthesis"
+      || invocation.role !== "synthesizer"
+      || invocation.status !== "finished"
+      || invocation.result?.status !== "completed"
+      || !artifact
+    ) {
+      throw new Error("Deliberation synthesis checkpoint is incomplete");
+    }
     readVerifiedPlan(artifact, claim, handlers.runDirectory, round);
     const metadata = parsePlanMetadata(artifact, claim, round);
     repository.pauseRunForPlanReview(claim.run.id, claim.run.attemptToken, {
@@ -879,28 +917,20 @@ async function executeDeliberatePlanning(
     return { kind: "waiting_for_plan_review" };
   }
 
-  const synthesisIds = new Set(Array.from({ length: round - 1 }, (_, offset) => (
-    repository.getDeliberationSynthesis(claim.workItem.id, claim.run.id, offset + 1)?.invocationId
-  )).filter((id): id is string => id !== undefined));
-  const synthesizerProfile = synthesizerProfiles[0]!;
-  let synthesisInvocation = repository.listAgentInvocations(claim.workItem.id, claim.run.id)
-    .find((invocation) => (
-      invocation.stageKey === "synthesis"
-      && invocation.role === "synthesizer"
-      && invocation.status === "finished"
-      && !synthesisIds.has(invocation.id)
-    ));
   let synthesisResult: AgentResult;
   if (synthesisInvocation) {
     if (
-      synthesisInvocation.profileId !== synthesizerProfile.profile.id
-      || synthesisInvocation.profileHash !== synthesizerProfile.profileHash
+      synthesisInvocation.stageKey !== "synthesis"
+      || synthesisInvocation.role !== "synthesizer"
+      || synthesisInvocation.status !== "finished"
       || synthesisInvocation.result === undefined
     ) {
-      throw new Error("Recovered synthesis invocation does not match its selected profile");
+      throw new Error("Recovered synthesis invocation checkpoint is invalid");
     }
     synthesisResult = synthesisInvocation.result;
   } else {
+    const synthesizerProfile = synthesizerProfiles[0];
+    if (!synthesizerProfile) throw new Error("Missing synthesizer profile selection");
     const started = await handlers.startInvocation({
       stageKey: "synthesis",
       role: "synthesizer",

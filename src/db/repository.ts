@@ -1805,7 +1805,9 @@ export class AgentRepository {
   }
 
   assertRunAttemptActive(runId: string, attemptToken: string, now = new Date()): RunRecord {
-    return this.requireActiveRunAttempt(runId, attemptToken, now.toISOString());
+    const run = this.requireActiveRunAttempt(runId, attemptToken, now.toISOString());
+    if (run.status === "cancelling") throw new RunAttemptNotActiveError();
+    return run;
   }
 
   recordRunEvent(

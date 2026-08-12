@@ -613,6 +613,9 @@ export class Worker {
         const activeAgentStages = new Set(this.repository.listRunStages(claimedRun.id)
           .filter((stage) => stage.status === "running" || stage.status === "retrying")
           .map(({ stageKey }) => stageKey));
+        const deliberateRecoveryStageKey = claimedRun.resolvedMode === "deliberate"
+          ? [...activeAgentStages].find((stageKey) => stageKey === "plan" || stageKey === "synthesis")
+          : undefined;
         const gates = this.repository.listHumanGates(claimedRun.workItemId)
           .filter((gate) => gate.runId === claimedRun.id);
         const invocationHistory = this.repository.listAgentInvocations(
@@ -700,11 +703,14 @@ export class Worker {
               outcome,
               new Date(),
               recoveryIdentity,
-              checkpoint?.stageKey,
+              checkpoint?.stageKey ?? deliberateRecoveryStageKey,
             );
             if (recovered.kind === "resumed") {
               resumedClaim = recovered.claim;
-              recoveredInvocation = checkpoint;
+              recoveredInvocation = claimedRun.resolvedMode === "deliberate"
+                && (checkpoint?.role === "planner" || checkpoint?.role === "synthesizer")
+                ? undefined
+                : checkpoint;
               recoveredArticleOutput = preserveArticleOutput;
               break;
             }
@@ -1071,9 +1077,26 @@ export class Worker {
                   classification: claim.workItem.classification ?? "internal",
                   requestedEngine: claim.workItem.requested_engine,
                 } as const;
-                return spec.count === 1
-                  ? [this.profileRegistry.resolve(request, filteredAvailability)]
-                  : this.profileRegistry.resolveDiverse(request, filteredAvailability, spec.count);
+                try {
+                  return spec.count === 1
+                    ? [this.profileRegistry.resolve(request, filteredAvailability)]
+                    : this.profileRegistry.resolveDiverse(request, filteredAvailability, spec.count);
+                } catch (error) {
+                  if (error instanceof ProfileSelectionError) {
+                    this.repository.recordRunEvent(
+                      claim.run.id,
+                      claim.run.attemptToken,
+                      "agent.profile_selection_failed",
+                      {
+                        stage_key: spec.role === "planner" ? "plan" : "synthesis",
+                        role: spec.role,
+                        code: error.code,
+                        requested_engine: claim.workItem.requested_engine ?? null,
+                      },
+                    );
+                  }
+                  throw error;
+                }
               };
               const outcome = await executePlanningStages(this.repository, claim, {
                 runDirectory,
