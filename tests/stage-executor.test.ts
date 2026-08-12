@@ -46,7 +46,13 @@ function createClaim(
     workflow,
     mode,
     yolo,
-    payload: { prompt: "Draft an update" },
+    payload: workflow === "coding"
+      ? {
+          instructions: "Draft an update",
+          repository: "agentos/service",
+          relevant_specs: ["docs/workflows.md"],
+        }
+      : { prompt: "Draft an update" },
     requested_engine: "fake",
   });
   repository.transition(item.id, "ready");
@@ -194,6 +200,7 @@ describe("executeGeneralStages", () => {
     }))).toEqual([
       { stageKey: "prepare", status: "passed" },
       { stageKey: "plan", status: "skipped" },
+      { stageKey: "synthesis", status: "skipped" },
       { stageKey: "plan_review", status: "skipped" },
       { stageKey: "execute", status: "running" },
       { stageKey: "review", status: "pending" },

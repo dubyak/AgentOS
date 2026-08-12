@@ -1428,6 +1428,54 @@ describe("Worker", () => {
     ]);
   });
 
+  it("executes an agent-selected direct Coding decision with frozen skipped synthesis", async () => {
+    const repo = createRepository();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Select the Coding path",
+      workflow: "coding",
+      mode: "agent_selected",
+      yolo: false,
+      payload: {
+        instructions: "Implement the selected change.",
+        repository: "agentos/tests",
+        relevant_specs: ["docs/tests.md"],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([{
+      status: "completed",
+      artifacts: [],
+      output: JSON.stringify({ decision: "direct" }),
+    }, {
+      status: "completed",
+      artifacts: [],
+      output: JSON.stringify({
+        summary: "Implemented the selected change.",
+        changes: [{ path: "tests/example.test.ts", purpose: "Covers the selected path." }],
+        verification: ["npm test"],
+      }),
+    }]);
+
+    await new Worker(repo, { adapters: [adapter] }).tick();
+
+    expect(adapter.prompts).toHaveLength(2);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey, status }) => ({
+      stageKey,
+      status,
+    }))).toEqual([
+      { stageKey: "prepare", status: "passed" },
+      { stageKey: "plan", status: "passed" },
+      { stageKey: "synthesis", status: "skipped" },
+      { stageKey: "plan_review", status: "skipped" },
+      { stageKey: "execute", status: "passed" },
+      { stageKey: "review", status: "waiting_for_human" },
+    ]);
+  });
+
   it("continues Coding direct execution after requested input", async () => {
     const repo = createRepository();
     const item = repo.ingest({
@@ -1657,6 +1705,58 @@ describe("Worker", () => {
     expect(adapter.prompts[0]).toContain("agentos/recovery-boundary");
     expect(repo.listRunStages(run.id).find(({ stageKey }) => stageKey === "prepare"))
       .toMatchObject({ status: "passed", attemptCount: 1 });
+  });
+
+  it("reconciles a durable pack context after a crash before artifact insertion", async () => {
+    const { repo, database, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Recover the unrecorded pack context",
+      workflow: "coding",
+      mode: "plan",
+      payload: {
+        instructions: "Use the durable context.",
+        repository: "agentos/recovery-boundary",
+        relevant_specs: ["docs/recovery.md"],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const originalRecordArtifact = repo.recordRunArtifact.bind(repo);
+    let crashed = false;
+    repo.recordRunArtifact = (runId, attemptToken, input) => {
+      if (!crashed && input.kind === "workflow.pack_context") {
+        crashed = true;
+        database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", runId);
+        throw new RunAttemptNotActiveError();
+      }
+      return originalRecordArtifact(runId, attemptToken, input);
+    };
+    const adapter = new RecordingFakeAdapter([completedPlanningResult("# Recovered Coding plan")]);
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000,
+    }).tick();
+
+    const run = repo.listRuns(item.id)[0]!;
+    expect(crashed).toBe(true);
+    expect(repo.listArtifacts(item.id)).toEqual([]);
+    expect(existsSync(join(directory, "runs", run.id, "workflow-pack-context.json"))).toBe(true);
+    repo.recordRunArtifact = originalRecordArtifact;
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000,
+      recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(adapter.prompts).toHaveLength(1);
+    expect(repo.listArtifacts(item.id)).toEqual([
+      expect.objectContaining({ kind: "workflow.pack_context" }),
+      expect.objectContaining({ kind: "agent.plan" }),
+    ]);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
   });
 
   it("persists a redacted reviewable Slack draft artifact without a post action", async () => {

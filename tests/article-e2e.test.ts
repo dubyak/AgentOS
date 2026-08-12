@@ -140,6 +140,9 @@ describe("article pipeline end to end", () => {
       expect(cardsResponse.status).toBe(200);
       expect(await cardsResponse.json()).toHaveLength(1);
 
+      await expect.poll(() => repository.getWorkItem(id)?.state, { timeout: 5_000 }).toBe("needs_review");
+      const outputReview = repository.listReviews(id)[0]!;
+      repository.approveReview(outputReview.id, outputReview.payloadHash);
       await expect.poll(() => repository.getWorkItem(id)?.state, { timeout: 5_000 }).toBe("completed");
       expect(readFileSync(join(wikiRoot, sourcePath), "utf8")).toContain("# Test article");
       expect(readFileSync(join(wikiRoot, "index.md"), "utf8")).toContain(sourcePath);

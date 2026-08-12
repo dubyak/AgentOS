@@ -88,7 +88,13 @@ function enqueue(
     workflow: input.workflow ?? "general",
     mode: input.mode,
     yolo: input.yolo ?? false,
-    payload: { prompt: input.prompt ?? "Ship the change safely." },
+    payload: input.workflow === "coding"
+      ? {
+          instructions: input.prompt ?? "Ship the change safely.",
+          repository: "agentos/service",
+          relevant_specs: ["docs/workflows.md"],
+        }
+      : { prompt: input.prompt ?? "Ship the change safely." },
     requested_engine: "fake",
   });
   repository.transition(item.id, "ready");
@@ -338,7 +344,7 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     const plannedRun = store.repository.listRuns(itemId)[0]!;
     expect(plannedRun).toMatchObject({
       workflowId: "coding",
-      workflowVersion: "1.0.0",
+      workflowVersion: "3.0.0",
       selectedMode: "workflow_default",
       resolvedMode: "plan",
       status: "running",
@@ -355,7 +361,11 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     store.repository.approvePlanReview(planReview.id, planReview.payloadHash);
 
     store = reopen(store, directory);
-    const executionAdapter = await tick(store.repository, directory, [completed("Coding fix complete")]);
+    const executionAdapter = await tick(store.repository, directory, [completed(JSON.stringify({
+      summary: "Coding fix complete",
+      changes: [],
+      verification: ["npm test"],
+    }))]);
     expect(executionAdapter.prompts[0]).toContain("## Execution role\nRequired capabilities: coding");
     expect(executionAdapter.prompts[0]).toContain(`## Approved plan\n${approvedPlan}`);
     const outputReview = store.repository.listReviews(itemId)[1]!;
@@ -530,7 +540,7 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     expect(store.repository.getWorkItem(itemId)?.state).toBe("blocked");
     expect(run).toMatchObject({
       workflowId: "coding",
-      workflowVersion: "2.0.0",
+      workflowVersion: "3.0.0",
       selectedMode: "deliberate",
       resolvedMode: "deliberate",
       reducedDeliberation: false,

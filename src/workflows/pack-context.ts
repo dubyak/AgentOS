@@ -16,6 +16,7 @@ import { basename, dirname, join, resolve } from "node:path";
 
 import { z } from "zod";
 
+import { articlePayloadSchema } from "../article/context-pack.js";
 import type { WorkItem } from "../core/schema.js";
 import { WORKFLOW_PACK_CONTEXT_LIMIT_BYTES, workflowPack } from "./pack.js";
 
@@ -103,6 +104,16 @@ const workflowPackPayloadSchema = z.union([
   strategyPayloadSchema,
 ]);
 type WorkflowPackPayload = z.infer<typeof workflowPackPayloadSchema>;
+
+export function supportsWorkflowPackPayload(workflowId: string, payload: unknown): boolean {
+  if (workflowId === "article") return articlePayloadSchema.safeParse(payload).success;
+  if (workflowId === "coding") return codingPayloadSchema.safeParse(payload).success;
+  if (workflowId === "slack_task") return slackTaskPayloadSchema.safeParse(payload).success;
+  if (workflowId === "meeting_followup") return meetingFollowupPayloadSchema.safeParse(payload).success;
+  if (workflowId === "presentation") return presentationPayloadSchema.safeParse(payload).success;
+  if (workflowId === "strategy") return strategyPayloadSchema.safeParse(payload).success;
+  return false;
+}
 
 export interface WorkflowPackSourceDescriptor {
   readonly source: "repository" | "relevant_specs" | "work_item" | "slack_thread" | "channel_policy" | "meeting_transcript" | "attendees" | "linked_material" | "source_material" | "brand_guidance" | "objectives" | "constraints" | "evidence";

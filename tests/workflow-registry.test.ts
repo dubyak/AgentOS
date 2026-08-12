@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  ARTICLE_WORKFLOW_V1,
   CODING_WORKFLOW_V1,
   CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V3,
@@ -23,6 +24,7 @@ describe("workflow registry", () => {
     expect(defaultWorkflowDefinition("coding")).toBe(CODING_WORKFLOW_V3);
     expect(defaultWorkflowDefinition("research")).toBe(RESEARCH_WORKFLOW_V1);
     expect(defaultWorkflowDefinition("slack_task")).toBe(SLACK_TASK_WORKFLOW_V1);
+    expect(defaultWorkflowDefinition("article")).toBe(ARTICLE_WORKFLOW_V1);
   });
 
   it("returns exact built-in general definitions by version", () => {
@@ -35,6 +37,7 @@ describe("workflow registry", () => {
     expect(workflowDefinition("coding", "3.0.0")).toBe(CODING_WORKFLOW_V3);
     expect(workflowDefinition("research", "1.0.0")).toBe(RESEARCH_WORKFLOW_V1);
     expect(workflowDefinition("slack_task", "1.0.0")).toBe(SLACK_TASK_WORKFLOW_V1);
+    expect(workflowDefinition("article", "1.0.0")).toBe(ARTICLE_WORKFLOW_V1);
   });
 
   it("selects the supported fallback and strict deliberate definitions through ordinary intake modes", () => {
@@ -67,7 +70,6 @@ describe("workflow registry", () => {
   );
 
   it("does not resolve unsupported workflow IDs or versions", () => {
-    expect(defaultWorkflowDefinition("article")).toBeUndefined();
     expect(workflowDefinition("general", "9.9.9")).toBeUndefined();
     expect(workflowDefinition("unknown", "1.0.0")).toBeUndefined();
   });

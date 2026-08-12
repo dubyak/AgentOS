@@ -42,6 +42,11 @@ const codingEnvelope = {
   ...slackEnvelope,
   source_event_id: "coding-workflow",
   workflow: "coding" as const,
+  payload: {
+    instructions: "Draft the launch update",
+    repository: "agentos/service",
+    relevant_specs: ["docs/workflows.md"],
+  },
 };
 
 const resolvedFakeProfile = defaultProfileRegistry.resolve({
@@ -247,7 +252,11 @@ function recordPlanArtifact(
 }
 
 function claimStaleArticleContinuation(repository: AgentRepository, sourceEventId: string) {
-  const item = repository.ingest({ ...articleEnvelope, source_event_id: sourceEventId });
+  const item = repository.ingest({
+    ...articleEnvelope,
+    source_event_id: sourceEventId,
+    payload: { ...articleEnvelope.payload, legacy_marker: true },
+  });
   repository.transition(item.id, "ready");
   const claim = repository.claimNext({ engine: "fake" })!;
   const paused = repository.pauseRunForInput(
@@ -1673,7 +1682,11 @@ describe("AgentRepository", () => {
       source_event_id: "coding-review-result-proof",
       mode: "direct",
       yolo: false,
-      payload: { instructions: "Implement it.", repository: "agentos/service" },
+      payload: {
+        instructions: "Implement it.",
+        repository: "agentos/service",
+        relevant_specs: ["docs/implementation.md"],
+      },
       requested_engine: "fake",
     });
     repository.transition(item.id, "ready");
@@ -1784,6 +1797,21 @@ describe("AgentRepository", () => {
       payloadHash: repository.workflowPackReviewPayloadHash(forgedPayload),
     })).toThrow(/workflow pack review authorization/i);
     expect(repository.listReviews(item.id)).toEqual([validReview]);
+
+    database.prepare("UPDATE runs SET status = 'completed', lease_expires_at = NULL WHERE id = ?")
+      .run(claim.run.id);
+    database.prepare("UPDATE work_items SET state = 'needs_review' WHERE id = ?").run(item.id);
+    database.prepare("UPDATE run_stages SET status = 'passed' WHERE run_id = ? AND stage_key = 'execute'")
+      .run(claim.run.id);
+    database.prepare("UPDATE run_stages SET status = 'waiting_for_human' WHERE run_id = ? AND stage_key = 'review'")
+      .run(claim.run.id);
+    expect(() => repository.approveReview(
+      validReview.id,
+      validReview.payloadHash,
+      "reviewer",
+    )).toThrow(/workflow pack review authorization/i);
+    expect(repository.getReview(validReview.id)?.status).toBe("pending");
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
   });
 
   it("verifies input request bytes before responding and continues the same fenced run", () => {

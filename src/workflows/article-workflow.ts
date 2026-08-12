@@ -12,6 +12,8 @@ import {
 } from "node:fs";
 import { join, posix } from "node:path";
 
+import { z } from "zod";
+
 import {
   articlePayloadSchema,
   ArticleWorkflowBlockedError,
@@ -49,6 +51,13 @@ export interface CompletedArticleWorkflow {
   output: string;
   errorSummary?: string;
   exitCode?: number;
+  provenance?: {
+    readonly invocationId: string;
+    readonly rawArtifactId: string;
+    readonly rawOutputSha256: string;
+    readonly manifestArtifactId: string;
+    readonly manifestSha256: string;
+  };
 }
 
 export interface ArticleWorkflowRecorder {
@@ -78,7 +87,8 @@ function writeImmutable(path: string, content: string, recover = false): void {
       throw error;
     }
   }
-  if (readImmutable(path) !== content) {
+  const existing = readImmutable(path);
+  if (existing !== content) {
     throw new Error("Recovered immutable artifact content does not match");
   }
 }
@@ -139,8 +149,25 @@ function hasPreparedContext(runDirectory: string): boolean {
   return false;
 }
 
+const providerPromptSnapshotSchema = z.strictObject({
+  workflow_pack_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  prompt_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  prompt: z.string(),
+});
+
+const providerPromptCommitmentSchema = z.strictObject({
+  invocation_id: z.string().min(1),
+  workflow_pack_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  prompt_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
 export class ArticleWorkflow {
-  constructor(private readonly options: { vaultRoot: string; wikiRoot: string; contextMaxBytes: number }) {}
+  constructor(private readonly options: {
+    vaultRoot: string;
+    wikiRoot: string;
+    contextMaxBytes: number;
+    sanitizeForPersistence?: (value: unknown) => unknown;
+  }) {}
 
   prepare(
     item: WorkItem,
@@ -167,6 +194,7 @@ export class ArticleWorkflow {
           maxBytes: this.options.contextMaxBytes,
           workflowInstructions,
           workflowPackContractHash: preparation.workflowPackContractHash,
+          sanitizeForPersistence: this.options.sanitizeForPersistence,
         });
     const prompt = preparation.continuationPrompt === undefined
       ? context.prompt
@@ -213,6 +241,7 @@ export class ArticleWorkflow {
       `${JSON.stringify({
         workflow_pack_contract_sha256: workflowPackContractHash,
         prompt_sha256: hash,
+        prompt,
       }, null, 2)}\n`,
       true,
     );
@@ -237,18 +266,49 @@ export class ArticleWorkflow {
     const contextDirectory = join(runDirectory, "article-context");
     const directory = join(contextDirectory, "provider-prompts");
     const invocationDirectory = join(contextDirectory, "provider-prompt-invocations");
-    const snapshotContent = `${JSON.stringify({
-      workflow_pack_contract_sha256: workflowPackContractHash,
-      prompt_sha256: hash,
-    }, null, 2)}\n`;
     try {
       const commitmentPath = join(invocationDirectory, `${invocationId}.json`);
-      const commitment = JSON.parse(readImmutable(commitmentPath)) as Record<string, unknown>;
+      const commitment = providerPromptCommitmentSchema.parse(JSON.parse(readImmutable(commitmentPath)));
+      const snapshot = providerPromptSnapshotSchema.parse(JSON.parse(
+        readImmutable(join(directory, `${hash}.json`)),
+      ));
       if (
         commitment.invocation_id !== invocationId
         || commitment.workflow_pack_contract_sha256 !== workflowPackContractHash
         || commitment.prompt_sha256 !== hash
-        || readImmutable(join(directory, `${hash}.json`)) !== snapshotContent
+        || snapshot.workflow_pack_contract_sha256 !== workflowPackContractHash
+        || snapshot.prompt_sha256 !== hash
+        || snapshot.prompt !== prompt
+      ) {
+        throw new Error("missing provider prompt snapshot");
+      }
+    } catch {
+      throw new ArticleWorkflowBlockedError(
+        "Article provider prompt snapshot is missing or does not match the recovered prompt",
+      );
+    }
+  }
+
+  validateFrozenProviderPrompt(
+    runDirectory: string,
+    workflowPackContractHash: string,
+    invocationId: string,
+  ): void {
+    const contextDirectory = join(runDirectory, "article-context");
+    try {
+      const commitment = providerPromptCommitmentSchema.parse(JSON.parse(readImmutable(
+        join(contextDirectory, "provider-prompt-invocations", `${invocationId}.json`),
+      )));
+      const snapshot = providerPromptSnapshotSchema.parse(JSON.parse(readImmutable(
+        join(contextDirectory, "provider-prompts", `${commitment.prompt_sha256}.json`),
+      )));
+      const promptHash = createHash("sha256").update(snapshot.prompt, "utf8").digest("hex");
+      if (
+        commitment.invocation_id !== invocationId
+        || commitment.workflow_pack_contract_sha256 !== workflowPackContractHash
+        || snapshot.workflow_pack_contract_sha256 !== workflowPackContractHash
+        || commitment.prompt_sha256 !== snapshot.prompt_sha256
+        || promptHash !== snapshot.prompt_sha256
       ) {
         throw new Error("missing provider prompt snapshot");
       }
@@ -266,7 +326,7 @@ export class ArticleWorkflow {
     result: AgentResult,
     signal: AbortSignal,
     recorder: ArticleWorkflowRecorder,
-    options: { recover?: boolean } = {},
+    options: { recover?: boolean; runId?: string; executionInvocationId?: string } = {},
   ): CompletedArticleWorkflow {
     if (result.status === "needs_input") {
       return {
@@ -275,68 +335,100 @@ export class ArticleWorkflow {
         errorSummary: result.reason,
       };
     }
-    if (result.status === "cancelled" || signal.aborted) {
+    const sanitizedOutput = this.options.sanitizeForPersistence?.(result.output) ?? result.output;
+    if (typeof sanitizedOutput !== "string") {
+      return { state: "failed", output: "", errorSummary: "Redacted Article output must remain text" };
+    }
+    const safeResult = { ...result, output: sanitizedOutput } as Exclude<
+      AgentResult,
+      { status: "needs_input" }
+    >;
+    if (safeResult.status === "cancelled" || signal.aborted) {
       return {
         state: "cancelled",
-        output: result.output,
-        errorSummary: providerError(result),
-        exitCode: result.exitCode,
+        output: safeResult.output,
+        errorSummary: providerError(safeResult),
+        exitCode: safeResult.exitCode,
+      };
+    }
+    if (options.recover && safeResult.status !== "completed") {
+      return {
+        state: safeResult.status === "unsupported" ? "blocked" : "failed",
+        output: safeResult.output,
+        errorSummary: providerError(safeResult),
+        exitCode: safeResult.exitCode,
       };
     }
     try {
       const rawOutputPath = join(runDirectory, "final.txt");
-      writeImmutable(rawOutputPath, result.output, options.recover);
-      recorder.artifact({
+      const rawOutputSha256 = createHash("sha256").update(safeResult.output, "utf8").digest("hex");
+      writeImmutable(rawOutputPath, safeResult.output, options.recover);
+      const rawArtifact = recorder.artifact({
         kind: "agent.final_text",
         path: rawOutputPath,
         metadata: {
           label: "Raw provider output",
           media_type: "text/plain",
-          result_status: result.status,
-          exit_code: result.exitCode ?? null,
-          sha256: createHash("sha256").update(result.output, "utf8").digest("hex"),
-          bytes: Buffer.byteLength(result.output, "utf8"),
+          result_status: safeResult.status,
+          exit_code: safeResult.exitCode ?? null,
+          sha256: rawOutputSha256,
+          output_sha256: rawOutputSha256,
+          bytes: Buffer.byteLength(safeResult.output, "utf8"),
+          ...(options.runId === undefined ? {} : { run_id: options.runId }),
+          ...(options.executionInvocationId === undefined
+            ? {}
+            : { execution_invocation_id: options.executionInvocationId }),
         },
       });
 
-      if (result.status !== "completed") {
+      if (safeResult.status !== "completed") {
         return {
-          state: result.status === "unsupported" ? "blocked" : "failed",
-          output: result.output,
-          errorSummary: providerError(result),
-          exitCode: result.exitCode,
+          state: safeResult.status === "unsupported" ? "blocked" : "failed",
+          output: safeResult.output,
+          errorSummary: providerError(safeResult),
+          exitCode: safeResult.exitCode,
         };
       }
 
       let parsed;
       try {
         parsed = parseArticleAgentOutput(
-          result.output,
+          safeResult.output,
           item.source_event_id,
           requiredSourcePath(item),
         );
       } catch (error) {
         return {
           state: "blocked",
-          output: result.output,
+          output: safeResult.output,
           errorSummary: errorMessage(error),
-          exitCode: result.exitCode,
+          exitCode: safeResult.exitCode,
         };
       }
 
       const manifestPath = join(runDirectory, "article-publication-manifest.json");
+      const manifestContent = `${JSON.stringify(parsed.manifest, null, 2)}\n`;
+      const manifestSha256 = createHash("sha256").update(manifestContent, "utf8").digest("hex");
       writeImmutable(
         manifestPath,
-        `${JSON.stringify(parsed.manifest, null, 2)}\n`,
+        manifestContent,
         options.recover,
       );
-      recorder.artifact({
+      const manifestArtifact = recorder.artifact({
         kind: "article.publication_manifest",
         path: manifestPath,
         metadata: {
           label: "Publication manifest",
           media_type: "application/json",
           source_event_id: parsed.manifest.source_event_id,
+          bytes: Buffer.byteLength(manifestContent, "utf8"),
+          sha256: manifestSha256,
+          raw_artifact_id: rawArtifact.id,
+          raw_output_sha256: rawOutputSha256,
+          ...(options.runId === undefined ? {} : { run_id: options.runId }),
+          ...(options.executionInvocationId === undefined
+            ? {}
+            : { execution_invocation_id: options.executionInvocationId }),
         },
       });
       recorder.event("article.manifest_validated", {
@@ -354,7 +446,7 @@ export class ArticleWorkflow {
           state: "blocked",
           output: parsed.prose,
           errorSummary: "Article publication requires review for this project or workflow",
-          exitCode: result.exitCode,
+          exitCode: safeResult.exitCode,
         };
       }
 
@@ -381,6 +473,11 @@ export class ArticleWorkflow {
                   sha256: file.sha256,
                   bytes: file.bytes,
                   outcome: file.outcome,
+                  publication_manifest_sha256: manifestSha256,
+                  ...(options.runId === undefined ? {} : { run_id: options.runId }),
+                  ...(options.executionInvocationId === undefined
+                    ? {}
+                    : { execution_invocation_id: options.executionInvocationId }),
                 },
               });
             },
@@ -392,7 +489,7 @@ export class ArticleWorkflow {
             state: "cancelled",
             output: parsed.prose,
             errorSummary: "Article publication was aborted",
-            exitCode: result.exitCode,
+            exitCode: safeResult.exitCode,
           };
         }
         if (error instanceof ArticlePublicationBlockedError) {
@@ -400,29 +497,40 @@ export class ArticleWorkflow {
             state: "blocked",
             output: parsed.prose,
             errorSummary: error.message,
-            exitCode: result.exitCode,
+            exitCode: safeResult.exitCode,
           };
         }
         return {
           state: "failed",
           output: parsed.prose,
           errorSummary: errorMessage(error),
-          exitCode: result.exitCode,
+          exitCode: safeResult.exitCode,
         };
       }
 
       return {
         state: "completed",
         output: parsed.prose,
-        errorSummary: providerError(result),
-        exitCode: result.exitCode,
+        errorSummary: providerError(safeResult),
+        exitCode: safeResult.exitCode,
+        ...(options.executionInvocationId === undefined
+          ? {}
+          : {
+              provenance: {
+                invocationId: options.executionInvocationId,
+                rawArtifactId: rawArtifact.id,
+                rawOutputSha256,
+                manifestArtifactId: manifestArtifact.id,
+                manifestSha256,
+              },
+            }),
       };
     } catch (error) {
       return {
         state: "failed",
-        output: result.output,
+        output: safeResult.output,
         errorSummary: errorMessage(error),
-        exitCode: result.exitCode,
+        exitCode: safeResult.exitCode,
       };
     }
   }

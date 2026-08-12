@@ -17,11 +17,11 @@ import { z } from "zod";
 import { trustedWikiRoot } from "../config.js";
 import type { WorkItem } from "../core/schema.js";
 
-export const articlePayloadSchema = z.object({
-  raw_relative_path: z.string().min(1),
-  canonical_url: z.url().optional(),
+export const articlePayloadSchema = z.strictObject({
+  raw_relative_path: z.string().min(1).max(4_096),
+  canonical_url: z.string().max(2_048).pipe(z.url()).optional(),
   captured_at: z.iso.datetime(),
-  capture_channel: z.string().min(1),
+  capture_channel: z.string().min(1).max(200),
 });
 
 export class ArticleWorkflowBlockedError extends Error {
@@ -263,7 +263,20 @@ function listCandidatePaths(wikiRoot: string): string[] {
   return paths;
 }
 
-function optionalCandidates(wikiRoot: string, rawTerms: ReadonlySet<string>): CandidateFile[] {
+function safeText(
+  value: string,
+  sanitizeForPersistence: ((value: unknown) => unknown) | undefined,
+): string {
+  const sanitized = sanitizeForPersistence?.(value) ?? value;
+  if (typeof sanitized !== "string") throw blocked("Redacted Article context must remain text");
+  return sanitized;
+}
+
+function optionalCandidates(
+  wikiRoot: string,
+  rawTerms: ReadonlySet<string>,
+  sanitizeForPersistence: ((value: unknown) => unknown) | undefined,
+): CandidateFile[] {
   const candidates: CandidateFile[] = [];
   for (const path of listCandidatePaths(wikiRoot)) {
     let content: string;
@@ -272,8 +285,9 @@ function optionalCandidates(wikiRoot: string, rawTerms: ReadonlySet<string>): Ca
     } catch {
       continue;
     }
-    const score = candidateScore(rawTerms, path, content);
-    if (score > 0) candidates.push({ ...contextFile(path, content), score });
+    const safeContent = safeText(content, sanitizeForPersistence);
+    const score = candidateScore(rawTerms, path, safeContent);
+    if (score > 0) candidates.push({ ...contextFile(path, safeContent), score });
   }
   return candidates.sort((left, right) => right.score - left.score || comparePaths(left.path, right.path));
 }
@@ -314,6 +328,7 @@ export function buildArticleContextPack(
     maxBytes: number;
     workflowInstructions: string;
     workflowPackContractHash?: string;
+    sanitizeForPersistence?: (value: unknown) => unknown;
   },
 ): ArticleContextPack {
   if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) {
@@ -328,24 +343,38 @@ export function buildArticleContextPack(
   const payloadResult = articlePayloadSchema.safeParse(item.payload);
   if (!payloadResult.success) throw blocked("Article work item has an invalid payload");
   const payload = payloadResult.data;
-  const rawContent = readRawSource(wikiRoot, payload.raw_relative_path);
+  const rawContent = safeText(
+    readRawSource(wikiRoot, payload.raw_relative_path),
+    options.sanitizeForPersistence,
+  );
   const rawFile: ContextFile = {
     ...contextFile(payload.raw_relative_path, rawContent),
     runPath: "article-context/raw.md",
   };
   const requiredFiles = REQUIRED_PATHS.map((path) => contextFile(
     path,
-    readRegularFile(join(wikiRoot, ...path.split("/")), `Required context ${path}`),
+    safeText(
+      readRegularFile(join(wikiRoot, ...path.split("/")), `Required context ${path}`),
+      options.sanitizeForPersistence,
+    ),
   ));
 
   const rawTerms = tokens(`${item.title}\n${rawContent}`);
-  const selectedCandidates = optionalCandidates(wikiRoot, rawTerms).slice(0, 6);
+  const selectedCandidates = optionalCandidates(
+    wikiRoot,
+    rawTerms,
+    options.sanitizeForPersistence,
+  ).slice(0, 6);
+  const workflowInstructions = safeText(
+    options.workflowInstructions,
+    options.sanitizeForPersistence,
+  );
   let selectedFiles: ContextFile[] = [...requiredFiles, ...selectedCandidates];
   let prompt = buildPrompt(
     item,
     rawFile,
     selectedFiles,
-    options.workflowInstructions,
+    workflowInstructions,
     wikiRoot,
   );
   let totalBytes = Buffer.byteLength(prompt, "utf8");
@@ -356,7 +385,7 @@ export function buildArticleContextPack(
       item,
       rawFile,
       selectedFiles,
-      options.workflowInstructions,
+      workflowInstructions,
       wikiRoot,
     );
     totalBytes = Buffer.byteLength(prompt, "utf8");
@@ -376,8 +405,8 @@ export function buildArticleContextPack(
     source_event_id: item.source_event_id,
     ...(options.workflowPackContractHash === undefined ? {} : {
       workflow_pack_contract_sha256: options.workflowPackContractHash,
-      workflow_instructions: options.workflowInstructions,
-      workflow_instructions_sha256: sha256(options.workflowInstructions),
+      workflow_instructions: workflowInstructions,
+      workflow_instructions_sha256: sha256(workflowInstructions),
       prompt_sha256: sha256(prompt),
     }),
     selected_paths: selectedPaths,

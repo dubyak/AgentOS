@@ -7,12 +7,14 @@ import {
   openSync,
   readFileSync,
 } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, posix } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 
 import { z } from "zod";
 
 import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redaction.js";
+import { articlePayloadSchema } from "../article/context-pack.js";
+import { parseArticleAgentOutput } from "../article/manifest.js";
 import {
   parseIntakeEnvelope,
   type IntakeEnvelope,
@@ -51,7 +53,8 @@ import {
   UnsupportedWorkflowModeError,
   type ResolvedWorkflowPolicy,
 } from "../workflows/policy.js";
-import { type WorkflowPack, workflowPackForDefinition } from "../workflows/pack.js";
+import { type WorkflowPack, workflowPack, workflowPackForDefinition } from "../workflows/pack.js";
+import { supportsWorkflowPackPayload } from "../workflows/pack-context.js";
 import {
   parseWorkflowPackResultArtifact,
   type WorkflowPackResultArtifact,
@@ -130,6 +133,42 @@ const workflowPackResultArtifactMetadataSchema = z.object({
   execution_invocation_id: z.string().min(1),
 }).strict();
 
+const articleReviewPayloadSchema = z.strictObject({
+  output: z.string(),
+  exit_code: z.number().int().nullable(),
+  article_result: z.strictObject({
+    invocation_id: z.string().min(1),
+    raw_artifact_id: z.string().min(1),
+    raw_output_sha256: artifactSha256Schema,
+    manifest_artifact_id: z.string().min(1),
+    manifest_sha256: artifactSha256Schema,
+  }),
+});
+
+const articleRawArtifactMetadataSchema = z.strictObject({
+  label: z.literal("Raw provider output"),
+  media_type: z.literal("text/plain"),
+  result_status: z.literal("completed"),
+  exit_code: z.number().int().nullable(),
+  sha256: artifactSha256Schema,
+  output_sha256: artifactSha256Schema,
+  bytes: z.number().int().nonnegative(),
+  run_id: z.string().min(1),
+  execution_invocation_id: z.string().min(1),
+});
+
+const articleManifestArtifactMetadataSchema = z.strictObject({
+  label: z.literal("Publication manifest"),
+  media_type: z.literal("application/json"),
+  source_event_id: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  sha256: artifactSha256Schema,
+  raw_artifact_id: z.string().min(1),
+  raw_output_sha256: artifactSha256Schema,
+  run_id: z.string().min(1),
+  execution_invocation_id: z.string().min(1),
+});
+
 const frozenPlanLimitSchema = z.object({
   policy: z.object({
     limits: z.object({
@@ -173,6 +212,44 @@ export function readVerifiedPlanFile(
     throw new Error("Plan artifact hash does not match metadata");
   }
   return content;
+}
+
+function readVerifiedReadOnlyArtifact(
+  path: string,
+  expectedBytes: number,
+  expectedHash: string,
+): Buffer {
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (
+      pathStatus.isSymbolicLink()
+      || !pathStatus.isFile()
+      || (pathStatus.mode & 0o777) !== 0o400
+    ) {
+      throw new Error("Artifact is not a read-only physical file");
+    }
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (
+      !status.isFile()
+      || status.dev !== pathStatus.dev
+      || status.ino !== pathStatus.ino
+      || (status.mode & 0o777) !== 0o400
+    ) {
+      throw new Error("Artifact is not a read-only physical file");
+    }
+    const content = readFileSync(descriptor);
+    if (
+      content.byteLength !== expectedBytes
+      || createHash("sha256").update(content).digest("hex") !== expectedHash
+    ) {
+      throw new Error("Artifact bytes or hash do not match metadata");
+    }
+    return content;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
 }
 
 function readVerifiedWorkflowPackResultFile(
@@ -821,7 +898,11 @@ function claimWorkflowDefinition(
   workflowId: string,
   mode: WorkflowMode,
   yolo: boolean,
+  payload: unknown,
 ): WorkflowDefinition | undefined {
+  if (workflowPack(workflowId) !== undefined && !supportsWorkflowPackPayload(workflowId, payload)) {
+    return undefined;
+  }
   return workflowDefinitionForMode(workflowId, yolo ? "direct" : mode);
 }
 
@@ -1834,7 +1915,7 @@ export class AgentRepository {
       for (;;) {
       const candidate = this.database
         .prepare(`
-          SELECT id, state, workflow, requested_engine, mode_override, yolo
+          SELECT id, state, workflow, payload_json, requested_engine, mode_override, yolo
           FROM work_items
           WHERE state = 'ready'
             AND NOT EXISTS (
@@ -1865,7 +1946,12 @@ export class AgentRepository {
       const workflow = value(candidate, "workflow");
       const selectedMode = (optionalString(candidate, "mode_override") ?? "workflow_default") as WorkflowMode;
       const yolo = booleanValue(candidate, "yolo");
-      const definition = claimWorkflowDefinition(workflow, selectedMode, yolo);
+      const definition = claimWorkflowDefinition(
+        workflow,
+        selectedMode,
+        yolo,
+        parseJson(value(candidate, "payload_json")),
+      );
       let policy: ResolvedWorkflowPolicy | undefined;
       try {
         policy = definition === undefined
@@ -3342,6 +3428,84 @@ export class AgentRepository {
     }
   }
 
+  private isTrustedArticleReviewPayload(
+    runId: string,
+    workItemId: string,
+    payload: unknown,
+  ): boolean {
+    const parsedPayload = articleReviewPayloadSchema.safeParse(payload);
+    if (!parsedPayload.success) return false;
+    const run = this.requireRun(runId);
+    const pack = run.workItemId === workItemId
+      ? workflowPackForDefinition(run.workflowId, run.workflowVersion)
+      : undefined;
+    if (pack?.workflowId !== "article") return false;
+    const proof = parsedPayload.data.article_result;
+    const rawArtifact = this.getArtifact(proof.raw_artifact_id);
+    const manifestArtifact = this.getArtifact(proof.manifest_artifact_id);
+    if (
+      rawArtifact?.workItemId !== workItemId
+      || rawArtifact.runId !== runId
+      || rawArtifact.kind !== "agent.final_text"
+      || manifestArtifact?.workItemId !== workItemId
+      || manifestArtifact.runId !== runId
+      || manifestArtifact.kind !== "article.publication_manifest"
+    ) return false;
+    const rawMetadata = articleRawArtifactMetadataSchema.safeParse(rawArtifact.metadata);
+    const manifestMetadata = articleManifestArtifactMetadataSchema.safeParse(manifestArtifact.metadata);
+    if (!rawMetadata.success || !manifestMetadata.success) return false;
+    if (
+      rawMetadata.data.run_id !== runId
+      || rawMetadata.data.execution_invocation_id !== proof.invocation_id
+      || rawMetadata.data.sha256 !== proof.raw_output_sha256
+      || rawMetadata.data.output_sha256 !== proof.raw_output_sha256
+      || manifestMetadata.data.run_id !== runId
+      || manifestMetadata.data.execution_invocation_id !== proof.invocation_id
+      || manifestMetadata.data.raw_artifact_id !== rawArtifact.id
+      || manifestMetadata.data.raw_output_sha256 !== proof.raw_output_sha256
+      || manifestMetadata.data.sha256 !== proof.manifest_sha256
+    ) return false;
+    try {
+      const rawOutput = readVerifiedReadOnlyArtifact(
+        rawArtifact.path,
+        rawMetadata.data.bytes,
+        rawMetadata.data.sha256,
+      ).toString("utf8");
+      const manifestBytes = readVerifiedReadOnlyArtifact(
+        manifestArtifact.path,
+        manifestMetadata.data.bytes,
+        manifestMetadata.data.sha256,
+      );
+      const invocationRow = this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?")
+        .get(proof.invocation_id);
+      if (!invocationRow) return false;
+      const invocation = mapAgentInvocation(invocationRow);
+      if (
+        invocation.workItemId !== workItemId
+        || invocation.runId !== runId
+        || invocation.stageKey !== "execute"
+        || invocation.role !== "executor"
+        || invocation.status !== "finished"
+        || invocation.resultStatus !== "completed"
+        || invocation.result?.status !== "completed"
+        || invocation.result.output !== rawOutput
+      ) return false;
+      const item = this.requireWorkItem(workItemId);
+      const articlePayload = articlePayloadSchema.parse(item.payload);
+      const parsedOutput = parseArticleAgentOutput(
+        rawOutput,
+        item.source_event_id,
+        posix.join("wiki", "sources", posix.basename(articlePayload.raw_relative_path)),
+      );
+      return parsedPayload.data.output === parsedOutput.prose
+        && manifestMetadata.data.source_event_id === parsedOutput.manifest.source_event_id
+        && JSON.stringify(JSON.parse(manifestBytes.toString("utf8")))
+          === JSON.stringify(parsedOutput.manifest);
+    } catch {
+      return false;
+    }
+  }
+
   sanitizeForPersistence(value: unknown): unknown {
     return this.redact(value);
   }
@@ -3801,6 +3965,45 @@ export class AgentRepository {
           && !Array.isArray(review.payload)
           ? review.payload as Record<string, unknown>
           : undefined;
+        const workflowPackResult = payloadRecord?.workflow_pack_result;
+        const reviewedRun = review.runId === undefined ? undefined : this.requireRun(review.runId);
+        const reviewedPack = reviewedRun === undefined
+          ? undefined
+          : workflowPackForDefinition(reviewedRun.workflowId, reviewedRun.workflowVersion);
+        if (
+          decision === "approved"
+          && reviewedPack !== undefined
+          && reviewedPack.workflowId !== "article"
+          && (
+            review.runId === undefined
+            || workflowPackResult === undefined
+            || workflowPackResult === null
+            || typeof workflowPackResult !== "object"
+            || Array.isArray(workflowPackResult)
+            || !this.isTrustedWorkflowPackReviewPayload(
+              review.runId,
+              review.workItemId,
+              payloadRecord!,
+              workflowPackResult,
+            )
+          )
+        ) {
+          throw new Error("Workflow pack review authorization is invalid");
+        }
+        if (
+          decision === "approved"
+          && reviewedPack?.workflowId === "article"
+          && (
+            review.runId === undefined
+            || !this.isTrustedArticleReviewPayload(
+              review.runId,
+              review.workItemId,
+              review.payload,
+            )
+          )
+        ) {
+          throw new Error("Article review authorization is invalid");
+        }
         const isResearchReview = payloadRecord !== undefined
           && "execution_invocation_id" in payloadRecord;
         if (isResearchReview) {

@@ -62,7 +62,7 @@ function validateGeneralStages(
     || plan?.status === "passed" && synthesis?.status === "passed" && planReview?.status === "passed"
     || claim.run.resolvedMode === "agent_selected"
       && plan?.status === "passed"
-      && synthesis === undefined
+      && (synthesis === undefined || synthesis.status === "skipped")
       && planReview?.status === "skipped";
   const prepareCanRun = prepare?.status === "pending" || prepare?.status === "retrying";
   const executeCanRun = execute?.status === "pending" || execute?.status === "retrying";

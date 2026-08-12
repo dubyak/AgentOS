@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 
+import { articlePayloadSchema } from "../src/article/context-pack.js";
 import { workItemSchema } from "../src/core/schema.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
@@ -24,6 +26,7 @@ import {
   STRATEGY_RESULT_SHAPE,
   workflowPack,
   workflowPackForDefinition,
+  workflowPackSchema,
 } from "../src/workflows/pack.js";
 import {
   ARTICLE_WORKFLOW_V1,
@@ -35,6 +38,7 @@ import {
   SLACK_TASK_WORKFLOW_V1,
 } from "../src/workflows/definition.js";
 import { buildExecutionPrompt, buildPlanningPrompt, buildSynthesisPrompt } from "../src/runner/planning.js";
+import { AGENT_PROFILES } from "../src/runner/profile.js";
 
 const secret = "Bearer integration-secret";
 const payload = {
@@ -179,6 +183,46 @@ describe("Article workflow pack", () => {
       .toBe(ARTICLE_WORKFLOW_PACK);
     expect(Object.isFrozen(ARTICLE_WORKFLOW_PACK)).toBe(true);
     expect(item.workflow).toBe("article");
+  });
+
+  it("rejects undeclared Article payload fields", () => {
+    expect(articlePayloadSchema.safeParse(articleFixture).success).toBe(true);
+    expect(articlePayloadSchema.safeParse({ ...articleFixture, authorization: "secret" }).success)
+      .toBe(false);
+  });
+});
+
+describe("workflow pack contract hashing", () => {
+  it.each([
+    CODING_WORKFLOW_PACK,
+    PRESENTATION_WORKFLOW_PACK,
+    workflowPack("strategy")!,
+    ARTICLE_WORKFLOW_PACK,
+  ])("binds $workflowId runtime schema into the frozen contract hash", (pack) => {
+    const { contractHash, resultSchema, ...declaration } = pack;
+    const expected = createHash("sha256").update(JSON.stringify({
+      ...declaration,
+      runtimeSchema: z.toJSONSchema(resultSchema),
+    })).digest("hex");
+
+    expect(contractHash).toBe(expected);
+  });
+
+  it("rejects workflow-specific capability, gate, and protected-action declarations", () => {
+    const { contractHash: _contractHash, resultSchema: _resultSchema, ...articleContract } = ARTICLE_WORKFLOW_PACK;
+
+    expect(workflowPackSchema.safeParse({
+      ...articleContract,
+      executorCapabilities: ["article_writing"],
+    }).success).toBe(false);
+    expect(workflowPackSchema.safeParse({
+      ...articleContract,
+      protectedActions: [],
+    }).success).toBe(false);
+    expect(workflowPackSchema.safeParse({
+      ...articleContract,
+      gates: { ...articleContract.gates, plan: "required" },
+    }).success).toBe(false);
   });
 });
 
@@ -477,6 +521,10 @@ describe("Presentation workflow pack", () => {
       workflowPack: PRESENTATION_WORKFLOW_PACK,
     });
     expect(prompt).toContain(PRESENTATION_RESULT_SHAPE);
+    expect(prompt).toContain(
+      `For completion: {"status":"completed","output":${JSON.stringify(PRESENTATION_RESULT_SHAPE)},"artifacts":[]}`,
+    );
+    expect(prompt).not.toContain('For completion: {"status":"completed","output":"<final output>","artifacts":[]}');
     expect(plannerPrompt).toContain('{\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}');
     expect(plannerPrompt).not.toContain(PRESENTATION_RESULT_SHAPE);
     expect(parseWorkflowPackResult(PRESENTATION_WORKFLOW_PACK, JSON.stringify(fixturePresentationResult)))
@@ -528,6 +576,10 @@ describe("Strategy workflow pack", () => {
       ],
     });
     expect(executionPrompt).toContain(STRATEGY_RESULT_SHAPE);
+    expect(executionPrompt).toContain(
+      `For completion: {"status":"completed","output":${JSON.stringify(STRATEGY_RESULT_SHAPE)},"artifacts":[]}`,
+    );
+    expect(executionPrompt).not.toContain('For completion: {"status":"completed","output":"<final output>","artifacts":[]}');
     expect(executionPrompt).toContain("Do not take, request, or dispatch any external action.");
     expect(plannerPrompt).toContain('{\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}');
     expect(plannerPrompt).not.toContain(STRATEGY_RESULT_SHAPE);
@@ -547,6 +599,15 @@ describe("Strategy workflow pack", () => {
       ...fixtureStrategyResult,
       unexpected: true,
     }))).toThrow(/workflow pack result protocol/i);
+  });
+
+  it("registers strategy execution on built-in executor profiles", () => {
+    expect(AGENT_PROFILES.filter(({ id }) => ["fake", "codex_local", "claude_local"].includes(id)))
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: "fake", capabilities: expect.arrayContaining(["strategy"]) }),
+        expect.objectContaining({ id: "codex_local", capabilities: expect.arrayContaining(["strategy"]) }),
+        expect.objectContaining({ id: "claude_local", capabilities: expect.arrayContaining(["strategy"]) }),
+      ]));
   });
 
   it("redacts frozen evidence before snapshotting strategy context", () => {

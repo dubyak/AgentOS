@@ -1979,7 +1979,11 @@ describe("provider-neutral orchestration acceptance", () => {
         workflow: "coding",
         mode: "deliberate",
         classification: "internal",
-        payload: { prompt: "Require two provider families." },
+        payload: {
+          instructions: "Require two provider families.",
+          repository: "agentos/service",
+          relevant_specs: ["docs/workflows.md"],
+        },
       });
       repository.transition(item.id, "ready");
 
@@ -1994,7 +1998,7 @@ describe("provider-neutral orchestration acceptance", () => {
       expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
       expect(repository.listRuns(item.id)[0]).toMatchObject({
         workflowId: "coding",
-        workflowVersion: "2.0.0",
+        workflowVersion: "3.0.0",
         reducedDeliberation: false,
         errorSummary: "Need two provider families [REDACTED]",
       });

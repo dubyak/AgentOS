@@ -263,6 +263,7 @@ describe("article workflow orchestration", () => {
     expect(context.workflow_instructions).toEqual(expect.any(String));
     expect(providerPrompt.workflow_pack_contract_sha256).toBe(ARTICLE_WORKFLOW_PACK.contractHash);
     expect(providerPrompt.prompt_sha256).toBe(sha256(adapter.requests[0]!.prompt));
+    expect(providerPrompt.prompt).toBe(adapter.requests[0]!.prompt);
   });
 
   it("blocks recovery when the frozen Article pack contract no longer matches", async () => {
@@ -599,6 +600,58 @@ describe("article workflow orchestration", () => {
     expect(fixture.repository.listReviews(fixture.item.id)).toEqual([
       expect.objectContaining({ action: "agent.output", status: "pending" }),
     ]);
+  });
+
+  it("blocks continuation when any finished Article invocation lacks its exact launch commitment", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([{
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "The target scope is required.",
+      suggestedAssumptions: [],
+    }, { status: "completed", artifacts: [], output: manifestOutput() }]);
+    await workerFor(fixture, adapter).tick();
+    const run = fixture.repository.listRuns(fixture.item.id)[0]!;
+    rmSync(join(
+      fixture.runtimeDirectory,
+      "runs",
+      run.id,
+      "article-context",
+      "provider-prompt-invocations",
+    ), { recursive: true, force: true });
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "captured article");
+
+    await workerFor(fixture, adapter).tick();
+
+    expect(adapter.calls).toBe(1);
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
+  });
+
+  it("verifies the recorded Article context artifact hash before continuation", async () => {
+    const fixture = createFixture();
+    const adapter = new StubAdapter([{
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "The target scope is required.",
+      suggestedAssumptions: [],
+    }, { status: "completed", artifacts: [], output: manifestOutput() }]);
+    await workerFor(fixture, adapter).tick();
+    const artifact = fixture.repository.listArtifacts(fixture.item.id)
+      .find(({ kind }) => kind === "article.context")!;
+    fixture.database.prepare("UPDATE artifacts SET metadata_json = ? WHERE id = ?").run(
+      JSON.stringify({ ...(artifact.metadata as object), sha256: "0".repeat(64) }),
+      artifact.id,
+    );
+    const gate = fixture.repository.listHumanGates(fixture.item.id)[0]!;
+    fixture.repository.respondToInputGate(gate.id, gate.requestHash, "captured article");
+
+    await workerFor(fixture, adapter).tick();
+
+    expect(adapter.calls).toBe(1);
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    expect(existsSync(join(fixture.wikiRoot, SOURCE_PATH))).toBe(false);
   });
 
   it("validates continued publication against the original context hashes", async () => {
@@ -1144,6 +1197,8 @@ describe("article workflow orchestration", () => {
     expect(adapter.requests[0]).not.toHaveProperty("vaultRoot");
     expect(readFileSync(join(fixture.wikiRoot, SOURCE_PATH), "utf8")).toBe(SOURCE_CONTENT);
     const artifacts = fixture.repository.listArtifacts(fixture.item.id);
+    const invocation = fixture.repository.listAgentInvocations(fixture.item.id)
+      .find(({ stageKey }) => stageKey === "execute")!;
     expect(artifacts.map(({ kind }) => kind)).toEqual([
       "article.context",
       "agent.final_text",
@@ -1158,11 +1213,32 @@ describe("article workflow orchestration", () => {
       result_status: "completed",
       exit_code: 0,
       sha256: sha256(manifestOutput()),
+      output_sha256: sha256(manifestOutput()),
       bytes: Buffer.byteLength(manifestOutput(), "utf8"),
+      run_id: invocation.runId,
+      execution_invocation_id: invocation.id,
     });
-    expect(JSON.parse(readFileSync(artifacts[2]!.path, "utf8"))).toMatchObject({
+    const manifestBytes = readFileSync(artifacts[2]!.path, "utf8");
+    expect(JSON.parse(manifestBytes)).toMatchObject({
       source_event_id: SOURCE_EVENT_ID,
       summary: "Agent harnesses at Anthropic",
+    });
+    expect(artifacts[2]!.metadata).toMatchObject({
+      bytes: Buffer.byteLength(manifestBytes, "utf8"),
+      sha256: sha256(manifestBytes),
+      raw_output_sha256: sha256(manifestOutput()),
+      run_id: invocation.runId,
+      execution_invocation_id: invocation.id,
+    });
+    expect(fixture.repository.listReviews(fixture.item.id)[0]?.payload).toMatchObject({
+      output: "Published article knowledge.",
+      article_result: {
+        invocation_id: invocation.id,
+        raw_artifact_id: artifacts[1]!.id,
+        raw_output_sha256: sha256(manifestOutput()),
+        manifest_artifact_id: artifacts[2]!.id,
+        manifest_sha256: sha256(manifestBytes),
+      },
     });
     const eventTypes = fixture.repository.events(fixture.item.id).map(({ type }) => type);
     expect(eventTypes).toContain("article.context_selected");
@@ -1173,6 +1249,62 @@ describe("article workflow orchestration", () => {
     expect(eventTypes.indexOf("article.manifest_validated")).toBeLessThan(eventTypes.indexOf("obsidian.publish_started"));
     expect(eventTypes.at(-1)).toBe("review.requested");
     expect(fixture.repository.listRuns(fixture.item.id)[0]?.output).toBe("Published article knowledge.");
+    const approved = fixture.repository.approveReview(
+      fixture.repository.listReviews(fixture.item.id)[0]!.id,
+      fixture.repository.listReviews(fixture.item.id)[0]!.payloadHash,
+      "reviewer",
+    );
+    expect(approved.status).toBe("approved");
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("completed");
+  });
+
+  it("redacts Article context and provider output before artifacts, parsing, and publication", async () => {
+    const secret = "article-persistence-secret";
+    const fixture = createFixture([secret]);
+    writeFileSync(
+      join(fixture.wikiRoot, "raw", RAW_BASENAME),
+      `# Agent Harnesses at Anthropic\n\nDurable article body. ${secret}\n`,
+    );
+    writeFileSync(join(fixture.wikiRoot, "AGENTS.md"), `# Wiki instructions\n${secret}\n`);
+    const output = manifestOutput()
+      .replace("Published article knowledge.", `Published article knowledge. ${secret}`)
+      .replace("Added a durable source page.", `Added a durable source page. ${secret}`);
+    const adapter = new StubAdapter([{ status: "completed", artifacts: [], output, exitCode: 0 }]);
+
+    await workerFor(fixture, adapter).tick();
+
+    const run = fixture.repository.listRuns(fixture.item.id)[0]!;
+    const runDirectory = join(fixture.runtimeDirectory, "runs", run.id);
+    expect(readFileSync(join(runDirectory, "article-context", "raw.md"), "utf8")).not.toContain(secret);
+    expect(readFileSync(join(runDirectory, "article-context", "files", "AGENTS.md"), "utf8"))
+      .not.toContain(secret);
+    for (const artifact of fixture.repository.listArtifacts(fixture.item.id)) {
+      expect(JSON.stringify(artifact.metadata)).not.toContain(secret);
+      expect(readFileSync(artifact.path, "utf8")).not.toContain(secret);
+    }
+    expect(readFileSync(join(fixture.wikiRoot, "log.md"), "utf8")).not.toContain(secret);
+    expect(JSON.stringify(fixture.repository.listReviews(fixture.item.id))).not.toContain(secret);
+  });
+
+  it("atomically reverifies Article result artifacts and invocation before approval", async () => {
+    const fixture = createFixture();
+    await workerFor(fixture, new StubAdapter([{
+      status: "completed", artifacts: [], output: manifestOutput(), exitCode: 0,
+    }])).tick();
+    const review = fixture.repository.listReviews(fixture.item.id)[0]!;
+    const manifestArtifact = fixture.repository.listArtifacts(fixture.item.id)
+      .find(({ kind }) => kind === "article.publication_manifest")!;
+    chmodSync(manifestArtifact.path, 0o600);
+    writeFileSync(manifestArtifact.path, `${readFileSync(manifestArtifact.path, "utf8")} `);
+    chmodSync(manifestArtifact.path, 0o400);
+
+    expect(() => fixture.repository.approveReview(
+      review.id,
+      review.payloadHash,
+      "reviewer",
+    )).toThrow(/Article review authorization/i);
+    expect(fixture.repository.getReview(review.id)?.status).toBe("pending");
+    expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("needs_review");
   });
 
   it("blocks missing and oversized source context before starting the provider", async () => {

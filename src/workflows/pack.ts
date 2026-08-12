@@ -126,26 +126,64 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
   workflowPackBaseSchema.extend({
     workflowId: z.literal("coding"),
     definitionVersion: z.literal("3.0.0"),
+    contextSources: z.tuple([z.literal("repository"), z.literal("relevant_specs"), z.literal("approved_plan")]),
+    executorCapabilities: z.tuple([z.literal("coding")]),
+    protectedActions: z.tuple([]),
+    resultArtifactKind: z.literal("coding.result"),
+    gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
   workflowPackBaseSchema.extend({
     workflowId: z.literal("slack_task"),
     definitionVersion: z.literal("1.0.0"),
+    contextSources: z.tuple([z.literal("work_item"), z.literal("slack_thread"), z.literal("channel_policy")]),
+    executorCapabilities: z.tuple([z.literal("slack_draft")]),
+    protectedActions: z.tuple([z.literal("slack.post")]),
+    resultArtifactKind: z.literal("slack.draft"),
+    gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
   workflowPackBaseSchema.extend({
     workflowId: z.literal("meeting_followup"),
     definitionVersion: z.literal("1.0.0"),
+    contextSources: z.tuple([
+      z.literal("work_item"), z.literal("meeting_transcript"), z.literal("attendees"), z.literal("linked_material"),
+    ]),
+    executorCapabilities: z.tuple([z.literal("meeting_followup")]),
+    protectedActions: z.tuple([
+      z.literal("email.send"), z.literal("calendar.write"), z.literal("task.create"), z.literal("chat.post"),
+    ]),
+    resultArtifactKind: z.literal("meeting.follow_up"),
+    gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
   workflowPackBaseSchema.extend({
     workflowId: z.literal("presentation"),
     definitionVersion: z.literal("1.0.0"),
+    contextSources: z.tuple([z.literal("work_item"), z.literal("source_material"), z.literal("brand_guidance")]),
+    executorCapabilities: z.tuple([z.literal("presentation")]),
+    protectedActions: z.tuple([]),
+    resultArtifactKind: z.literal("presentation.deck_spec"),
+    gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
   workflowPackBaseSchema.extend({
     workflowId: z.literal("strategy"),
     definitionVersion: z.literal("1.0.0"),
+    contextSources: z.tuple([
+      z.literal("work_item"), z.literal("objectives"), z.literal("constraints"), z.literal("evidence"),
+    ]),
+    executorCapabilities: z.tuple([z.literal("planning"), z.literal("synthesis"), z.literal("strategy")]),
+    protectedActions: z.tuple([]),
+    resultArtifactKind: z.literal("strategy.memo"),
+    gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
   workflowPackBaseSchema.extend({
     workflowId: z.literal("article"),
     definitionVersion: z.literal("1.0.0"),
+    contextSources: z.tuple([
+      z.literal("captured_article"), z.literal("selected_wiki_pages"), z.literal("publication_policy"),
+    ]),
+    executorCapabilities: z.tuple([z.literal("article_writing"), z.literal("obsidian_manifest")]),
+    protectedActions: z.tuple([z.literal("obsidian.publish")]),
+    resultArtifactKind: z.literal("article.publication_manifest"),
+    gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
 ]);
 
@@ -172,6 +210,22 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+function packContract(
+  input: unknown,
+  resultSchema: z.ZodTypeAny,
+): WorkflowPack {
+  const declaration = workflowPackSchema.parse(input);
+  const runtimeSchema = z.toJSONSchema(resultSchema);
+  return deepFreeze({
+    ...declaration,
+    contractHash: createHash("sha256").update(JSON.stringify({
+      ...declaration,
+      runtimeSchema,
+    })).digest("hex"),
+    resultSchema,
+  }) as WorkflowPack;
+}
+
 const codingPackContract = workflowPackSchema.parse({
   workflowId: "coding",
   definitionVersion: "3.0.0",
@@ -195,13 +249,7 @@ const codingPackContract = workflowPackSchema.parse({
   },
 });
 
-const contractHash = createHash("sha256").update(JSON.stringify(codingPackContract)).digest("hex");
-
-export const CODING_WORKFLOW_PACK: WorkflowPack = deepFreeze({
-  ...codingPackContract,
-  contractHash,
-  resultSchema: codingResultSchema,
-});
+export const CODING_WORKFLOW_PACK = packContract(codingPackContract, codingResultSchema);
 
 const slackTaskPackContract = workflowPackSchema.parse({
   workflowId: "slack_task",
@@ -226,11 +274,7 @@ const slackTaskPackContract = workflowPackSchema.parse({
   },
 });
 
-export const SLACK_TASK_WORKFLOW_PACK: WorkflowPack = deepFreeze({
-  ...slackTaskPackContract,
-  contractHash: createHash("sha256").update(JSON.stringify(slackTaskPackContract)).digest("hex"),
-  resultSchema: slackTaskResultSchema,
-});
+export const SLACK_TASK_WORKFLOW_PACK = packContract(slackTaskPackContract, slackTaskResultSchema);
 
 const meetingFollowupPackContract = workflowPackSchema.parse({
   workflowId: "meeting_followup",
@@ -255,11 +299,10 @@ const meetingFollowupPackContract = workflowPackSchema.parse({
   },
 });
 
-export const MEETING_FOLLOWUP_WORKFLOW_PACK: WorkflowPack = deepFreeze({
-  ...meetingFollowupPackContract,
-  contractHash: createHash("sha256").update(JSON.stringify(meetingFollowupPackContract)).digest("hex"),
-  resultSchema: meetingFollowupResultSchema,
-});
+export const MEETING_FOLLOWUP_WORKFLOW_PACK = packContract(
+  meetingFollowupPackContract,
+  meetingFollowupResultSchema,
+);
 
 const presentationPackContract = workflowPackSchema.parse({
   workflowId: "presentation",
@@ -284,11 +327,7 @@ const presentationPackContract = workflowPackSchema.parse({
   },
 });
 
-export const PRESENTATION_WORKFLOW_PACK: WorkflowPack = deepFreeze({
-  ...presentationPackContract,
-  contractHash: createHash("sha256").update(JSON.stringify(presentationPackContract)).digest("hex"),
-  resultSchema: presentationResultSchema,
-});
+export const PRESENTATION_WORKFLOW_PACK = packContract(presentationPackContract, presentationResultSchema);
 
 const strategyPackContract = workflowPackSchema.parse({
   workflowId: "strategy",
@@ -313,11 +352,7 @@ const strategyPackContract = workflowPackSchema.parse({
   },
 });
 
-export const STRATEGY_WORKFLOW_PACK: WorkflowPack = deepFreeze({
-  ...strategyPackContract,
-  contractHash: createHash("sha256").update(JSON.stringify(strategyPackContract)).digest("hex"),
-  resultSchema: strategyResultSchema,
-});
+export const STRATEGY_WORKFLOW_PACK = packContract(strategyPackContract, strategyResultSchema);
 
 const articlePackContract = workflowPackSchema.parse({
   workflowId: "article",
@@ -342,11 +377,7 @@ const articlePackContract = workflowPackSchema.parse({
   },
 });
 
-export const ARTICLE_WORKFLOW_PACK: WorkflowPack = deepFreeze({
-  ...articlePackContract,
-  contractHash: createHash("sha256").update(JSON.stringify(articlePackContract)).digest("hex"),
-  resultSchema: articleResultSchema,
-});
+export const ARTICLE_WORKFLOW_PACK = packContract(articlePackContract, articleResultSchema);
 
 export function workflowPack(workflowId: string): WorkflowPack | undefined {
   if (workflowId === "coding") return CODING_WORKFLOW_PACK;

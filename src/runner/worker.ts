@@ -208,7 +208,25 @@ function articleFinishInput(
   ) {
     return { state: result.state, output, errorSummary, exitCode: result.exitCode };
   }
-  const payload = { output: output ?? null, exit_code: result.exitCode ?? null };
+  if (result.provenance === undefined) {
+    return {
+      state: "failed",
+      output,
+      errorSummary: "Article result has no invocation-bound provenance",
+      exitCode: result.exitCode,
+    };
+  }
+  const payload = {
+    output: output ?? null,
+    exit_code: result.exitCode ?? null,
+    article_result: {
+      invocation_id: result.provenance.invocationId,
+      raw_artifact_id: result.provenance.rawArtifactId,
+      raw_output_sha256: result.provenance.rawOutputSha256,
+      manifest_artifact_id: result.provenance.manifestArtifactId,
+      manifest_sha256: result.provenance.manifestSha256,
+    },
+  };
   return {
     state: "needs_review",
     output,
@@ -543,6 +561,7 @@ export class Worker {
       vaultRoot: articlePaths.vaultRoot,
       wikiRoot: articlePaths.wikiRoot,
       contextMaxBytes: articlePaths.articleContextMaxBytes,
+      sanitizeForPersistence: (value) => this.repository.sanitizeForPersistence(value),
     });
     this.recoverProcess = options.recoverProcess ?? terminateOwnedProcessGroup;
     this.onError = options.onError;
@@ -866,7 +885,21 @@ export class Worker {
               ))
               && existsSync(join(runDirectory, "workflow-pack-context.json"));
             if (recoveredWorkflowPackContext) {
-              loadWorkflowPackContext(recoveredWorkItem!, runDirectory, this.repository);
+              const contextPath = join(runDirectory, "workflow-pack-context.json");
+              const contextArtifacts = this.repository.listArtifacts(recoveredWorkItem!.id)
+                .filter((artifact) => (
+                  artifact.runId === claimedRun.id
+                  && artifact.kind === "workflow.pack_context"
+                  && artifact.path === contextPath
+                ));
+              if (contextArtifacts.length > 1) {
+                throw new Error("Workflow pack context artifact checkpoint is ambiguous");
+              }
+              loadWorkflowPackContext(
+                recoveredWorkItem!,
+                runDirectory,
+                contextArtifacts.length === 1 ? this.repository : undefined,
+              );
             }
             if (
               recoveredWorkItem !== undefined
@@ -1128,6 +1161,17 @@ export class Worker {
                 total_bytes: prepared.context.totalBytes,
               },
             });
+          } else {
+            const metadata = jsonRecord(contextArtifacts[0]!.metadata);
+            if (
+              metadata?.sha256 !== prepared.context.manifestSha256
+              || metadata.total_bytes !== prepared.context.totalBytes
+              || JSON.stringify(metadata.selected_paths) !== JSON.stringify(prepared.context.selectedPaths)
+            ) {
+              throw new ArticleWorkflowBlockedError(
+                "Article context artifact checkpoint does not match the immutable context",
+              );
+            }
           }
           if (!this.repository.events(claim.workItem.id).some((event) => (
             event.runId === claim.run.id && event.type === "article.context_selected"
@@ -1137,23 +1181,23 @@ export class Worker {
               total_bytes: prepared.context.totalBytes,
             });
           }
-          const recoveredExecutionInvocation = options.recovered
-            && options.interactionGateId === undefined
-            && activeWorkflowPack?.workflowId === "article"
-            ? this.repository.listAgentInvocations(claim.workItem.id, claim.run.id)
-              .filter(({ stageKey }) => stageKey === "execute")
-              .at(-1)
-            : undefined;
           const articleContractHash = activeWorkflowPack?.workflowId === "article"
             ? activeWorkflowPack.contractHash
             : undefined;
-          if (recoveredExecutionInvocation !== undefined && articleContractHash !== undefined) {
-            this.articleWorkflow.validateProviderPrompt(
-              runDirectory,
-              prepared.prompt,
-              articleContractHash,
-              recoveredExecutionInvocation.id,
-            );
+          if (
+            articleContractHash !== undefined
+            && (options.recovered || options.reuseDirectory || options.interactionGateId !== undefined)
+          ) {
+            for (const invocation of this.repository.listAgentInvocations(
+              claim.workItem.id,
+              claim.run.id,
+            ).filter((candidate) => candidate.stageKey === "execute" && candidate.status === "finished")) {
+              this.articleWorkflow.validateFrozenProviderPrompt(
+                runDirectory,
+                articleContractHash,
+                invocation.id,
+              );
+            }
           }
           if (options.recoverArticleOutput) {
             const recoveredResult = recoveredArticleResult(
@@ -1226,11 +1270,14 @@ export class Worker {
                 if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
                   researchExecutionInvocationId = invocation.id;
                 }
-                if (
-                  activeWorkflowPack !== undefined
-                  && activeWorkflowPack.workflowId !== "article"
-                  && invocation.stageKey === "execute"
-                ) {
+                if (activeWorkflowPack?.workflowId === "article" && invocation.stageKey === "execute") {
+                  this.articleWorkflow.validateFrozenProviderPrompt(
+                    runDirectory,
+                    activeWorkflowPack.contractHash,
+                    invocation.id,
+                  );
+                }
+                if (activeWorkflowPack !== undefined && invocation.stageKey === "execute") {
                   workflowPackExecutionInvocationId = invocation.id;
                 }
                 return invocation.result;
@@ -1279,6 +1326,11 @@ export class Worker {
               } catch (error) {
                 invocationResult = failedAgentResult(error, true);
               }
+              if (activeWorkflowPack?.workflowId === "article") {
+                invocationResult = normalizedAgentResult(
+                  this.repository.sanitizeForPersistence(invocationResult),
+                );
+              }
               if (
                 activeWorkflowPack !== undefined
                 && activeWorkflowPack.workflowId !== "article"
@@ -1310,11 +1362,7 @@ export class Worker {
               if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
                 researchExecutionInvocationId = invocation.id;
               }
-              if (
-                activeWorkflowPack !== undefined
-                && activeWorkflowPack.workflowId !== "article"
-                && invocation.stageKey === "execute"
-              ) {
+              if (activeWorkflowPack !== undefined && invocation.stageKey === "execute") {
                 workflowPackExecutionInvocationId = invocation.id;
               }
               return settledInvocation.result;
@@ -1351,19 +1399,28 @@ export class Worker {
               const refreshWorkflowPackContext = (snapshotRequired = false): void => {
                 if (activeWorkflowPack === undefined) return;
                 const manifestPath = join(runDirectory, "workflow-pack-context.json");
+                const contextArtifacts = this.repository.listArtifacts(claim.workItem.id)
+                  .filter((artifact) => (
+                    artifact.runId === claim.run.id
+                    && artifact.kind === "workflow.pack_context"
+                    && artifact.path === manifestPath
+                  ));
+                if (contextArtifacts.length > 1) {
+                  throw new Error("Workflow pack context artifact checkpoint is ambiguous");
+                }
                 workflowContextPack = snapshotRequired || existsSync(manifestPath)
-                  ? loadWorkflowPackContext(claim.workItem, runDirectory, this.repository)
+                  ? loadWorkflowPackContext(
+                      claim.workItem,
+                      runDirectory,
+                      contextArtifacts.length === 1 ? this.repository : undefined,
+                    )
                   : prepareWorkflowPackContext(
                       claim.workItem,
                       runDirectory,
                       this.repository,
                       claim.run.attemptToken,
                     );
-                if (!this.repository.listArtifacts(claim.workItem.id).some((artifact) => (
-                  artifact.runId === claim.run.id
-                  && artifact.kind === "workflow.pack_context"
-                  && artifact.path === workflowContextPack!.manifestPath
-                ))) {
+                if (contextArtifacts.length === 0) {
                   this.repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
                     kind: "workflow.pack_context",
                     path: workflowContextPack.manifestPath,
@@ -1547,7 +1604,11 @@ export class Worker {
             result,
             controller.signal,
             recorder,
-            { recover: options.recoverArticleOutput },
+            {
+              recover: options.recoverArticleOutput,
+              runId: claim.run.id,
+              executionInvocationId: workflowPackExecutionInvocationId,
+            },
           );
         }
       }

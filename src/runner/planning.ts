@@ -6,7 +6,9 @@ import type { WorkflowMode } from "../workflows/definition.js";
 import {
   CODING_RESULT_SHAPE,
   MEETING_FOLLOWUP_RESULT_SHAPE,
+  PRESENTATION_RESULT_SHAPE,
   SLACK_TASK_RESULT_SHAPE,
+  STRATEGY_RESULT_SHAPE,
   type WorkflowPack,
 } from "../workflows/pack.js";
 
@@ -155,6 +157,17 @@ const MEETING_FOLLOWUP_RESULT_ENVELOPE = [
   MEETING_FOLLOWUP_RESULT_SHAPE,
 ].join("\n");
 
+function strictPackResultEnvelope(shape: string): string {
+  return [
+    "Return exactly one JSON object and no surrounding prose.",
+    `For completion: {"status":"completed","output":${JSON.stringify(shape)},"artifacts":[]}`,
+    'For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}',
+    'For failure: {"status":"failed","error":"<error>","retryable":false}',
+    "The completed output must use exactly this inner JSON shape:",
+    shape,
+  ].join("\n");
+}
+
 export function workflowPackRolePrompt(
   pack: WorkflowPack | undefined,
   role: "planner" | "executor" | "direct",
@@ -167,6 +180,8 @@ export function executionResultEnvelope(workflow: string, pack?: WorkflowPack): 
   if (pack?.workflowId === "coding") return CODING_RESULT_ENVELOPE;
   if (pack?.workflowId === "slack_task") return SLACK_TASK_RESULT_ENVELOPE;
   if (pack?.workflowId === "meeting_followup") return MEETING_FOLLOWUP_RESULT_ENVELOPE;
+  if (pack?.workflowId === "presentation") return strictPackResultEnvelope(PRESENTATION_RESULT_SHAPE);
+  if (pack?.workflowId === "strategy") return strictPackResultEnvelope(STRATEGY_RESULT_SHAPE);
   return STANDARD_RESULT_ENVELOPE;
 }
 
