@@ -33,6 +33,7 @@ import type { AgentInvocationSpec, StartedAgentInvocation } from "./stage-execut
 
 export interface PlanningStageHandlers {
   readonly runDirectory: string;
+  readonly workflowContext?: string;
   prepare(): void | Promise<void>;
   preselectProfiles?(spec: {
     readonly role: "planner" | "synthesizer";
@@ -527,8 +528,9 @@ function directPrompt(
   repository: AgentRepository,
   claim: ClaimedRun,
   continuation: PlanningContinuation | undefined,
+  workflowContext?: string,
 ): string {
-  return buildInvocationContext({
+  const prompt = buildInvocationContext({
     workItem: safeWorkItem(repository, claim.workItem),
     humanGates: continuation?.inputGateId === undefined
       ? []
@@ -538,6 +540,9 @@ function directPrompt(
       ? "Complete the requested work."
       : "Continue the interrupted execution stage.",
   });
+  return workflowContext === undefined
+    ? prompt
+    : `${prompt}\n## Workflow context\n${workflowContext}`;
 }
 
 function plannedExecutionPrompt(
@@ -558,6 +563,7 @@ function plannedExecutionPrompt(
     workItem: safeWorkItem(repository, claim.workItem),
     role: role(policy.policy.roles.executor.selectors),
     approvedPlan: plan,
+    workflowContext: handlers.workflowContext,
     continuationContext: continuation?.inputGateId === undefined
       ? undefined
       : directPrompt(repository, claim, continuation),
@@ -938,6 +944,7 @@ async function executeDeliberatePlanning(
           mode: "plan",
           role: role(policy.policy.planning.selectors),
           priorPlans: history,
+          workflowContext: handlers.workflowContext,
         }),
         started.profile,
         invocation,
@@ -1037,6 +1044,7 @@ async function executeDeliberatePlanning(
         workItem: safeWorkItem(repository, claim.workItem),
         role: role(synthesizerSelectors),
         candidates: candidateInputs,
+        workflowContext: handlers.workflowContext,
       }),
       started.profile,
       synthesisInvocation,
@@ -1102,7 +1110,7 @@ export async function executePlanningStages(
       prepare: handlers.prepare,
       startInvocation: handlers.startInvocation,
       execute: (profile, invocation) => handlers.execute(
-        directPrompt(repository, claim, continuation),
+        directPrompt(repository, claim, continuation, handlers.workflowContext),
         profile,
         invocation,
       ),
@@ -1140,7 +1148,7 @@ export async function executePlanningStages(
       startInvocation: handlers.startInvocation,
       execute: (profile, invocation) => handlers.execute(
         planReview.status === "skipped"
-          ? directPrompt(repository, claim, continuation)
+          ? directPrompt(repository, claim, continuation, handlers.workflowContext)
           : plannedExecutionPrompt(repository, claim, handlers, continuation),
         profile,
         invocation,
@@ -1177,6 +1185,7 @@ export async function executePlanningStages(
       mode: invocationMode,
       role: role(policy.policy.planning.selectors),
       priorPlans: history,
+      workflowContext: handlers.workflowContext,
     });
     const started = await handlers.startInvocation?.({
       stageKey: "plan",
@@ -1222,7 +1231,7 @@ export async function executePlanningStages(
       prepare: handlers.prepare,
       startInvocation: handlers.startInvocation,
       execute: (profile, invocation) => handlers.execute(
-        directPrompt(repository, claim, continuation),
+        directPrompt(repository, claim, continuation, handlers.workflowContext),
         profile,
         invocation,
       ),

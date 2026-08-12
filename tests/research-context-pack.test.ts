@@ -1,0 +1,239 @@
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { openDatabase } from "../src/db/database.js";
+import { AgentRepository } from "../src/db/repository.js";
+import {
+  loadResearchContext,
+  prepareResearchContext,
+} from "../src/research/context-pack.js";
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  while (cleanups.length > 0) cleanups.pop()?.();
+});
+
+function fixture(payload: Record<string, unknown> = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-research-context-"));
+  const database = openDatabase(join(directory, "agentos.sqlite"));
+  cleanups.push(() => {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const repository = new AgentRepository(database, { sensitiveValues: ["context-secret"] });
+  const item = repository.ingest({
+    source: "test",
+    source_event_id: crypto.randomUUID(),
+    title: "Research durable agents",
+    workflow: "research",
+    payload: { prompt: "Compare the supplied evidence.", ...payload },
+    classification: "internal",
+  });
+  repository.transition(item.id, "ready");
+  const claim = repository.claimNext();
+  if (!claim) throw new Error("Expected a Research claim");
+  const runDirectory = join(directory, "runs", claim.run.id);
+  mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
+  mkdirSync(join(runDirectory, "home"), { mode: 0o700 });
+  return { repository, item: claim.workItem, runDirectory };
+}
+
+function sha256(content: Buffer | string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function rewriteJson(path: string, change: (value: Record<string, unknown>) => void): void {
+  const value = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  change(value);
+  chmodSync(path, 0o600);
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+  chmodSync(path, 0o400);
+}
+
+describe("Research context snapshot", () => {
+  it("writes deterministic redacted immutable bytes and hashed descriptors", () => {
+    const { repository, item, runDirectory } = fixture({
+      project_files: [
+        { path: "src/zeta.ts", content: "export const token = 'context-secret';\n" },
+        { path: "README.md", content: "# Durable agents\n" },
+      ],
+      sources: [
+        { url: "https://example.com/paper", title: "Example paper", excerpt: "Bearer context-secret" },
+      ],
+    });
+    item.payload = {
+      prompt: "Compare the supplied evidence.",
+      project_files: [
+        { path: "src/zeta.ts", content: "export const token = 'context-secret';\n" },
+        { path: "README.md", content: "# Durable agents\n" },
+      ],
+      sources: [
+        { url: "https://example.com/paper", title: "Example paper", excerpt: "Bearer context-secret" },
+      ],
+    };
+
+    const pack = prepareResearchContext(item, runDirectory, repository);
+
+    expect(pack.prompt).toBe(`# Research workflow context
+Use the verified snapshot below as supplied project and seed-source context.
+Public web access is read-only: retrieve only HTTP(S) resources; do not publish, authenticate to third-party accounts, or mutate external state.
+
+## Project file: README.md
+# Durable agents
+
+
+## Project file: src/zeta.ts
+export const token = '[REDACTED]';
+
+
+## Seed source: Example paper
+URL: https://example.com/paper
+Excerpt:
+Bearer [REDACTED]`);
+    expect(pack.totalBytes).toBe(Buffer.byteLength(pack.prompt, "utf8"));
+    expect(pack.projectFiles.map(({ path }) => path)).toEqual(["README.md", "src/zeta.ts"]);
+    expect(pack.seedSources.map(({ url }) => url)).toEqual(["https://example.com/paper"]);
+    expect(Object.isFrozen(pack)).toBe(true);
+    expect(Object.isFrozen(pack.projectFiles)).toBe(true);
+    expect(Object.isFrozen(pack.projectFiles[0])).toBe(true);
+
+    for (const descriptor of pack.projectFiles) {
+      const path = join(runDirectory, ...descriptor.runPath.split("/"));
+      const bytes = readFileSync(path);
+      expect(statSync(path).mode & 0o777).toBe(0o400);
+      expect(descriptor.bytes).toBe(bytes.byteLength);
+      expect(descriptor.sha256).toBe(sha256(bytes));
+    }
+    const source = pack.seedSources[0]!;
+    const excerptPath = join(runDirectory, ...source.excerptRunPath!.split("/"));
+    expect(statSync(excerptPath).mode & 0o777).toBe(0o400);
+    expect(source.excerptSha256).toBe(sha256(readFileSync(excerptPath)));
+    expect(statSync(pack.manifestPath).mode & 0o777).toBe(0o400);
+    expect(pack.manifestSha256).toBe(sha256(readFileSync(pack.manifestPath)));
+    expect(readFileSync(join(runDirectory, "research-context", "project-files", "src", "zeta.ts"), "utf8"))
+      .not.toContain("context-secret");
+    expect(readFileSync(excerptPath, "utf8")).toBe("Bearer [REDACTED]");
+  });
+
+  it.each([
+    ["rejects absolute project paths", { project_files: [{ path: "/etc/passwd", content: "x" }] }, "relative POSIX"],
+    ["rejects traversing project paths", { project_files: [{ path: "src/../secret", content: "x" }] }, "traversal"],
+    ["rejects Windows project paths", { project_files: [{ path: "C:\\secret", content: "x" }] }, "relative POSIX"],
+    ["rejects duplicate project paths", { project_files: [{ path: "a", content: "x" }, { path: "a", content: "y" }] }, "duplicate project path"],
+    ["rejects file-directory path collisions before writing", { project_files: [{ path: "a", content: "x" }, { path: "a-b", content: "y" }, { path: "a/b", content: "z" }] }, "colliding project paths"],
+    ["rejects duplicate canonical URLs", { sources: [{ url: "https://EXAMPLE.com", title: "A" }, { url: "https://example.com/", title: "B" }] }, "duplicate source URL"],
+    ["rejects non-HTTP URLs", { sources: [{ url: "file:///etc/passwd", title: "A" }] }, "HTTP(S)"],
+    ["rejects credentials in URLs", { sources: [{ url: "https://user:password@example.com", title: "A" }] }, "credentials"],
+    ["rejects oversized project files", { project_files: [{ path: "large.txt", content: "x".repeat(20_001) }] }, "20000 bytes"],
+    ["rejects oversized excerpts", { sources: [{ url: "https://example.com", title: "A", excerpt: "x".repeat(20_001) }] }, "20000 bytes"],
+    ["rejects too many project files", { project_files: Array.from({ length: 51 }, (_, index) => ({ path: `f-${index}`, content: "x" })) }, "at most 50"],
+    ["rejects too many sources", { sources: Array.from({ length: 51 }, (_, index) => ({ url: `https://example.com/${index}`, title: `S${index}` })) }, "at most 50"],
+    ["rejects total context over 120000 bytes", { project_files: Array.from({ length: 6 }, (_, index) => ({ path: `f-${index}`, content: "x".repeat(20_000) })) }, "120000 bytes"],
+  ])("%s", (_name, payload, message) => {
+    const { repository, item, runDirectory } = fixture(payload);
+    expect(() => prepareResearchContext(item, runDirectory, repository)).toThrow(message);
+  });
+
+  it("reloads immutable snapshot bytes after the intake object mutates", () => {
+    const { repository, item, runDirectory } = fixture({
+      project_files: [{ path: "notes.md", content: "original" }],
+      sources: [{ url: "https://example.com/one", title: "One", excerpt: "first" }],
+    });
+    const prepared = prepareResearchContext(item, runDirectory, repository);
+    item.payload = {
+      project_files: [{ path: "notes.md", content: "mutated" }],
+      sources: [{ url: "https://example.com/two", title: "Two", excerpt: "second" }],
+    };
+
+    const loaded = loadResearchContext(item, runDirectory);
+
+    expect(loaded.prompt).toBe(prepared.prompt);
+    expect(loaded.manifestSha256).toBe(prepared.manifestSha256);
+    expect(loaded.projectFiles[0]?.sha256).toBe(prepared.projectFiles[0]?.sha256);
+  });
+
+  it.each(["missing", "corrupt", "extra", "permissions", "symlink", "escape"] as const)(
+    "rejects %s snapshot state",
+    (alteration) => {
+      const { repository, item, runDirectory } = fixture({
+        project_files: [{ path: "notes.md", content: "original" }],
+      });
+      const pack = prepareResearchContext(item, runDirectory, repository);
+      const filePath = join(runDirectory, ...pack.projectFiles[0]!.runPath.split("/"));
+      if (alteration === "missing") unlinkSync(filePath);
+      if (alteration === "corrupt") {
+        chmodSync(filePath, 0o600);
+        writeFileSync(filePath, "changed");
+        chmodSync(filePath, 0o400);
+      }
+      if (alteration === "extra") {
+        writeFileSync(join(runDirectory, "research-context", "extra.txt"), "extra", { mode: 0o400 });
+      }
+      if (alteration === "permissions") chmodSync(filePath, 0o600);
+      if (alteration === "symlink") {
+        unlinkSync(filePath);
+        const outside = join(runDirectory, "outside.txt");
+        writeFileSync(outside, "original", { mode: 0o400 });
+        symlinkSync(outside, filePath);
+      }
+      if (alteration === "escape") {
+        rewriteJson(pack.manifestPath, (manifest) => {
+          const files = manifest.project_files as Array<Record<string, unknown>>;
+          files[0]!.run_path = "../outside.txt";
+        });
+      }
+
+      expect(() => loadResearchContext(item, runDirectory)).toThrow();
+    },
+  );
+
+  it("rejects a symlinked manifest", () => {
+    const { repository, item, runDirectory } = fixture();
+    const pack = prepareResearchContext(item, runDirectory, repository);
+    const outside = join(runDirectory, "outside-manifest.json");
+    writeFileSync(outside, readFileSync(pack.manifestPath), { mode: 0o400 });
+    unlinkSync(pack.manifestPath);
+    symlinkSync(outside, pack.manifestPath);
+
+    expect(() => loadResearchContext(item, runDirectory)).toThrow("symlink");
+  });
+
+  it("asserts the active lease immediately before every file write and writes the manifest last", () => {
+    const { repository, item, runDirectory } = fixture({
+      project_files: [{ path: "a", content: "a" }, { path: "b", content: "b" }],
+      sources: [{ url: "https://example.com", title: "Source", excerpt: "excerpt" }],
+    });
+    const original = repository.assertRunAttemptActive.bind(repository);
+    const assertion = vi.spyOn(repository, "assertRunAttemptActive");
+    let assertions = 0;
+    assertion.mockImplementation((...arguments_) => {
+      assertions += 1;
+      if (assertions === 4) throw new Error("Run attempt is no longer active");
+      return original(...arguments_);
+    });
+
+    expect(() => prepareResearchContext(item, runDirectory, repository)).toThrow(
+      "Run attempt is no longer active",
+    );
+    expect(assertion).toHaveBeenCalledTimes(4);
+    expect(readFileSync(join(runDirectory, "research-context", "project-files", "a"), "utf8")).toBe("a");
+    expect(() => statSync(join(runDirectory, "research-context", "project-files", "b"))).toThrow();
+    expect(() => statSync(join(runDirectory, "research-context-manifest.json"))).toThrow();
+  });
+});

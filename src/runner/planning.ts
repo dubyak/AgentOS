@@ -28,6 +28,7 @@ export interface PlanningPromptInput {
   readonly mode: PlanningMode;
   readonly role: string;
   readonly priorPlans?: readonly PriorPlan[];
+  readonly workflowContext?: string;
   readonly sensitiveValues?: readonly string[];
 }
 
@@ -36,6 +37,7 @@ export interface ExecutionPromptInput {
   readonly role: string;
   readonly approvedPlan: string;
   readonly continuationContext?: string;
+  readonly workflowContext?: string;
   readonly sensitiveValues?: readonly string[];
 }
 
@@ -48,6 +50,7 @@ export interface SynthesisPromptInput {
   readonly workItem: WorkItem;
   readonly role: string;
   readonly candidates: readonly SynthesisCandidate[];
+  readonly workflowContext?: string;
   readonly sensitiveValues?: readonly string[];
 }
 
@@ -59,8 +62,16 @@ function originalInstructions(workItem: WorkItem): string {
       const candidate = payload[key];
       if (typeof candidate === "string") return candidate;
     }
+    if (workItem.workflow === "research") {
+      const { project_files: _projectFiles, sources: _sources, ...remaining } = payload;
+      return JSON.stringify(remaining);
+    }
   }
   return JSON.stringify(payload);
+}
+
+function workflowContextLines(workflowContext: string | undefined): string[] {
+  return workflowContext === undefined ? [] : ["## Workflow context", workflowContext];
 }
 
 function workItemLines(workItem: WorkItem): string[] {
@@ -114,6 +125,7 @@ export function buildPlanningPrompt(input: PlanningPromptInput): string {
     redactedInput.role,
     "## Mode",
     redactedInput.mode,
+    ...workflowContextLines(redactedInput.workflowContext),
     "## Prior plan history",
   ];
   const priorPlans = (redactedInput.priorPlans ?? []).toSorted((left, right) => left.round - right.round);
@@ -158,6 +170,7 @@ export function buildSynthesisPrompt(input: SynthesisPromptInput): string {
     ...workItemLines(redactedInput.workItem),
     "## Synthesis role",
     redactedInput.role,
+    ...workflowContextLines(redactedInput.workflowContext),
     "## Verified candidate plans",
   ];
   for (const candidate of redactedInput.candidates) {
@@ -181,6 +194,7 @@ export function buildExecutionPrompt(input: ExecutionPromptInput): string {
     redactedInput.role,
     "## Approved plan",
     redactedInput.approvedPlan,
+    ...workflowContextLines(redactedInput.workflowContext),
     "## Current objective",
     "Execute the approved plan and return the requested deliverable.",
     "## Required result envelope",

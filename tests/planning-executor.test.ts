@@ -119,6 +119,7 @@ describe("executePlanningStages", () => {
     let synthesisPrompt = "";
 
     const outcome = await executePlanningStages(repository, claim, handlers(runDirectory, {
+      workflowContext: "# Verified Research context\n\nimmutable snapshot bytes",
       preselectProfiles: async (spec) => {
         events.push(`preselect:${spec.role}`);
         return spec.role === "planner" ? [codex, claude] : [synthesizer];
@@ -163,7 +164,10 @@ describe("executePlanningStages", () => {
     expect(outcome).toEqual({ kind: "waiting_for_plan_review" });
     expect(events.slice(0, 2)).toEqual(["preselect:planner", "preselect:synthesizer"]);
     expect(plannerPrompts).toHaveLength(2);
+    expect(plannerPrompts[0]).toContain("# Verified Research context\n\nimmutable snapshot bytes");
+    expect(plannerPrompts[1]).toContain("# Verified Research context\n\nimmutable snapshot bytes");
     expect(plannerPrompts[1]).not.toContain("# Candidate one");
+    expect(synthesisPrompt).toContain("# Verified Research context\n\nimmutable snapshot bytes");
     expect(synthesisPrompt).toContain("### Planner 1 — codex_local (openai)\n# Candidate one");
     expect(synthesisPrompt).toContain("### Planner 2 — claude_local (anthropic)\n# Candidate two");
     expect(repository.listAgentInvocations(item.id, claim.run.id).map((invocation) => ({
@@ -1095,6 +1099,7 @@ describe("executePlanningStages", () => {
     const continued = repository.claimPlanContinuation()!;
     let executionPrompt = "";
     const outcome = await executePlanningStages(repository, continued, handlers(runDirectory, {
+      workflowContext: "# Verified Research context\n\nimmutable snapshot bytes",
       prepare: () => { throw new Error("passed prepare must not repeat"); },
       plan: async () => { throw new Error("passed planner must not repeat"); },
       execute: async (prompt) => {
@@ -1108,8 +1113,53 @@ describe("executePlanningStages", () => {
       result: { status: "completed", output: "planned result" },
     });
     expect(executionPrompt).toContain(`## Approved plan\n${approvedPlan}`);
+    expect(executionPrompt).toContain("# Verified Research context\n\nimmutable snapshot bytes");
     expect(repository.listRunStages(claim.run.id).find(({ stageKey }) => stageKey === "execute"))
       .toMatchObject({ status: "running", attemptCount: 1 });
+  });
+
+  it("includes the verified workflow context exactly once after execution input continuation", async () => {
+    const { repository, claim, runDirectory } = createClaim("plan");
+    const review = await parkPlan(repository, claim, runDirectory);
+    repository.approvePlanReview(review.id, review.payloadHash, "reviewer");
+    const approved = repository.claimPlanContinuation()!;
+    const workflowContext = "# Verified Research context\n\nimmutable snapshot bytes";
+    const waiting = await executePlanningStages(repository, approved, handlers(runDirectory, {
+      workflowContext,
+      execute: async () => ({
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required.",
+        suggestedAssumptions: [],
+      }),
+    }));
+    if (waiting.kind !== "result" || waiting.result.status !== "needs_input") {
+      throw new Error("Expected an execution input request");
+    }
+    const paused = repository.pauseRunForInput(
+      approved.run.id,
+      approved.run.attemptToken,
+      {
+        questions: waiting.result.questions,
+        reason: waiting.result.reason,
+        suggestedAssumptions: waiting.result.suggestedAssumptions,
+      },
+    );
+    if (paused.kind !== "waiting") throw new Error("Expected a waiting input gate");
+    repository.respondToInputGate(paused.gate.id, paused.gate.requestHash, "all projects");
+    const continued = repository.claimInputContinuation()!;
+    let continuationPrompt = "";
+
+    await executePlanningStages(repository, continued, handlers(runDirectory, {
+      workflowContext,
+      execute: async (prompt) => {
+        continuationPrompt = prompt;
+        return completed("continued result");
+      },
+    }), { inputGateId: paused.gate.id });
+
+    expect(continuationPrompt.match(/# Verified Research context/g)).toHaveLength(1);
+    expect(continuationPrompt).toContain("Response: all projects");
   });
 
   it("includes immutable round-one plan and revision notes in round two", async () => {

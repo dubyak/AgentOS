@@ -3,6 +3,7 @@ import {
   chmodSync,
   closeSync,
   constants,
+  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -55,6 +56,11 @@ import {
   type CompletedArticleWorkflow,
   type PreparedArticleWorkflow,
 } from "../workflows/article-workflow.js";
+import {
+  loadResearchContext,
+  prepareResearchContext,
+  type ResearchContextPack,
+} from "../research/context-pack.js";
 
 export interface WorkerOptions {
   adapters?: readonly AgentAdapter[];
@@ -874,6 +880,7 @@ export class Worker {
     let result: AgentResult | undefined;
     let waitingForPlanReview = false;
     let prepared: PreparedArticleWorkflow | undefined;
+    let researchContext: ResearchContextPack | undefined;
     let articleResult: CompletedArticleWorkflow | undefined;
     let preparationInput: FinishRunInput | undefined;
     let recoveredInvocation = options.recoveredInvocation;
@@ -1059,6 +1066,19 @@ export class Worker {
               };
             };
             if (versionedPolicyWorkflow) {
+              const refreshResearchContext = (snapshotRequired = false): void => {
+                const manifestPath = join(runDirectory, "research-context-manifest.json");
+                researchContext = snapshotRequired || existsSync(manifestPath)
+                  ? loadResearchContext(claim.workItem, runDirectory)
+                  : prepareResearchContext(claim.workItem, runDirectory, this.repository);
+              };
+              if (
+                claim.workItem.workflow === "research"
+                && this.repository.listRunStages(claim.run.id)
+                  .find(({ stageKey }) => stageKey === "prepare")?.status === "passed"
+              ) {
+                refreshResearchContext(true);
+              }
               const preselectProfiles = async (spec: {
                 readonly role: "planner" | "synthesizer";
                 readonly requiredCapabilities: readonly string[];
@@ -1115,7 +1135,12 @@ export class Worker {
               };
               const outcome = await executePlanningStages(this.repository, claim, {
                 runDirectory,
-                prepare: () => {},
+                prepare: claim.workItem.workflow === "research"
+                  ? () => refreshResearchContext()
+                  : () => {},
+                get workflowContext() {
+                  return researchContext?.prompt;
+                },
                 preselectProfiles,
                 startInvocation: startRecordedInvocation,
                 plan: startProfileAdapter,

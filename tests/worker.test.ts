@@ -8,6 +8,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1334,6 +1335,63 @@ describe("Worker", () => {
     });
     expect(adapter.prompts).toEqual([]);
     expect(await worker.tick()).toBe(false);
+  });
+
+  it("does not start a Research provider when context preparation blocks", async () => {
+    const { repo, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Research unsafe context",
+      workflow: "research",
+      payload: {
+        prompt: "Research the supplied context.",
+        project_files: [{ path: "../outside.txt", content: "must not be read" }],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([
+      completedPlanningResult("# Must not run"),
+    ]);
+
+    await expect(new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick())
+      .resolves.toBe(true);
+
+    expect(adapter.prompts).toEqual([]);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listRuns(item.id)[0]?.errorSummary).toContain("traversal");
+    expect(repo.listAgentInvocations(item.id)).toEqual([]);
+  });
+
+  it("does not reconstruct a missing Research snapshot after the prepare stage passed", async () => {
+    const { repo, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Research restart context",
+      workflow: "research",
+      payload: { prompt: "Research without optional seed context." },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([
+      completedPlanningResult("# Candidate"),
+      completedPlanningResult("# Synthesis"),
+      { status: "completed", artifacts: [], output: "must not execute", exitCode: 0 },
+    ]);
+    const worker = () => new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+    await worker().tick();
+    const review = repo.listReviews(item.id)[0]!;
+    const run = repo.listRuns(item.id)[0]!;
+    unlinkSync(join(directory, "runs", run.id, "research-context-manifest.json"));
+    repo.approvePlanReview(review.id, review.payloadHash, "reviewer");
+
+    await worker().tick();
+
+    expect(adapter.prompts).toHaveLength(2);
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listRuns(item.id)[0]?.errorSummary).toContain("manifest");
   });
 
   it.each(["research", "general"] as const)(

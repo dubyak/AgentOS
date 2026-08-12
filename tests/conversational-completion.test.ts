@@ -39,6 +39,7 @@ describe("conversational completion acceptance", () => {
         source_event_id: "research-conversational-completion",
         title: "Compare agent harnesses",
         workflow: "research",
+        mode: "direct",
         payload: { instructions: "Compare this harness with other agent orchestration systems." },
         requested_engine: "fake",
         classification: "internal",
@@ -133,7 +134,12 @@ describe("conversational completion acceptance", () => {
       });
       expect(completedRun.attemptToken).not.toBe(waitingToken);
       expect(repository.listRunStages(completedRun.id)).toEqual([
+        expect.objectContaining({ stageKey: "prepare", kind: "deterministic", status: "passed" }),
+        expect.objectContaining({ stageKey: "plan", kind: "agent", status: "skipped" }),
+        expect.objectContaining({ stageKey: "synthesis", kind: "agent", status: "skipped" }),
+        expect.objectContaining({ stageKey: "plan_review", kind: "human_gate", status: "skipped" }),
         expect.objectContaining({ stageKey: "execute", kind: "agent", status: "passed" }),
+        expect.objectContaining({ stageKey: "review", kind: "human_gate", status: "waiting_for_human" }),
       ]);
       expect(adapter.prompts).toHaveLength(2);
       expect(adapter.prompts[1]).toContain(
@@ -200,6 +206,8 @@ describe("conversational completion acceptance", () => {
         "run.claimed",
         "stage.transitioned",
         "stage.transitioned",
+        "stage.transitioned",
+        "stage.transitioned",
         "gate.requested",
         "work.transitioned",
         "gate.responded",
@@ -207,9 +215,11 @@ describe("conversational completion acceptance", () => {
         "run.continued",
         "stage.transitioned",
         "stage.transitioned",
+        "stage.transitioned",
         "run.finished",
         "review.requested",
         "artifact.created",
+        "stage.transitioned",
         "review.approved",
         "work.transitioned",
       ]);

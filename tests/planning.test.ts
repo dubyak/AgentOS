@@ -180,6 +180,37 @@ For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"
 For failure: {"status":"failed","error":"<error>","retryable":false}`);
   });
 
+  it("adds one identical verified workflow context to planning, synthesis, and execution", () => {
+    const workflowContext = "# Verified Research context\n\nimmutable snapshot bytes";
+    const planning = buildPlanningPrompt({
+      workItem: workItem(),
+      mode: "plan",
+      role: "planner",
+      workflowContext,
+    });
+    const synthesis = buildSynthesisPrompt({
+      workItem: workItem(),
+      role: "synthesizer",
+      candidates: [{ label: "Candidate", plan: "candidate-only bytes" }],
+      workflowContext,
+    });
+    const execution = buildExecutionPrompt({
+      workItem: workItem(),
+      role: "executor",
+      approvedPlan: "approved-only bytes",
+      continuationContext: "answered gate",
+      workflowContext,
+    });
+
+    for (const prompt of [planning, synthesis, execution]) {
+      expect(prompt.match(/# Verified Research context/g)).toHaveLength(1);
+      expect(prompt).toContain(`## Workflow context\n${workflowContext}`);
+    }
+    expect(planning).not.toContain("candidate-only bytes");
+    expect(planning).not.toContain("approved-only bytes");
+    expect(synthesis).not.toContain("approved-only bytes");
+  });
+
   it("enforces the 160000-byte UTF-8 context limit", () => {
     expect(() => buildPlanningPrompt({
       workItem: workItem("🧪".repeat(40_000)),
