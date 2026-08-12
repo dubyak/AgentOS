@@ -25,7 +25,11 @@ import {
   ProfileSelectionError,
 } from "../src/runner/profile-registry.js";
 import { Worker } from "../src/runner/worker.js";
-import { GENERAL_WORKFLOW_V2, GENERAL_WORKFLOW_V3 } from "../src/workflows/definition.js";
+import {
+  GENERAL_WORKFLOW_V2,
+  GENERAL_WORKFLOW_V3,
+  RESEARCH_WORKFLOW_V1,
+} from "../src/workflows/definition.js";
 
 const processFixture = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-agent.mjs");
 
@@ -326,6 +330,68 @@ describe("provider-neutral orchestration acceptance", () => {
         reducedDeliberation: false,
       });
       expect(repository.getRunWorkflowDefinition(claim!.run.id)).toEqual(GENERAL_WORKFLOW_V3);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("freezes ordinary Research intake on the deliberate public-web workflow", () => {
+    const database = openDatabase(":memory:");
+    try {
+      const repository = new AgentRepository(database);
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "research-definition-selection",
+        title: "Research with public web reading",
+        workflow: "research",
+        classification: "internal",
+        payload: { prompt: "Research the requested topic." },
+      });
+      repository.transition(item.id, "ready");
+
+      const claim = repository.claimNext();
+      const availability = {
+        fake: { status: "ready" as const },
+        codex_local: { status: "ready" as const },
+        claude_local: { status: "ready" as const },
+        cursor_fixture: { status: "ready" as const },
+        openrouter_fixture: { status: "ready" as const },
+      };
+      const planners = defaultProfileRegistry.resolveDiverse({
+        role: "planner",
+        requiredCapabilities: ["planning"],
+        classification: "internal",
+      }, availability, 2);
+      const synthesizer = defaultProfileRegistry.resolve({
+        role: "synthesizer",
+        requiredCapabilities: ["synthesis"],
+        classification: "internal",
+      }, availability);
+      const executor = defaultProfileRegistry.resolve({
+        role: "executor",
+        requiredCapabilities: ["research", "public_web_read"],
+        classification: "internal",
+      }, availability);
+
+      expect(claim?.run).toMatchObject({
+        workflowId: "research",
+        workflowVersion: "1.0.0",
+        selectedMode: "workflow_default",
+        resolvedMode: "deliberate",
+        reducedDeliberation: false,
+      });
+      expect(repository.getRunWorkflowDefinition(claim!.run.id)).toEqual(RESEARCH_WORKFLOW_V1);
+      expect(repository.listRunStages(claim!.run.id).map(({ stageKey }) => stageKey)).toEqual([
+        "prepare",
+        "plan",
+        "synthesis",
+        "plan_review",
+        "execute",
+        "review",
+      ]);
+      expect(planners.map(({ profile }) => profile.providerFamily)).toEqual(["openai", "anthropic"]);
+      expect(synthesizer.profile.id).toBe("codex_local");
+      expect(executor.profile.id).toBe("codex_local");
     } finally {
       database.close();
     }

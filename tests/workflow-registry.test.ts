@@ -7,6 +7,7 @@ import {
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
   GENERAL_WORKFLOW_V3,
+  RESEARCH_WORKFLOW_V1,
 } from "../src/workflows/definition.js";
 import {
   defaultWorkflowDefinition,
@@ -18,6 +19,7 @@ describe("workflow registry", () => {
   it("keeps the current general default while registering the policy workflows", () => {
     expect(defaultWorkflowDefinition("general")).toBe(GENERAL_WORKFLOW_V1_1);
     expect(defaultWorkflowDefinition("coding")).toBe(CODING_WORKFLOW_V1);
+    expect(defaultWorkflowDefinition("research")).toBe(RESEARCH_WORKFLOW_V1);
   });
 
   it("returns exact built-in general definitions by version", () => {
@@ -27,11 +29,13 @@ describe("workflow registry", () => {
     expect(workflowDefinition("general", "3.0.0")).toBe(GENERAL_WORKFLOW_V3);
     expect(workflowDefinition("coding", "1.0.0")).toBe(CODING_WORKFLOW_V1);
     expect(workflowDefinition("coding", "2.0.0")).toBe(CODING_WORKFLOW_V2);
+    expect(workflowDefinition("research", "1.0.0")).toBe(RESEARCH_WORKFLOW_V1);
   });
 
   it("selects the supported fallback and strict deliberate definitions through ordinary intake modes", () => {
     expect(workflowDefinitionForMode("general", "deliberate")).toBe(GENERAL_WORKFLOW_V3);
     expect(workflowDefinitionForMode("coding", "deliberate")).toBe(CODING_WORKFLOW_V2);
+    expect(workflowDefinitionForMode("research", "workflow_default")).toBe(RESEARCH_WORKFLOW_V1);
   });
 
   it("does not resolve unsupported workflow IDs or versions", () => {

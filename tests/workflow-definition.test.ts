@@ -6,6 +6,7 @@ import {
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
   GENERAL_WORKFLOW_V3,
+  RESEARCH_WORKFLOW_V1,
   parseWorkflowDefinition,
 } from "../src/workflows/definition.js";
 
@@ -114,6 +115,37 @@ describe("workflow definitions", () => {
     }
     expect(GENERAL_WORKFLOW_V3.policy?.fallback.insufficientPlanners).toBe("single_planner");
     expect(CODING_WORKFLOW_V2.policy?.fallback.insufficientPlanners).toBe("block");
+  });
+
+  it("defines an immutable deliberate Research workflow with both public-web executor capabilities", () => {
+    expect(RESEARCH_WORKFLOW_V1).toMatchObject({
+      id: "research",
+      version: "1.0.0",
+      stages: [
+        { key: "prepare" },
+        { key: "plan" },
+        { key: "synthesis" },
+        { key: "plan_review" },
+        { key: "execute" },
+        { key: "review" },
+      ],
+      policy: {
+        defaultMode: "deliberate",
+        planning: {
+          count: 2,
+          diversityGroup: "provider_family",
+          selectors: [{ capability: "planning" }],
+        },
+        roles: {
+          synthesizer: { selectors: [{ capability: "synthesis" }] },
+          executor: { selectors: [{ capability: "research" }, { capability: "public_web_read" }] },
+        },
+        gates: { plan: "required", output: "required" },
+        fallback: { insufficientPlanners: "single_planner" },
+      },
+    });
+    expect(Object.isFrozen(RESEARCH_WORKFLOW_V1)).toBe(true);
+    expect(Object.isFrozen(RESEARCH_WORKFLOW_V1.policy)).toBe(true);
   });
 
   it("rejects policy unknown keys, missing selectors, invalid limits, and plan gates without plan stages", () => {

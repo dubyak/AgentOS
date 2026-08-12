@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseAgentProfile } from "../src/runner/profile.js";
+import { AGENT_PROFILES, parseAgentProfile } from "../src/runner/profile.js";
 import {
   ProfileRegistry,
   ProfileSelectionError,
@@ -82,6 +82,30 @@ describe("profile registry", () => {
     expect(() => defaultProfileRegistry.resolve({ role: "executor", requiredCapabilities: ["testing"], classification: "internal" }, fixtureOnly)).toThrow(
       new ProfileSelectionError("no_matching_profile", "No ready production profile matches the selection request"),
     );
+  });
+
+  it("declares Research capabilities without making Cursor compatible with public-web execution", () => {
+    const capabilitiesByProfile = Object.fromEntries(AGENT_PROFILES.map((profile) => [
+      profile.id,
+      profile.capabilities,
+    ]));
+
+    for (const profileId of ["fake", "codex_local", "claude_local", "openrouter_fixture"]) {
+      expect(capabilitiesByProfile[profileId]).toEqual(expect.arrayContaining([
+        "research",
+        "public_web_read",
+      ]));
+    }
+    expect(capabilitiesByProfile.cursor_fixture).not.toContain("public_web_read");
+    expect(() => defaultProfileRegistry.resolve({
+      role: "executor",
+      requiredCapabilities: ["research", "public_web_read"],
+      classification: "internal",
+      requestedEngine: "cursor_fixture",
+    }, ready)).toThrow(new ProfileSelectionError(
+      "requested_engine_incompatible",
+      "Requested profile cursor_fixture does not match the selection request",
+    ));
   });
 
   it("uses registration order deterministically after filtering", () => {

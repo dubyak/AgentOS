@@ -277,7 +277,7 @@ describe("Worker", () => {
     });
     const item = repo.ingest({
       source: "test", source_event_id: crypto.randomUUID(), title: "Strict preference",
-      workflow: "research", classification: "internal",
+      workflow: "general", classification: "internal", mode: "direct",
       requested_engine: "codex", payload: {},
     });
     repo.transition(item.id, "ready");
@@ -476,12 +476,28 @@ describe("Worker", () => {
   });
 
   it("records an unversioned provider attempt through a synthetic execution stage", async () => {
-    const repo = createRepository();
+    const { repo, database } = createStore();
     const item = repo.ingest({
       source: "test", source_event_id: crypto.randomUUID(), title: "Research",
       workflow: "research", payload: { prompt: "Research" }, requested_engine: "fake",
     });
     repo.transition(item.id, "ready");
+    const claimNext = repo.claimNext.bind(repo);
+    repo.claimNext = (options) => {
+      const claim = claimNext(options);
+      if (claim === undefined) return undefined;
+      database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(claim.run.id);
+      database.prepare(`
+        UPDATE runs
+        SET workflow_id = NULL, workflow_version = NULL, selected_mode = NULL, resolved_mode = NULL,
+            policy_snapshot_json = NULL, policy_snapshot_hash = NULL, yolo = 0, reduced_deliberation = 0
+        WHERE id = ?
+      `).run(claim.run.id);
+      return {
+        workItem: repo.getWorkItem(claim.workItem.id)!,
+        run: repo.listRuns(claim.workItem.id)[0]!,
+      };
+    };
 
     await new Worker(repo, {
       adapters: [new StubAdapter([{ status: "completed", output: "researched", artifacts: [] }])],
@@ -527,7 +543,7 @@ describe("Worker", () => {
   });
 
   it("recovers a completed planner checkpoint without relaunching", async () => {
-    const { repo, directory } = createStore();
+    const { repo, database, directory } = createStore();
     const item = enqueueMode(repo, "plan");
     const claimedAt = new Date("2026-08-11T12:00:00.000Z");
     const claim = repo.claimNext({ engine: "fake", leaseMs: 1, now: claimedAt })!;
@@ -1333,21 +1349,22 @@ describe("Worker", () => {
         requested_engine: "fake",
       });
       repo.transition(item.id, "ready");
-      if (workflow === "general") {
-        const claimNext = repo.claimNext.bind(repo);
-        repo.claimNext = (options) => {
-          const claim = claimNext(options);
-          if (claim === undefined) return undefined;
-          database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(claim.run.id);
-          database.prepare(
-            "UPDATE runs SET workflow_id = NULL, workflow_version = NULL WHERE id = ?",
-          ).run(claim.run.id);
-          return {
-            workItem: repo.getWorkItem(claim.workItem.id)!,
-            run: repo.listRuns(claim.workItem.id)[0]!,
-          };
+      const claimNext = repo.claimNext.bind(repo);
+      repo.claimNext = (options) => {
+        const claim = claimNext(options);
+        if (claim === undefined) return undefined;
+        database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(claim.run.id);
+        database.prepare(`
+          UPDATE runs
+          SET workflow_id = NULL, workflow_version = NULL, selected_mode = NULL, resolved_mode = NULL,
+              policy_snapshot_json = NULL, policy_snapshot_hash = NULL, yolo = 0, reduced_deliberation = 0
+          WHERE id = ?
+        `).run(claim.run.id);
+        return {
+          workItem: repo.getWorkItem(claim.workItem.id)!,
+          run: repo.listRuns(claim.workItem.id)[0]!,
         };
-      }
+      };
       const adapter = new RecordingFakeAdapter([
         {
           status: "needs_input",
@@ -1549,7 +1566,7 @@ describe("Worker", () => {
   });
 
   it("recovers a stale claimed Research continuation in the same run with its response", async () => {
-    const { repo, directory } = createStore();
+    const { repo, database, directory } = createStore();
     const item = repo.ingest({
       source: "test",
       source_event_id: crypto.randomUUID(),
@@ -1560,6 +1577,22 @@ describe("Worker", () => {
       project: "AgentOS",
     });
     repo.transition(item.id, "ready");
+    const claimNext = repo.claimNext.bind(repo);
+    repo.claimNext = (options) => {
+      const claim = claimNext(options);
+      if (claim === undefined) return undefined;
+      database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(claim.run.id);
+      database.prepare(`
+        UPDATE runs
+        SET workflow_id = NULL, workflow_version = NULL, selected_mode = NULL, resolved_mode = NULL,
+            policy_snapshot_json = NULL, policy_snapshot_hash = NULL, yolo = 0, reduced_deliberation = 0
+        WHERE id = ?
+      `).run(claim.run.id);
+      return {
+        workItem: repo.getWorkItem(claim.workItem.id)!,
+        run: repo.listRuns(claim.workItem.id)[0]!,
+      };
+    };
     await new Worker(repo, {
       adapters: [new FakeAdapter([{
         status: "needs_input",

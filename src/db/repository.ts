@@ -1124,7 +1124,7 @@ export class AgentRepository {
       const startingNonHumanStage = stage.kind !== "human_gate" && status === "running";
       if (
         startingNonHumanStage
-        && (run.workflowId === "general" || run.workflowId === "coding")
+        && (run.workflowId === "general" || run.workflowId === "coding" || run.workflowId === "research")
       ) {
         const definition = this.getRunWorkflowDefinition(runId);
         const stageDefinition = definition.stages.find((candidate) => candidate.key === stageKey);
@@ -2207,7 +2207,7 @@ export class AgentRepository {
       `).get(run.workItemId) !== undefined;
       const protectedYoloReview = staged
         && run.yolo
-        && (run.workflowId === "general" || run.workflowId === "coding")
+        && (run.workflowId === "general" || run.workflowId === "coding" || run.workflowId === "research")
         && effectiveResult.state === "completed"
         && pendingProtectedReview;
       if (protectedYoloReview) {
@@ -2215,18 +2215,16 @@ export class AgentRepository {
       }
       const yoloSettlement = staged
         && run.yolo
-        && (run.workflowId === "general" || run.workflowId === "coding")
+        && (run.workflowId === "general" || run.workflowId === "coding" || run.workflowId === "research")
         && (effectiveResult.state === "completed" || protectedYoloReview);
       if (
         staged
-        && (run.workflowId === "general" || run.workflowId === "coding")
+        && (run.workflowId === "general" || run.workflowId === "coding" || run.workflowId === "research")
         && effectiveResult.state === "completed"
         && !yoloSettlement
       ) {
         throw new Error(
-          run.workflowId === "general"
-            ? "Staged general runs must complete through review approval"
-            : "Staged coding runs must complete through review approval",
+          `Staged ${run.workflowId} runs must complete through review approval`,
         );
       }
       if (
@@ -2607,7 +2605,7 @@ export class AgentRepository {
         const execute = stages.find((stage) => stage.stageKey === "execute");
         const review = stages.find((stage) => stage.stageKey === "review");
         if (
-          (definition.id !== "general" && definition.id !== "coding")
+          (definition.id !== "general" && definition.id !== "coding" && definition.id !== "research")
           || prepare?.stageKey !== "prepare"
           || prepare.status !== "passed"
           || execute?.stageKey !== "execute"

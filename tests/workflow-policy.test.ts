@@ -7,6 +7,7 @@ import {
   CODING_WORKFLOW_V1,
   GENERAL_WORKFLOW_V2,
   GENERAL_WORKFLOW_V3,
+  RESEARCH_WORKFLOW_V1,
   parseWorkflowDefinition,
 } from "../src/workflows/definition.js";
 import { resolveWorkflowPolicy, resolvedWorkflowPolicySchema } from "../src/workflows/policy.js";
@@ -37,6 +38,23 @@ describe("workflow policy resolution", () => {
       CODING_WORKFLOW_V2,
       { mode: "deliberate", yolo: false },
     ).snapshot).policy.fallback.insufficientPlanners).toBe("block");
+  });
+
+  it("resolves the Research default to deliberate with its public-web executor requirements", () => {
+    const resolved = resolveWorkflowPolicy(RESEARCH_WORKFLOW_V1, {
+      mode: "workflow_default",
+      yolo: false,
+    });
+
+    expect(resolved).toMatchObject({
+      selectedMode: "workflow_default",
+      resolvedMode: "deliberate",
+      reducedDeliberation: false,
+    });
+    expect(JSON.parse(resolved.snapshot).policy.roles.executor.selectors).toEqual([
+      { capability: "research" },
+      { capability: "public_web_read" },
+    ]);
   });
 
   it("resolves plan plus YOLO to direct", () => {

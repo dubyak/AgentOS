@@ -200,6 +200,14 @@ const deliberateCodingPolicy = {
   fallback: { insufficientPlanners: "block" },
 } as const;
 
+const deliberateResearchPolicy = {
+  ...deliberateGeneralPolicy,
+  roles: {
+    executor: { selectors: [{ capability: "research" }, { capability: "public_web_read" }] },
+    synthesizer: { selectors: [{ capability: "synthesis" }] },
+  },
+} as const;
+
 const policyStages = [
   { key: "prepare", kind: "deterministic", maxAttempts: 1 },
   { key: "plan", kind: "agent", maxAttempts: 1 },
@@ -247,4 +255,12 @@ export const CODING_WORKFLOW_V2 = parseWorkflowDefinition({
   stages: deliberateStages,
   completionGate: "review",
   policy: deliberateCodingPolicy,
+});
+
+export const RESEARCH_WORKFLOW_V1 = parseWorkflowDefinition({
+  id: "research",
+  version: "1.0.0",
+  stages: deliberateStages,
+  completionGate: "review",
+  policy: deliberateResearchPolicy,
 });

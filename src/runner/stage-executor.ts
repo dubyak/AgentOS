@@ -34,7 +34,7 @@ function validateGeneralStages(
   definition: WorkflowDefinition,
   stages: readonly RunStageRecord[],
 ): { prepare: RunStageRecord; execute: RunStageRecord; review: RunStageRecord } {
-  if (definition.id !== "general" && definition.id !== "coding") {
+  if (definition.id !== "general" && definition.id !== "coding" && definition.id !== "research") {
     throw new Error(`Unsupported staged workflow: ${definition.id}@${definition.version}`);
   }
   const exactStages = stages.length === definition.stages.length

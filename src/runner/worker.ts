@@ -657,7 +657,7 @@ export class Worker {
         if (
           (
             (
-              (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding")
+              (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding" || claimedRun.workflowId === "research")
               && claimedRun.workflowVersion !== undefined
             )
             || inputContinuation
@@ -687,7 +687,7 @@ export class Worker {
             const recoveredWorkItem = this.repository.getWorkItem(claimedRun.workItemId);
             if (
               recoveredWorkItem !== undefined
-              && (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding")
+              && (claimedRun.workflowId === "general" || claimedRun.workflowId === "coding" || claimedRun.workflowId === "research")
               && recoverPlanningCheckpoint(
                 this.repository,
                 { run: claimedRun, workItem: recoveredWorkItem },
@@ -935,7 +935,9 @@ export class Worker {
 
       if (!fenced && preparationInput === undefined) {
         const versionedStagedWorkflow = (
-          claim.workItem.workflow === "general" || claim.workItem.workflow === "coding"
+          claim.workItem.workflow === "general"
+            || claim.workItem.workflow === "coding"
+            || claim.workItem.workflow === "research"
         )
           && claim.run.workflowId === claim.workItem.workflow
           && claim.run.workflowVersion !== undefined;

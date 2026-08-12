@@ -226,10 +226,21 @@ function claimStaleArticleContinuation(repository: AgentRepository, sourceEventI
   return { item, gate: paused.gate, stale, recoveredAt, recovery };
 }
 
-function claimStaleResearchContinuation(repository: AgentRepository, sourceEventId: string) {
+function claimStaleResearchContinuation(
+  repository: AgentRepository,
+  database: DatabaseSync,
+  sourceEventId: string,
+) {
   const item = repository.ingest({ ...researchEnvelope, source_event_id: sourceEventId });
   repository.transition(item.id, "ready");
   const claim = repository.claimNext({ engine: "fake" })!;
+  database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(claim.run.id);
+  database.prepare(`
+    UPDATE runs
+    SET workflow_id = NULL, workflow_version = NULL, selected_mode = NULL, resolved_mode = NULL,
+        policy_snapshot_json = NULL, policy_snapshot_hash = NULL, yolo = 0, reduced_deliberation = 0
+    WHERE id = ?
+  `).run(claim.run.id);
   const paused = repository.pauseRunForInput(
     claim.run.id,
     claim.run.attemptToken,
@@ -3706,9 +3717,10 @@ describe("AgentRepository", () => {
   });
 
   it("resumes a stale unversioned Research continuation under its recovery token", () => {
-    const repository = createRepository();
+    const { database, repository } = createRepositoryFixture();
     const { item, stale, recoveredAt, recovery } = claimStaleResearchContinuation(
       repository,
+      database,
       `research-recovery-${crypto.randomUUID()}`,
     );
 
@@ -3752,6 +3764,7 @@ describe("AgentRepository", () => {
     const { database, repository } = createRepositoryFixture();
     const { item, gate, stale, recoveredAt, recovery } = claimStaleResearchContinuation(
       repository,
+      database,
       `research-invalid-recovery-${crypto.randomUUID()}`,
     );
     corrupt(database, gate.id);
