@@ -58,6 +58,14 @@ describe("Research result contract", () => {
       ...validResult,
       sources: [{ id: "s1", url: "https://user:pass@example.com/evidence", title: "Evidence" }],
     })],
+    ["URL oversized after canonical percent expansion", JSON.stringify({
+      ...validResult,
+      sources: [{
+        id: "s1",
+        url: `https://example.com/${"é".repeat(1_400)}`,
+        title: "Evidence",
+      }],
+    })],
     ["blank source field", JSON.stringify({
       ...validResult,
       sources: [{ id: "s1", url: "https://example.com/evidence", title: " " }],

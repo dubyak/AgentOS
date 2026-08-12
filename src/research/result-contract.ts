@@ -88,12 +88,13 @@ export function parseResearchResult(
       if (!SOURCE_ID.test(source.id) || bytes(source.id) > MAX_SOURCE_ID_BYTES) {
         throw new Error("source ID is invalid");
       }
-      if (bytes(source.title) > MAX_SOURCE_TITLE_BYTES || bytes(source.url) > MAX_SOURCE_URL_BYTES) {
+      const url = canonicalUrl(source.url);
+      if (bytes(source.title) > MAX_SOURCE_TITLE_BYTES || bytes(url) > MAX_SOURCE_URL_BYTES) {
         throw new Error("source data exceeds the stored limit");
       }
       return Object.freeze({
         id: source.id,
-        url: canonicalUrl(source.url),
+        url,
         title: source.title,
       });
     });

@@ -191,6 +191,9 @@ function readVerifiedResearchFile(
       throw new Error("Research artifact hash does not match metadata");
     }
     return content;
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Research artifact")) throw error;
+    throw new Error("Research artifact is missing or unavailable");
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }

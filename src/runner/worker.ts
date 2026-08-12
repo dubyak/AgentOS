@@ -228,11 +228,15 @@ function createRunDirectory(runtimeDirectory: string, runId: string): {
   const runsRoot = resolve(runtimeDirectory, "runs");
   const runDirectory = resolve(runsRoot, runId);
   if (dirname(runDirectory) !== runsRoot) throw new Error("Invalid run identifier");
+  const runsRootExisted = existsSync(runsRoot);
   mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
   chmodSync(runsRoot, 0o700);
+  if (!runsRootExisted) fsyncDirectory(dirname(runsRoot));
   mkdirSync(runDirectory, { mode: 0o700 });
+  fsyncDirectory(runsRoot);
   const homeDirectory = join(runDirectory, "home");
   mkdirSync(homeDirectory, { mode: 0o700 });
+  fsyncDirectory(runDirectory);
   return { runDirectory, homeDirectory };
 }
 
@@ -391,6 +395,23 @@ function readImmutableResearchResult(
   }
 }
 
+function fsyncDirectory(path: string): void {
+  const directoryFlag = typeof constants.O_DIRECTORY === "number" ? constants.O_DIRECTORY : 0;
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | directoryFlag,
+    );
+    if (!fstatSync(descriptor).isDirectory()) {
+      throw new Error(`Durability path is not a physical directory: ${path}`);
+    }
+    fsyncSync(descriptor);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
 function publishImmutableResearchResult(
   runDirectory: string,
   filename: "research-report.md" | "research-sources.json",
@@ -443,6 +464,7 @@ function publishImmutableResearchResult(
       readImmutableResearchResult(path, content);
     }
     readImmutableResearchResult(path, content, published ? identity : undefined);
+    if (published) fsyncDirectory(dirname(path));
     return path;
   } finally {
     closeSync(descriptor);
@@ -497,8 +519,11 @@ export class Worker {
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1) {
       throw new Error("timeoutMs must be a positive integer");
     }
-    mkdirSync(join(this.runtimeDirectory, "runs"), { recursive: true, mode: 0o700 });
-    chmodSync(join(this.runtimeDirectory, "runs"), 0o700);
+    const runsRoot = join(this.runtimeDirectory, "runs");
+    const runsRootExisted = existsSync(runsRoot);
+    mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
+    chmodSync(runsRoot, 0o700);
+    if (!runsRootExisted) fsyncDirectory(dirname(runsRoot));
   }
 
   private async startInvocation(

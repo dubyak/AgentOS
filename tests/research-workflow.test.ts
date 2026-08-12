@@ -1,12 +1,24 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../src/db/database.js";
-import { AgentRepository } from "../src/db/repository.js";
+import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
+import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { Worker } from "../src/runner/worker.js";
 
@@ -27,14 +39,14 @@ function fixture(sensitiveValues: readonly string[] = []) {
   return { database, directory, repository };
 }
 
-function enqueue(repository: AgentRepository, sourceEventId: string) {
+function enqueue(repository: AgentRepository, sourceEventId: string, yolo = false) {
   const item = repository.ingest({
     source: "test",
     source_event_id: sourceEventId,
     title: "Research durable workflows",
     workflow: "research",
     mode: "direct",
-    yolo: false,
+    yolo,
     requested_engine: "fake",
     classification: "internal",
     payload: {
@@ -45,15 +57,40 @@ function enqueue(repository: AgentRepository, sourceEventId: string) {
   return repository.transition(item.id, "ready");
 }
 
+function citedOutput(): string {
+  return JSON.stringify({
+    title: "Durable workflows",
+    markdown: "Atomic checkpoints preserve progress. [source:s1]",
+    sources: [{ id: "s1", url: "https://example.com/checkpoints", title: "Checkpoints" }],
+  });
+}
+
+class CountingResearchAdapter implements AgentAdapter {
+  readonly id = "fake";
+  readonly name = "fake";
+  calls = 0;
+
+  constructor(
+    private readonly result: AgentResult,
+    private readonly beforeReturn?: () => void,
+  ) {}
+
+  async availability() {
+    return { status: "ready" as const };
+  }
+
+  async start(): Promise<AgentResult> {
+    this.calls += 1;
+    this.beforeReturn?.();
+    return this.result;
+  }
+}
+
 describe("Research cited result persistence", () => {
   it("binds a finished execution to two immutable hashed artifacts and one output review", async () => {
     const { directory, repository } = fixture();
     const item = enqueue(repository, "research-cited-success");
-    const output = JSON.stringify({
-      title: "Durable workflows",
-      markdown: "Atomic checkpoints preserve progress. [source:s1]",
-      sources: [{ id: "s1", url: "https://example.com/checkpoints", title: "Checkpoints" }],
-    });
+    const output = citedOutput();
 
     await new Worker(repository, {
       adapters: [new FakeAdapter([{ status: "completed", output, artifacts: [], exitCode: 0 }])],
@@ -104,6 +141,215 @@ describe("Research cited result persistence", () => {
     repository.approveReview(review.id, review.payloadHash, "reviewer");
     expect(repository.getWorkItem(item.id)?.state).toBe("completed");
   });
+
+  it("validates and persists both Research artifacts under YOLO without creating an output review", async () => {
+    const { directory, repository } = fixture();
+    const item = enqueue(repository, "research-cited-yolo", true);
+    const adapter = new CountingResearchAdapter({
+      status: "completed",
+      output: citedOutput(),
+      artifacts: [],
+      exitCode: 0,
+    });
+
+    await new Worker(repository, { adapters: [adapter], runtimeDirectory: directory }).tick();
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("completed");
+    expect(adapter.calls).toBe(1);
+    expect(repository.listReviews(item.id)).toEqual([]);
+    const artifacts = repository.listArtifacts(item.id);
+    expect(artifacts.map(({ kind }) => kind).sort()).toEqual(["research.report", "research.sources"]);
+    for (const artifact of artifacts) {
+      expect(repository.verifyResearchArtifact(artifact.id)).toEqual(artifact);
+      expect(artifact.metadata).toMatchObject({
+        sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+        execution_invocation_id: repository.listAgentInvocations(item.id)[0]!.id,
+      });
+    }
+  });
+
+  it("fsyncs the receiving directory after publishing each Research result link", async () => {
+    const { directory, repository } = fixture();
+    const item = enqueue(repository, "research-result-directory-fsync");
+    let directorySyncs = 0;
+    const adapter = new CountingResearchAdapter({
+      status: "completed",
+      output: citedOutput(),
+      artifacts: [],
+      exitCode: 0,
+    }, () => { directorySyncs = 0; });
+    const originalFsync = fs.fsyncSync;
+    fs.fsyncSync = (descriptor) => {
+      if (fs.fstatSync(descriptor).isDirectory()) directorySyncs += 1;
+      return originalFsync(descriptor);
+    };
+    syncBuiltinESMExports();
+    try {
+      await new Worker(repository, { adapters: [adapter], runtimeDirectory: directory }).tick();
+    } finally {
+      fs.fsyncSync = originalFsync;
+      syncBuiltinESMExports();
+    }
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(directorySyncs).toBe(2);
+  });
+
+  it("fsyncs newly created run-directory ancestry before provider launch", async () => {
+    const { directory, repository } = fixture();
+    const item = enqueue(repository, "research-run-directory-fsync");
+    let directorySyncs = 0;
+    let directorySyncsAtLaunch = 0;
+    const adapter = new CountingResearchAdapter({
+      status: "completed",
+      output: citedOutput(),
+      artifacts: [],
+      exitCode: 0,
+    }, () => { directorySyncsAtLaunch = directorySyncs; });
+    const originalFsync = fs.fsyncSync;
+    fs.fsyncSync = (descriptor) => {
+      if (fs.fstatSync(descriptor).isDirectory()) directorySyncs += 1;
+      return originalFsync(descriptor);
+    };
+    syncBuiltinESMExports();
+    try {
+      await new Worker(repository, { adapters: [adapter], runtimeDirectory: directory }).tick();
+    } finally {
+      fs.fsyncSync = originalFsync;
+      syncBuiltinESMExports();
+    }
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(directorySyncsAtLaunch).toBeGreaterThanOrEqual(3);
+  });
+
+  it.each([
+    "after_first_publication",
+    "after_both_publications",
+    "before_sqlite_checkpoint",
+    "after_sqlite_checkpoint",
+  ] as const)("recovers a finished execution crash %s without duplication", async (crashPoint) => {
+    const { database, directory, repository } = fixture();
+    const item = enqueue(repository, `research-crash-${crashPoint}`);
+    const adapter = new CountingResearchAdapter({
+      status: "completed",
+      output: citedOutput(),
+      artifacts: [],
+      exitCode: 0,
+    });
+    const originalAssert = repository.assertRunAttemptActive.bind(repository);
+    const originalFinish = repository.finishResearchRun.bind(repository);
+    let crashed = false;
+    let bothPublishedAssertions = 0;
+    repository.assertRunAttemptActive = (...args) => {
+      const run = originalAssert(...args);
+      const runDirectory = join(directory, "runs", run.id);
+      const reportExists = existsSync(join(runDirectory, "research-report.md"));
+      const sourcesExists = existsSync(join(runDirectory, "research-sources.json"));
+      let inject = false;
+      if (!crashed && reportExists && !sourcesExists && crashPoint === "after_first_publication") {
+        inject = true;
+      }
+      if (!crashed && reportExists && sourcesExists) {
+        bothPublishedAssertions += 1;
+        inject = crashPoint === "after_both_publications" && bothPublishedAssertions === 1
+          || crashPoint === "before_sqlite_checkpoint" && bothPublishedAssertions === 2;
+      }
+      if (inject) {
+        crashed = true;
+        database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", run.id);
+        throw new RunAttemptNotActiveError();
+      }
+      return run;
+    };
+    if (crashPoint === "after_sqlite_checkpoint") {
+      repository.finishResearchRun = (...args) => {
+        const completed = originalFinish(...args);
+        if (!crashed) {
+          crashed = true;
+          throw new RunAttemptNotActiveError();
+        }
+        return completed;
+      };
+    }
+
+    expect(await new Worker(repository, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      heartbeatMs: 60_000,
+    }).tick()).toBe(true);
+    expect(crashed).toBe(true);
+    expect(adapter.calls).toBe(1);
+    const run = repository.listRuns(item.id)[0]!;
+    const runDirectory = join(directory, "runs", run.id);
+    if (crashPoint === "after_first_publication") {
+      expect(existsSync(join(runDirectory, "research-report.md"))).toBe(true);
+      expect(existsSync(join(runDirectory, "research-sources.json"))).toBe(false);
+    } else {
+      expect(existsSync(join(runDirectory, "research-report.md"))).toBe(true);
+      expect(existsSync(join(runDirectory, "research-sources.json"))).toBe(true);
+    }
+    expect(repository.listArtifacts(item.id)).toHaveLength(
+      crashPoint === "after_sqlite_checkpoint" ? 2 : 0,
+    );
+    expect(repository.listReviews(item.id)).toHaveLength(
+      crashPoint === "after_sqlite_checkpoint" ? 1 : 0,
+    );
+
+    repository.assertRunAttemptActive = originalAssert;
+    repository.finishResearchRun = originalFinish;
+    const restarted = new Worker(repository, {
+      adapters: [adapter],
+      runtimeDirectory: directory,
+      heartbeatMs: 60_000,
+      recoverProcess: async () => "not_running",
+    });
+    expect(await restarted.tick()).toBe(crashPoint !== "after_sqlite_checkpoint");
+    expect(adapter.calls).toBe(1);
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repository.listArtifacts(item.id)).toHaveLength(2);
+    expect(repository.listReviews(item.id)).toHaveLength(1);
+    expect(repository.listAgentInvocations(item.id)).toHaveLength(1);
+    for (const artifact of repository.listArtifacts(item.id)) {
+      expect(repository.verifyResearchArtifact(artifact.id)).toEqual(artifact);
+    }
+  });
+
+  it.each(["missing", "corrupt"] as const)(
+    "fails safely after restart when a checkpointed Research artifact is %s",
+    async (damage) => {
+      const { directory, repository } = fixture();
+      const item = enqueue(repository, `research-checkpoint-${damage}`);
+      const adapter = new CountingResearchAdapter({
+        status: "completed",
+        output: citedOutput(),
+        artifacts: [],
+        exitCode: 0,
+      });
+      await new Worker(repository, { adapters: [adapter], runtimeDirectory: directory }).tick();
+      const report = repository.listArtifacts(item.id)
+        .find(({ kind }) => kind === "research.report")!;
+      if (damage === "missing") {
+        unlinkSync(report.path);
+      } else {
+        chmodSync(report.path, 0o600);
+        writeFileSync(report.path, "# Corrupt\n", "utf8");
+        chmodSync(report.path, 0o400);
+      }
+
+      expect(await new Worker(repository, { adapters: [adapter], runtimeDirectory: directory }).tick())
+        .toBe(false);
+      expect(adapter.calls).toBe(1);
+      expect(() => repository.verifyResearchArtifact(report.id)).toThrow("Research artifact");
+      const review = repository.listReviews(item.id)[0]!;
+      expect(() => repository.approveReview(review.id, review.payloadHash, "reviewer"))
+        .toThrow("Research artifact");
+      expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+      expect(repository.listArtifacts(item.id)).toHaveLength(2);
+      expect(repository.listReviews(item.id)).toHaveLength(1);
+    },
+  );
 
   it("fails malformed completed output visibly without review or result artifacts", async () => {
     const { directory, repository } = fixture();
