@@ -47,7 +47,11 @@ import {
 } from "../workflows/definition.js";
 import { workflowDefinition, workflowDefinitionForMode } from "../workflows/registry.js";
 import { resolveWorkflowPolicy, type ResolvedWorkflowPolicy } from "../workflows/policy.js";
-import { workflowPackForDefinition } from "../workflows/pack.js";
+import { type WorkflowPack, workflowPackForDefinition } from "../workflows/pack.js";
+import {
+  parseWorkflowPackResultArtifact,
+  type WorkflowPackResultArtifact,
+} from "../workflows/pack-result.js";
 
 type Row = Record<string, SQLOutputValue>;
 type JsonValue = z.infer<ReturnType<typeof z.json>>;
@@ -171,7 +175,8 @@ function readVerifiedWorkflowPackResultFile(
   path: string,
   expectedBytes: number,
   expectedHash: string,
-): Record<string, unknown> {
+  pack: WorkflowPack,
+): WorkflowPackResultArtifact {
   if (basename(path) !== "workflow-pack-result.json") {
     throw new Error("Workflow pack result artifact has an unexpected filename");
   }
@@ -202,11 +207,7 @@ function readVerifiedWorkflowPackResultFile(
     if (createHash("sha256").update(content).digest("hex") !== expectedHash) {
       throw new Error("Workflow pack result artifact hash does not match metadata");
     }
-    const parsed = JSON.parse(content.toString("utf8"));
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Workflow pack result artifact is malformed");
-    }
-    return parsed as Record<string, unknown>;
+    return parseWorkflowPackResultArtifact(pack, JSON.parse(content.toString("utf8")));
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
@@ -3305,6 +3306,7 @@ export class AgentRepository {
         artifact.path,
         metadata.data.bytes,
         metadata.data.sha256,
+        pack,
       );
       return result.workflow === pack.workflowId
         && result.version === pack.definitionVersion

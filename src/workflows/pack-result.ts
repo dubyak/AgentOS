@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 
-import type { z } from "zod";
+import { z } from "zod";
 
 import { WORKFLOW_PACK_RESULT_LIMIT_BYTES, type WorkflowPack } from "./pack.js";
 
@@ -27,6 +27,15 @@ export interface WorkflowPackResultCheckpoint {
   readonly sha256: string;
   readonly runId: string;
   readonly invocationId: string;
+}
+
+export interface WorkflowPackResultArtifact {
+  readonly workflow: WorkflowPack["workflowId"];
+  readonly version: WorkflowPack["definitionVersion"];
+  readonly run_id: string;
+  readonly invocation_id: string;
+  readonly output_sha256: string;
+  readonly output: Readonly<z.infer<WorkflowPack["resultSchema"]>>;
 }
 
 function sha256(value: string): string {
@@ -88,6 +97,20 @@ export function parseWorkflowPackResult(
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Workflow pack result protocol error: ${message}`);
   }
+}
+
+export function parseWorkflowPackResultArtifact(
+  pack: WorkflowPack,
+  value: unknown,
+): WorkflowPackResultArtifact {
+  return freeze(z.strictObject({
+    workflow: z.literal(pack.workflowId),
+    version: z.literal(pack.definitionVersion),
+    run_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    invocation_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    output_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    output: pack.resultSchema,
+  }).parse(value));
 }
 
 export function writeWorkflowPackResult(

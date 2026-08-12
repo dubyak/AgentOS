@@ -1734,13 +1734,30 @@ describe("AgentRepository", () => {
     });
     expect(validReview.payload).toMatchObject({ output, workflow_pack_result: payload.workflow_pack_result });
 
+    const forgedOutput = JSON.stringify({
+      summary: "Implemented.",
+      changes: [],
+      verification: ["npm test"],
+      unexpected: "forged",
+    });
+    const forgedInvocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+      workItemId: item.id,
+      stageKey: "execute",
+      role: "executor",
+      resolvedProfile: profile,
+    });
+    repository.finishAgentInvocation(forgedInvocation.id, claim.run.id, claim.run.attemptToken, {
+      status: "completed",
+      result: { status: "completed", output: forgedOutput, artifacts: [] },
+    });
+    const forgedOutputHash = createHash("sha256").update(forgedOutput).digest("hex");
     const forgedContent = `${JSON.stringify({
       workflow: "coding",
       version: "3.0.0",
-      run_id: "forged-run",
-      invocation_id: invocation.id,
-      output_sha256: payload.workflow_pack_result.output_sha256,
-      output: JSON.parse(output),
+      run_id: claim.run.id,
+      invocation_id: forgedInvocation.id,
+      output_sha256: forgedOutputHash,
+      output: JSON.parse(forgedOutput),
     }, null, 2)}\n`;
     chmodSync(checkpoint.path, 0o600);
     writeFileSync(checkpoint.path, forgedContent, "utf8");
@@ -1748,17 +1765,25 @@ describe("AgentRepository", () => {
     database.prepare("UPDATE artifacts SET metadata_json = ? WHERE id = ?").run(JSON.stringify({
       bytes: Buffer.byteLength(forgedContent, "utf8"),
       sha256: createHash("sha256").update(forgedContent).digest("hex"),
-      output_sha256: payload.workflow_pack_result.output_sha256,
+      output_sha256: forgedOutputHash,
       run_id: claim.run.id,
-      execution_invocation_id: invocation.id,
+      execution_invocation_id: forgedInvocation.id,
     }), artifact.id);
+    const forgedPayload = {
+      output: forgedOutput,
+      workflow_pack_result: {
+        invocation_id: forgedInvocation.id,
+        output_sha256: forgedOutputHash,
+      },
+    };
 
     expect(() => repository.createReview(item.id, {
       runId: claim.run.id,
       action: "agent.output",
-      payload,
-      payloadHash: repository.workflowPackReviewPayloadHash(payload),
+      payload: forgedPayload,
+      payloadHash: repository.workflowPackReviewPayloadHash(forgedPayload),
     })).toThrow(/workflow pack review authorization/i);
+    expect(repository.listReviews(item.id)).toEqual([validReview]);
   });
 
   it("verifies input request bytes before responding and continues the same fenced run", () => {
