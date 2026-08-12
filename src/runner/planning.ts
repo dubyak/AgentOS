@@ -109,6 +109,21 @@ const STANDARD_RESULT_ENVELOPE = [
   'For failure: {"status":"failed","error":"<error>","retryable":false}',
 ].join("\n");
 
+const RESEARCH_INNER_RESULT = '{"title":"...","markdown":"... [source:s1]","sources":[{"id":"s1","url":"https://...","title":"..."}]}';
+const RESEARCH_RESULT_ENVELOPE = [
+  "Return exactly one JSON object and no surrounding prose.",
+  `For completion: {"status":"completed","output":${JSON.stringify(RESEARCH_INNER_RESULT)},"artifacts":[]}`,
+  'For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}',
+  'For failure: {"status":"failed","error":"<error>","retryable":false}',
+  "The completed output must use exactly this inner JSON shape:",
+  RESEARCH_INNER_RESULT,
+  "Cite claims with [source:<id>]. Every citation must resolve and every declared source must be cited.",
+].join("\n");
+
+export function executionResultEnvelope(workflow: string): string {
+  return workflow === "research" ? RESEARCH_RESULT_ENVELOPE : STANDARD_RESULT_ENVELOPE;
+}
+
 function planningResultEnvelope(mode: PlanningMode): string {
   const output = mode === "agent_selected"
     ? '{\\"decision\\":\\"direct\\"} or {\\"decision\\":\\"plan\\",\\"plan\\":\\"<markdown>\\"}'
@@ -203,7 +218,7 @@ export function buildExecutionPrompt(input: ExecutionPromptInput): string {
     "## Current objective",
     "Execute the approved plan and return the requested deliverable.",
     "## Required result envelope",
-    STANDARD_RESULT_ENVELOPE,
+    executionResultEnvelope(redactedInput.workItem.workflow),
   ];
   if (redactedInput.continuationContext !== undefined) {
     lines.push("## Continuation context", redactedInput.continuationContext);

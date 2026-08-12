@@ -1042,6 +1042,77 @@ describe("local API", () => {
     })).statusCode).toBe(404);
   });
 
+  it("exposes safe Research artifact metadata and verifies stored bytes before download", async () => {
+    const { database, repository, server, directory } = createApi();
+    const item = repository.ingest({
+      ...envelope,
+      source_event_id: "api-research-artifact",
+      workflow: "research",
+      mode: "direct",
+      payload: { instructions: "Research safely." },
+    });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "fake" })!;
+    const runDirectory = join(directory, "runs", claim.run.id);
+    mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
+    const artifactPath = join(runDirectory, "research-report.md");
+    const content = "# Safe report\n\nCited. [source:s1]\n";
+    writeFileSync(artifactPath, content, { mode: 0o600 });
+    chmodSync(artifactPath, 0o400);
+    const hash = createHash("sha256").update(content).digest("hex");
+    database.prepare(`
+      INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      "research-report-api",
+      item.id,
+      claim.run.id,
+      "research.report",
+      artifactPath,
+      JSON.stringify({
+        label: "Research report",
+        media_type: "text/markdown",
+        bytes: Buffer.byteLength(content),
+        sha256: hash,
+        execution_invocation_id: "execution-safe-id",
+      }),
+      new Date().toISOString(),
+    );
+
+    const detail = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${item.id}`,
+      headers: readHeaders,
+    });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().artifacts).toEqual([
+      expect.objectContaining({
+        id: "research-report-api",
+        kind: "research.report",
+        metadata: expect.objectContaining({ sha256: hash, bytes: Buffer.byteLength(content) }),
+      }),
+    ]);
+    expect(detail.body).not.toContain("install-secret");
+
+    const download = await server.inject({
+      method: "GET",
+      url: "/api/artifacts/research-report-api",
+      headers: readHeaders,
+    });
+    expect(download.statusCode).toBe(200);
+    expect(download.body).toBe(content);
+    expect(download.headers["content-security-policy"]).toContain("sandbox");
+
+    chmodSync(artifactPath, 0o600);
+    writeFileSync(artifactPath, "# Tampered\n", "utf8");
+    chmodSync(artifactPath, 0o400);
+    expect((await server.inject({
+      method: "GET",
+      url: "/api/artifacts/research-report-api",
+      headers: readHeaders,
+    })).statusCode).toBe(404);
+  });
+
   it.each([
     ["HTML", "hostile.html", "text/html", "<script>document.body.textContent = 'executed'</script>"],
     ["SVG", "hostile.svg", "image/svg+xml", "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"document.body.textContent='executed'\"/>"],

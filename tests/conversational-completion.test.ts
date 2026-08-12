@@ -46,6 +46,11 @@ describe("conversational completion acceptance", () => {
         project: "AgentOS",
       });
       repository.transition(item.id, "ready");
+      const citedOutput = JSON.stringify({
+        title: "AgentOS comparison",
+        markdown: "AgentOS uses durable workflow checkpoints. [source:s1]",
+        sources: [{ id: "s1", url: "https://example.com/agentos", title: "AgentOS evidence" }],
+      });
       const adapter = new RecordingFakeAdapter([
         {
           status: "needs_input",
@@ -55,7 +60,7 @@ describe("conversational completion acceptance", () => {
         },
         {
           status: "completed",
-          output: "AgentOS comparison",
+          output: citedOutput,
           artifacts: [],
           exitCode: 0,
         },
@@ -129,7 +134,7 @@ describe("conversational completion acceptance", () => {
         id: waitingRun.id,
         attemptNumber: 1,
         status: "completed",
-        output: "AgentOS comparison",
+        output: citedOutput,
         leaseExpiresAt: undefined,
       });
       expect(completedRun.attemptToken).not.toBe(waitingToken);
@@ -162,18 +167,21 @@ describe("conversational completion acceptance", () => {
           runId: completedRun.id,
           action: "agent.output",
           status: "pending",
-          payload: { output: "AgentOS comparison", exit_code: 0 },
+          payload: expect.objectContaining({
+            execution_invocation_id: expect.any(String),
+            report_artifact_id: expect.any(String),
+            report_artifact_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+            sources_artifact_id: expect.any(String),
+            sources_artifact_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+          }),
         }),
       ]);
-      expect(artifacts).toEqual([
-        expect.objectContaining({
-          runId: completedRun.id,
-          kind: "agent.final_text",
-          metadata: { label: "Final response", media_type: "text/plain" },
-        }),
-      ]);
-      expect(readFileSync(artifacts[0]!.path, "utf8")).toBe("AgentOS comparison");
-      expect(statSync(artifacts[0]!.path).mode & 0o777).toBe(0o400);
+      expect(artifacts.map(({ kind }) => kind).sort()).toEqual(["research.report", "research.sources"]);
+      const reportArtifact = artifacts.find(({ kind }) => kind === "research.report")!;
+      expect(readFileSync(reportArtifact.path, "utf8")).toBe(
+        "# AgentOS comparison\n\nAgentOS uses durable workflow checkpoints. [source:s1]\n",
+      );
+      for (const artifact of artifacts) expect(statSync(artifact.path).mode & 0o777).toBe(0o400);
 
       repository.approveReview(
         reviews[0]!.id,
@@ -199,7 +207,7 @@ describe("conversational completion acceptance", () => {
       expect(repository.listReviews(item.id)).toEqual([
         expect.objectContaining({ id: reviews[0]!.id, status: "approved" }),
       ]);
-      expect(repository.listArtifacts(item.id)).toHaveLength(1);
+      expect(repository.listArtifacts(item.id)).toHaveLength(2);
       expect(repository.events(item.id).map(({ type }) => type)).toEqual([
         "work.ingested",
         "work.transitioned",
@@ -217,8 +225,9 @@ describe("conversational completion acceptance", () => {
         "stage.transitioned",
         "stage.transitioned",
         "run.finished",
-        "review.requested",
         "artifact.created",
+        "artifact.created",
+        "review.requested",
         "stage.transitioned",
         "review.approved",
         "work.transitioned",

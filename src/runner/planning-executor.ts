@@ -25,6 +25,7 @@ import {
   buildPlanningPrompt,
   buildSynthesisPrompt,
   assertWorkflowPromptSize,
+  executionResultEnvelope,
   parsePlanningOutput,
   type PlanningMode,
   type PriorPlan,
@@ -540,10 +541,14 @@ function directPrompt(
     currentObjective: continuation?.inputGateId === undefined
       ? "Complete the requested work."
       : "Continue the interrupted execution stage.",
+    includeResultEnvelope: claim.workItem.workflow !== "research",
   });
-  const fullPrompt = workflowContext === undefined
-    ? prompt
-    : `${prompt}\n## Workflow context\n${workflowContext}`;
+  const sections = [prompt];
+  if (workflowContext !== undefined) sections.push("## Workflow context", workflowContext);
+  if (claim.workItem.workflow === "research") {
+    sections.push("## Required result envelope", executionResultEnvelope("research"));
+  }
+  const fullPrompt = sections.join("\n");
   return assertWorkflowPromptSize(fullPrompt, "Execution");
 }
 

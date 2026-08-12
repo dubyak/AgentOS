@@ -37,6 +37,14 @@ function completed(output: string): AgentResult {
   return { status: "completed", output, artifacts: [], exitCode: 0 };
 }
 
+function citedResearchResult(markdown: string): AgentResult {
+  return completed(JSON.stringify({
+    title: "Research result",
+    markdown: `${markdown} [source:s1]`,
+    sources: [{ id: "s1", url: "https://example.com/evidence", title: "Evidence" }],
+  }));
+}
+
 function serializedCompleted(output: string): string {
   return JSON.stringify({ status: "completed", output, artifacts: [], exitCode: 0 });
 }
@@ -445,7 +453,7 @@ describe("provider-neutral orchestration acceptance", () => {
       classifications: ["internal"],
       fixtureOnly: false,
     })]);
-    const adapter = new ScriptedProviderAdapter("codex_cli", "codex", [completed("Research complete")]);
+    const adapter = new ScriptedProviderAdapter("codex_cli", "codex", [citedResearchResult("Research complete")]);
     try {
       const repository = new AgentRepository(database, { profileRegistry: profiles });
       const item = repository.ingest({
@@ -536,7 +544,7 @@ describe("provider-neutral orchestration acceptance", () => {
     ]);
     const claude = new ScriptedProviderAdapter("claude_code_cli", "claude", [
       plannedResult("# Anthropic research candidate"),
-      completed("Research execution complete"),
+      citedResearchResult("Research execution complete"),
     ]);
     try {
       const repository = new AgentRepository(database, { profileRegistry: profiles });

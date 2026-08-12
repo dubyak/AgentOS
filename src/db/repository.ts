@@ -7,6 +7,7 @@ import {
   openSync,
   readFileSync,
 } from "node:fs";
+import { basename, dirname } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 
 import { z } from "zod";
@@ -33,6 +34,11 @@ import {
   type AgentProfile,
 } from "../runner/profile.js";
 import { parseAgentResult } from "../runner/result-contract.js";
+import {
+  parseResearchResult,
+  researchReportMarkdown,
+  researchSourcesJson,
+} from "../research/result-contract.js";
 import {
   parseWorkflowDefinition,
   type WorkflowDefinition,
@@ -93,6 +99,20 @@ const planReviewPayloadSchema = z.strictObject({
   artifact_sha256: artifactSha256Schema,
 });
 
+const researchArtifactMetadataSchema = z.object({
+  bytes: z.number().int().nonnegative(),
+  sha256: artifactSha256Schema,
+  execution_invocation_id: z.string().min(1),
+}).passthrough();
+
+const researchReviewPayloadSchema = z.strictObject({
+  execution_invocation_id: z.string().min(1),
+  report_artifact_id: z.string().min(1),
+  report_artifact_sha256: artifactSha256Schema,
+  sources_artifact_id: z.string().min(1),
+  sources_artifact_sha256: artifactSha256Schema,
+});
+
 const frozenPlanLimitSchema = z.object({
   policy: z.object({
     limits: z.object({
@@ -136,6 +156,44 @@ export function readVerifiedPlanFile(
     throw new Error("Plan artifact hash does not match metadata");
   }
   return content;
+}
+
+function readVerifiedResearchFile(
+  path: string,
+  expectedBytes: number,
+  expectedHash: string,
+): Buffer {
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (
+      pathStatus.isSymbolicLink()
+      || !pathStatus.isFile()
+      || (pathStatus.mode & 0o777) !== 0o400
+    ) {
+      throw new Error("Research artifact is not a read-only physical file");
+    }
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (
+      !status.isFile()
+      || status.dev !== pathStatus.dev
+      || status.ino !== pathStatus.ino
+      || (status.mode & 0o777) !== 0o400
+    ) {
+      throw new Error("Research artifact is not a read-only physical file");
+    }
+    const content = readFileSync(descriptor);
+    if (content.byteLength !== expectedBytes) {
+      throw new Error("Research artifact bytes do not match metadata");
+    }
+    if (createHash("sha256").update(content).digest("hex") !== expectedHash) {
+      throw new Error("Research artifact hash does not match metadata");
+    }
+    return content;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
 }
 
 export interface EventRecord {
@@ -272,6 +330,20 @@ export interface CreateArtifactInput {
   kind: string;
   path: string;
   metadata?: unknown;
+}
+
+export interface ResearchArtifactCheckpointInput {
+  path: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface FinishResearchRunInput {
+  executionInvocationId: string;
+  output: string;
+  exitCode?: number;
+  report: ResearchArtifactCheckpointInput;
+  sources: ResearchArtifactCheckpointInput;
 }
 
 export interface DeliberationCandidateRecord {
@@ -2166,6 +2238,20 @@ export class AgentRepository {
     return this.finishRunInternal(runId, attemptToken, result, false);
   }
 
+  finishResearchRun(
+    runId: string,
+    attemptToken: string,
+    result: FinishResearchRunInput,
+  ): WorkItem {
+    const existing = this.existingResearchCheckpoint(runId, attemptToken, result);
+    if (existing !== undefined) return existing;
+    return this.finishRunInternal(runId, attemptToken, {
+      state: "needs_review",
+      output: result.output,
+      exitCode: result.exitCode,
+    }, false, result);
+  }
+
   finishRunAndRequeue(runId: string, attemptToken: string, result: FinishRunInput): WorkItem {
     if (result.state !== "failed") throw new Error("Only a failed run can be requeued");
     return this.finishRunInternal(runId, attemptToken, result, true);
@@ -2176,6 +2262,7 @@ export class AgentRepository {
     attemptToken: string,
     result: FinishRunInput,
     requeue: boolean,
+    researchResult?: FinishResearchRunInput,
   ): WorkItem {
     return transaction(this.database, () => {
       const now = new Date().toISOString();
@@ -2198,6 +2285,9 @@ export class AgentRepository {
             exitCode: result.exitCode,
           }
         : result;
+      if (researchResult !== undefined && run.status !== "cancelling" && run.yolo) {
+        effectiveResult = { ...effectiveResult, state: "completed" };
+      }
       const staged = this.listRunStages(run.id).length > 0;
       const pendingProtectedReview = this.database.prepare(`
         SELECT 1 AS present FROM reviews
@@ -2231,6 +2321,7 @@ export class AgentRepository {
         staged
         && effectiveResult.state === "needs_review"
         && !effectiveResult.review
+        && researchResult === undefined
         && !protectedYoloReview
       ) {
         throw new Error("Staged needs_review finalization requires a run-bound review");
@@ -2248,6 +2339,9 @@ export class AgentRepository {
           : effectiveResult.state === "cancelled"
             ? "cancelled"
             : "failed";
+      const researchCheckpoint = researchResult === undefined || run.status === "cancelling"
+        ? undefined
+        : this.validateResearchCheckpoint(run, researchResult);
 
       if (yoloSettlement) {
         const stages = this.listRunStages(run.id);
@@ -2329,6 +2423,45 @@ export class AgentRepository {
           throw new Error("A run review requires the needs_review state");
         }
         this.insertReview(run.workItemId, { ...effectiveResult.review, runId }, now);
+      }
+      if (researchCheckpoint !== undefined) {
+        const reportArtifact = this.insertArtifact(run.workItemId, run.id, {
+          kind: "research.report",
+          path: researchResult!.report.path,
+          metadata: {
+            label: "Research report",
+            media_type: "text/markdown",
+            bytes: researchResult!.report.bytes,
+            sha256: researchResult!.report.sha256,
+            execution_invocation_id: researchResult!.executionInvocationId,
+          },
+        }, now);
+        const sourcesArtifact = this.insertArtifact(run.workItemId, run.id, {
+          kind: "research.sources",
+          path: researchResult!.sources.path,
+          metadata: {
+            label: "Research sources",
+            media_type: "application/json",
+            bytes: researchResult!.sources.bytes,
+            sha256: researchResult!.sources.sha256,
+            execution_invocation_id: researchResult!.executionInvocationId,
+          },
+        }, now);
+        if (effectiveResult.state === "needs_review") {
+          const payload = {
+            execution_invocation_id: researchResult!.executionInvocationId,
+            report_artifact_id: reportArtifact.id,
+            report_artifact_sha256: researchResult!.report.sha256,
+            sources_artifact_id: sourcesArtifact.id,
+            sources_artifact_sha256: researchResult!.sources.sha256,
+          };
+          this.insertReview(run.workItemId, {
+            runId,
+            action: "agent.output",
+            payload,
+            payloadHash: this.hashPayload(JSON.stringify(payload)),
+          }, now);
+        }
       }
       for (const artifact of effectiveResult.artifacts ?? []) {
         this.insertArtifact(run.workItemId, run.id, artifact, now);
@@ -2987,6 +3120,24 @@ export class AgentRepository {
     return artifact;
   }
 
+  verifyResearchArtifact(id: string): ArtifactRecord {
+    const artifact = this.getArtifact(id);
+    if (!artifact) throw new Error(`Research artifact not found: ${id}`);
+    if (artifact.kind !== "research.report" && artifact.kind !== "research.sources") {
+      throw new Error("Artifact is not a Research result");
+    }
+    const metadata = researchArtifactMetadataSchema.safeParse(artifact.metadata);
+    if (!metadata.success) throw new Error("Research artifact metadata is invalid");
+    readVerifiedResearchFile(artifact.path, metadata.data.bytes, metadata.data.sha256);
+    return artifact;
+  }
+
+  readVerifiedResearchArtifact(id: string): Buffer {
+    const artifact = this.verifyResearchArtifact(id);
+    const metadata = researchArtifactMetadataSchema.parse(artifact.metadata);
+    return readVerifiedResearchFile(artifact.path, metadata.bytes, metadata.sha256);
+  }
+
   reviewPayloadHash(payload: unknown): string {
     const sanitized = z.json().parse(this.redact(payload));
     return this.hashPayload(JSON.stringify(sanitized));
@@ -3445,6 +3596,39 @@ export class AgentRepository {
       if (expectedPayloadHash !== review.payloadHash || actualPayloadHash !== review.payloadHash) {
         throw new Error("Review payload hash mismatch");
       }
+      if (review.action === "agent.output") {
+        const payloadRecord = review.payload !== null
+          && typeof review.payload === "object"
+          && !Array.isArray(review.payload)
+          ? review.payload as Record<string, unknown>
+          : undefined;
+        const isResearchReview = payloadRecord !== undefined
+          && "execution_invocation_id" in payloadRecord;
+        if (isResearchReview) {
+          const parsed = researchReviewPayloadSchema.safeParse(review.payload);
+          if (!parsed.success || review.runId === undefined) {
+            throw new Error("Research review payload is invalid");
+          }
+          this.requireExactResearchArtifact(
+            parsed.data.report_artifact_id,
+            parsed.data.report_artifact_sha256,
+            "research.report",
+            parsed.data.execution_invocation_id,
+            review.workItemId,
+            review.runId,
+            true,
+          );
+          this.requireExactResearchArtifact(
+            parsed.data.sources_artifact_id,
+            parsed.data.sources_artifact_sha256,
+            "research.sources",
+            parsed.data.execution_invocation_id,
+            review.workItemId,
+            review.runId,
+            true,
+          );
+        }
+      }
       if (decision === "approved" && review.action !== "agent.output") {
         throw new Error(`No trusted dispatcher for review action: ${review.action}`);
       }
@@ -3726,6 +3910,196 @@ export class AgentRepository {
     }
     if (verifyPhysical) {
       readVerifiedPlanFile(artifact.path, metadata.data.bytes, metadata.data.sha256);
+    }
+    return artifact;
+  }
+
+  private validateResearchCheckpoint(
+    run: RunRecord,
+    input: FinishResearchRunInput,
+  ): true {
+    const item = this.requireWorkItem(run.workItemId);
+    if (item.workflow !== "research" || run.workflowId !== "research") {
+      throw new Error("Research result checkpoint requires a versioned Research run");
+    }
+    const invocationRow = this.database
+      .prepare("SELECT * FROM agent_invocations WHERE id = ?")
+      .get(input.executionInvocationId);
+    if (!invocationRow) throw new Error("Research execution invocation was not found");
+    const invocation = mapAgentInvocation(invocationRow);
+    if (
+      invocation.runId !== run.id
+      || invocation.workItemId !== run.workItemId
+      || invocation.stageKey !== "execute"
+      || invocation.role !== "executor"
+      || invocation.status !== "finished"
+      || invocation.resultStatus !== "completed"
+      || invocation.result?.status !== "completed"
+      || invocation.result.output !== input.output
+    ) {
+      throw new Error("Research result checkpoint is not bound to the finished execution invocation");
+    }
+    const existingArtifacts = this.listArtifacts(run.workItemId).filter((artifact) => (
+      artifact.runId === run.id
+      && (artifact.kind === "research.report" || artifact.kind === "research.sources")
+    ));
+    if (existingArtifacts.length !== 0) {
+      throw new Error("Research result checkpoint already has artifacts");
+    }
+    const existingReviews = this.listReviews(run.workItemId).filter((review) => (
+      review.runId === run.id && review.action === "agent.output"
+    ));
+    if (existingReviews.length !== 0) {
+      throw new Error("Research result checkpoint already has an output review");
+    }
+    if (
+      dirname(input.report.path) !== dirname(input.sources.path)
+      || basename(dirname(input.report.path)) !== run.id
+      || basename(input.report.path) !== "research-report.md"
+      || basename(input.sources.path) !== "research-sources.json"
+    ) {
+      throw new Error("Research artifact path is invalid");
+    }
+    for (const artifact of [input.report, input.sources]) {
+      if (
+        !Number.isSafeInteger(artifact.bytes)
+        || artifact.bytes < 0
+        || !artifactSha256Schema.safeParse(artifact.sha256).success
+      ) {
+        throw new Error("Research artifact metadata is invalid");
+      }
+    }
+    const report = parseResearchResult(invocation.result.output);
+    const expectedReport = Buffer.from(researchReportMarkdown(report), "utf8");
+    const expectedSources = Buffer.from(researchSourcesJson(report), "utf8");
+    const reportContent = readVerifiedResearchFile(
+      input.report.path,
+      input.report.bytes,
+      input.report.sha256,
+    );
+    const sourcesContent = readVerifiedResearchFile(
+      input.sources.path,
+      input.sources.bytes,
+      input.sources.sha256,
+    );
+    if (!reportContent.equals(expectedReport) || !sourcesContent.equals(expectedSources)) {
+      throw new Error("Research artifact content does not match the execution result");
+    }
+    return true;
+  }
+
+  private existingResearchCheckpoint(
+    runId: string,
+    attemptToken: string,
+    input: FinishResearchRunInput,
+  ): WorkItem | undefined {
+    const row = this.database.prepare("SELECT * FROM runs WHERE id = ?").get(runId);
+    if (!row) return undefined;
+    const run = mapRun(row);
+    if (run.attemptToken !== attemptToken || run.status !== "completed") return undefined;
+    if (run.workflowId !== "research" || run.output !== input.output) {
+      throw new Error("Persisted Research result checkpoint does not match");
+    }
+    const invocationRow = this.database
+      .prepare("SELECT * FROM agent_invocations WHERE id = ?")
+      .get(input.executionInvocationId);
+    if (!invocationRow) throw new Error("Persisted Research execution invocation was not found");
+    const invocation = mapAgentInvocation(invocationRow);
+    if (
+      invocation.runId !== run.id
+      || invocation.stageKey !== "execute"
+      || invocation.role !== "executor"
+      || invocation.status !== "finished"
+      || invocation.result?.status !== "completed"
+      || invocation.result.output !== input.output
+    ) {
+      throw new Error("Persisted Research execution invocation does not match");
+    }
+    const artifacts = this.listArtifacts(run.workItemId).filter((artifact) => (
+      artifact.runId === run.id
+      && (artifact.kind === "research.report" || artifact.kind === "research.sources")
+    ));
+    const reportArtifact = artifacts.filter(({ kind }) => kind === "research.report");
+    const sourcesArtifact = artifacts.filter(({ kind }) => kind === "research.sources");
+    if (artifacts.length !== 2 || reportArtifact.length !== 1 || sourcesArtifact.length !== 1) {
+      throw new Error("Persisted Research artifact checkpoint is inconsistent");
+    }
+    const report = this.requireExactResearchArtifact(
+      reportArtifact[0]!.id,
+      input.report.sha256,
+      "research.report",
+      input.executionInvocationId,
+      run.workItemId,
+      run.id,
+      true,
+    );
+    const sources = this.requireExactResearchArtifact(
+      sourcesArtifact[0]!.id,
+      input.sources.sha256,
+      "research.sources",
+      input.executionInvocationId,
+      run.workItemId,
+      run.id,
+      true,
+    );
+    const reportMetadata = researchArtifactMetadataSchema.parse(report.metadata);
+    const sourcesMetadata = researchArtifactMetadataSchema.parse(sources.metadata);
+    if (
+      report.path !== input.report.path
+      || reportMetadata.bytes !== input.report.bytes
+      || sources.path !== input.sources.path
+      || sourcesMetadata.bytes !== input.sources.bytes
+    ) {
+      throw new Error("Persisted Research artifact checkpoint does not match");
+    }
+    const reviews = this.listReviews(run.workItemId).filter((review) => (
+      review.runId === run.id && review.action === "agent.output"
+    ));
+    if (run.yolo) {
+      if (reviews.length !== 0) throw new Error("Persisted Research checkpoint has an unexpected review");
+    } else {
+      if (reviews.length !== 1) throw new Error("Persisted Research review checkpoint is inconsistent");
+      const expectedPayload = {
+        execution_invocation_id: input.executionInvocationId,
+        report_artifact_id: report.id,
+        report_artifact_sha256: input.report.sha256,
+        sources_artifact_id: sources.id,
+        sources_artifact_sha256: input.sources.sha256,
+      };
+      if (
+        JSON.stringify(reviews[0]!.payload) !== JSON.stringify(expectedPayload)
+        || reviews[0]!.payloadHash !== this.hashPayload(JSON.stringify(expectedPayload))
+      ) {
+        throw new Error("Persisted Research review checkpoint does not match");
+      }
+    }
+    return this.requireWorkItem(run.workItemId);
+  }
+
+  private requireExactResearchArtifact(
+    artifactId: string,
+    expectedHash: string,
+    kind: "research.report" | "research.sources",
+    invocationId: string,
+    workItemId: string,
+    runId: string,
+    verifyPhysical = false,
+  ): ArtifactRecord {
+    const artifact = this.getArtifact(artifactId);
+    if (!artifact) throw new Error(`Research artifact not found: ${artifactId}`);
+    if (artifact.workItemId !== workItemId || artifact.runId !== runId || artifact.kind !== kind) {
+      throw new Error("Research artifact does not belong to this review");
+    }
+    const metadata = researchArtifactMetadataSchema.safeParse(artifact.metadata);
+    if (
+      !metadata.success
+      || metadata.data.sha256 !== expectedHash
+      || metadata.data.execution_invocation_id !== invocationId
+    ) {
+      throw new Error("Research artifact hash or invocation binding does not match");
+    }
+    if (verifyPhysical) {
+      readVerifiedResearchFile(artifact.path, metadata.data.bytes, metadata.data.sha256);
     }
     return artifact;
   }

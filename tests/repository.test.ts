@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -93,7 +93,7 @@ function createRepositoryFixture() {
     database.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  return { database, databasePath, repository: new AgentRepository(database) };
+  return { database, databasePath, directory, repository: new AgentRepository(database) };
 }
 
 function createSensitiveRepositoryFixture() {
@@ -127,6 +127,42 @@ function claimExecutingGeneralRun(repository: AgentRepository, sourceEventId: st
   repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
   repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
   return { item, claim };
+}
+
+function claimExecutingResearchRun(repository: AgentRepository, sourceEventId: string) {
+  const item = repository.ingest({
+    ...researchEnvelope,
+    source_event_id: sourceEventId,
+    mode: "direct",
+    yolo: false,
+  });
+  repository.transition(item.id, "ready");
+  const claim = repository.claimNext({ engine: "fake" })!;
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+  repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+  const resolvedProfile = defaultProfileRegistry.resolve({
+    role: "executor",
+    requiredCapabilities: ["research", "public_web_read"],
+    classification: "internal",
+    requestedEngine: "fake",
+  }, { fake: { status: "ready" } });
+  const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+    workItemId: item.id,
+    stageKey: "execute",
+    role: "executor",
+    resolvedProfile,
+  });
+  const output = JSON.stringify({
+    title: "Repository research",
+    markdown: "Bound result. [source:s1]",
+    sources: [{ id: "s1", url: "https://example.com", title: "Example" }],
+  });
+  repository.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+    status: "completed",
+    result: { status: "completed", output, artifacts: [] },
+  });
+  return { item, claim, invocation, output };
 }
 
 function claimPlanningRun(
@@ -3381,6 +3417,89 @@ describe("AgentRepository", () => {
       "artifact.created",
       "artifact.created",
     ]);
+  });
+
+  it("atomically binds a finished Research execution to exact hashed artifacts and review", () => {
+    const { directory, repository } = createRepositoryFixture();
+    const { item, claim, invocation, output } = claimExecutingResearchRun(
+      repository,
+      "research-result-checkpoint",
+    );
+    const runDirectory = join(directory, "runs", claim.run.id);
+    mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
+    const reportContent = "# Repository research\n\nBound result. [source:s1]\n";
+    const sourcesContent = `{
+  "sources": [
+    {
+      "id": "s1",
+      "url": "https://example.com/",
+      "title": "Example"
+    }
+  ]
+}\n`;
+    const reportPath = join(runDirectory, "research-report.md");
+    const sourcesPath = join(runDirectory, "research-sources.json");
+    writeFileSync(reportPath, reportContent, { mode: 0o600 });
+    chmodSync(reportPath, 0o400);
+    writeFileSync(sourcesPath, sourcesContent, { mode: 0o600 });
+    chmodSync(sourcesPath, 0o400);
+    const reportHash = createHash("sha256").update(reportContent).digest("hex");
+    const sourcesHash = createHash("sha256").update(sourcesContent).digest("hex");
+    const input = {
+      executionInvocationId: invocation.id,
+      output,
+      report: {
+        path: reportPath,
+        bytes: Buffer.byteLength(reportContent),
+        sha256: reportHash,
+      },
+      sources: {
+        path: sourcesPath,
+        bytes: Buffer.byteLength(sourcesContent),
+        sha256: sourcesHash,
+      },
+    };
+
+    expect(() => repository.finishResearchRun(claim.run.id, claim.run.attemptToken, {
+      ...input,
+      report: { ...input.report, sha256: "0".repeat(64) },
+    })).toThrow("Research artifact hash does not match");
+    expect(repository.getWorkItem(item.id)?.state).toBe("running");
+    expect(repository.listArtifacts(item.id)).toEqual([]);
+    expect(repository.listReviews(item.id)).toEqual([]);
+
+    expect(repository.finishResearchRun(claim.run.id, claim.run.attemptToken, input).state)
+      .toBe("needs_review");
+    const artifacts = repository.listArtifacts(item.id);
+    const report = artifacts.find(({ kind }) => kind === "research.report")!;
+    const sources = artifacts.find(({ kind }) => kind === "research.sources")!;
+    expect(artifacts).toHaveLength(2);
+    expect(report.metadata).toMatchObject({
+      bytes: Buffer.byteLength(reportContent),
+      sha256: reportHash,
+      execution_invocation_id: invocation.id,
+    });
+    expect(sources.metadata).toMatchObject({
+      bytes: Buffer.byteLength(sourcesContent),
+      sha256: sourcesHash,
+      execution_invocation_id: invocation.id,
+    });
+    expect(repository.listReviews(item.id)).toEqual([
+      expect.objectContaining({
+        action: "agent.output",
+        payload: {
+          execution_invocation_id: invocation.id,
+          report_artifact_id: report.id,
+          report_artifact_sha256: reportHash,
+          sources_artifact_id: sources.id,
+          sources_artifact_sha256: sourcesHash,
+        },
+      }),
+    ]);
+    expect(repository.finishResearchRun(claim.run.id, claim.run.attemptToken, input).state)
+      .toBe("needs_review");
+    expect(repository.listArtifacts(item.id)).toHaveLength(2);
+    expect(repository.listReviews(item.id)).toHaveLength(1);
   });
 
   it("fences workflow events from stale attempt tokens", () => {

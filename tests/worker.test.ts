@@ -1425,7 +1425,16 @@ describe("Worker", () => {
         reason: "Scope is required.",
         suggestedAssumptions: [],
       },
-      { status: "completed", artifacts: [], output: "continued", exitCode: 0 },
+      {
+        status: "completed",
+        artifacts: [],
+        output: JSON.stringify({
+          title: "Continued Research",
+          markdown: "Continued result. [source:s1]",
+          sources: [{ id: "s1", url: "https://example.com/evidence", title: "Evidence" }],
+        }),
+        exitCode: 0,
+      },
     ]);
     const worker = () => new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
 
@@ -1440,7 +1449,7 @@ describe("Worker", () => {
       expect(prompt.match(/unique-source-snapshot-bytes/g)).toHaveLength(1);
       expect(prompt.match(/https:\/\/snapshot\.example\/source/g)).toHaveLength(1);
       expect(prompt).not.toContain("project_files");
-      expect(prompt).not.toContain('"sources"');
+      expect(prompt).not.toContain('"sources":[{"url":"https://snapshot.example/source"');
     }
     expect(adapter.prompts[1]).toContain("Response: all projects");
   });

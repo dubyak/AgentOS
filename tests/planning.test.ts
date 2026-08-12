@@ -146,6 +146,21 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`);
     expect(prompt).toContain(`## Approved plan\n${approvedPlan}`);
   });
 
+  it("requires the exact cited-report inner envelope for Research execution", () => {
+    const prompt = buildExecutionPrompt({
+      workItem: { ...workItem(), workflow: "research" },
+      role: "Required capabilities: research, public_web_read",
+      approvedPlan: "# Plan\n\nCompare the evidence.",
+    });
+
+    expect(prompt).toContain(
+      '{"title":"...","markdown":"... [source:s1]","sources":[{"id":"s1","url":"https://...","title":"..."}]}',
+    );
+    expect(prompt).toContain(
+      'For completion: {"status":"completed","output":"{\\"title\\":\\"...\\",\\"markdown\\":\\"... [source:s1]\\",\\"sources\\":[{\\"id\\":\\"s1\\",\\"url\\":\\"https://...\\",\\"title\\":\\"...\\"}]}","artifacts":[]}',
+    );
+  });
+
   it("builds synthesis context from labeled candidate plans", () => {
     const prompt = buildSynthesisPrompt({
       workItem: workItem(),

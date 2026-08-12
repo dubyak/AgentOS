@@ -365,13 +365,18 @@ export async function registerApiRoutes(
       const disposition = safeInlineArtifactMediaTypes.has(mediaType.toLowerCase())
         ? "inline"
         : "attachment";
-      const descriptor = openSync(artifactPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const researchContent = artifact.kind === "research.report" || artifact.kind === "research.sources"
+        ? options.repository.readVerifiedResearchArtifact(artifact.id)
+        : undefined;
+      const descriptor = researchContent === undefined
+        ? openSync(artifactPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+        : undefined;
       return reply
         .type(mediaType)
         .header("Content-Disposition", `${disposition}; filename="${filename}"`)
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", artifactSandboxPolicy)
-        .send(createReadStream(artifactPath, { fd: descriptor }));
+        .send(researchContent ?? createReadStream(artifactPath, { fd: descriptor! }));
     } catch {
       return reply.code(404).send({ error: "Artifact not found" });
     }

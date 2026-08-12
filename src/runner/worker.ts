@@ -1,10 +1,13 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
   constants,
   existsSync,
+  fchmodSync,
   fstatSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -61,6 +64,11 @@ import {
   prepareResearchContext,
   type ResearchContextPack,
 } from "../research/context-pack.js";
+import {
+  parseResearchResult,
+  researchReportMarkdown,
+  researchSourcesJson,
+} from "../research/result-contract.js";
 
 export interface WorkerOptions {
   adapters?: readonly AgentAdapter[];
@@ -350,6 +358,98 @@ function withoutOutcome(value: unknown): unknown {
   if (record === undefined || !("outcome" in record)) return value;
   const { outcome: _outcome, ...rest } = record;
   return rest;
+}
+
+function readImmutableResearchResult(
+  path: string,
+  expected: Buffer,
+  expectedIdentity?: { dev: number; ino: number },
+): void {
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (pathStatus.isSymbolicLink() || !pathStatus.isFile() || (pathStatus.mode & 0o777) !== 0o400) {
+      throw new Error("Recovered Research result is not a read-only physical file");
+    }
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (
+      !status.isFile()
+      || status.dev !== pathStatus.dev
+      || status.ino !== pathStatus.ino
+      || (status.mode & 0o777) !== 0o400
+      || (expectedIdentity !== undefined
+        && (status.dev !== expectedIdentity.dev || status.ino !== expectedIdentity.ino))
+    ) {
+      throw new Error("Recovered Research result is not a read-only physical file");
+    }
+    if (!readFileSync(descriptor).equals(expected)) {
+      throw new Error("Recovered Research result bytes do not match the execution result");
+    }
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+function publishImmutableResearchResult(
+  runDirectory: string,
+  filename: "research-report.md" | "research-sources.json",
+  content: Buffer,
+  attemptToken: string,
+  assertActive: () => void,
+): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(attemptToken)) {
+    throw new Error("Research run attempt token is not safe for result staging");
+  }
+  const path = join(resolve(runDirectory), filename);
+  const stagingPath = join(
+    resolve(runDirectory),
+    `.research-result-stage-${attemptToken}-${randomUUID()}`,
+  );
+  assertActive();
+  const descriptor = openSync(
+    stagingPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    const created = fstatSync(descriptor);
+    if (!created.isFile()) throw new Error("Research result staging path is not a regular file");
+    assertActive();
+    writeFileSync(descriptor, content);
+    fchmodSync(descriptor, 0o400);
+    fsyncSync(descriptor);
+    const sealed = fstatSync(descriptor);
+    if (
+      !sealed.isFile()
+      || sealed.dev !== created.dev
+      || sealed.ino !== created.ino
+      || sealed.size !== content.byteLength
+      || (sealed.mode & 0o777) !== 0o400
+    ) {
+      throw new Error("Research result failed immutable verification");
+    }
+    const identity = { dev: sealed.dev, ino: sealed.ino };
+    readImmutableResearchResult(stagingPath, content, identity);
+    assertActive();
+    let published = false;
+    try {
+      linkSync(stagingPath, path);
+      published = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new Error(`Research result publication failed: ${filename}`);
+      }
+      readImmutableResearchResult(path, content);
+    }
+    readImmutableResearchResult(path, content, published ? identity : undefined);
+    return path;
+  } finally {
+    closeSync(descriptor);
+    try {
+      unlinkSync(stagingPath);
+    } catch {}
+  }
 }
 
 export class Worker {
@@ -884,6 +984,7 @@ export class Worker {
     let articleResult: CompletedArticleWorkflow | undefined;
     let preparationInput: FinishRunInput | undefined;
     let recoveredInvocation = options.recoveredInvocation;
+    let researchExecutionInvocationId: string | undefined;
     try {
       if (claim.workItem.workflow === "article") {
         try {
@@ -984,6 +1085,9 @@ export class Worker {
                 if (invocation.result === undefined) {
                   throw new Error("Recovered agent invocation has no result checkpoint");
                 }
+                if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
+                  researchExecutionInvocationId = invocation.id;
+                }
                 return invocation.result;
               }
               const request: AgentRequest = {
@@ -1034,6 +1138,9 @@ export class Worker {
               );
               if (settledInvocation.result === undefined) {
                 throw new Error("Settled agent invocation has no result checkpoint");
+              }
+              if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
+                researchExecutionInvocationId = invocation.id;
               }
               return settledInvocation.result;
             };
@@ -1273,12 +1380,87 @@ export class Worker {
         }
         return true;
       }
+      let finalResult = result as FinalAgentResult | undefined;
+      let researchCheckpoint: {
+        executionInvocationId: string;
+        output: string;
+        exitCode?: number;
+        report: { path: string; bytes: number; sha256: string };
+        sources: { path: string; bytes: number; sha256: string };
+      } | undefined;
+      if (
+        claim.workItem.workflow === "research"
+        && claim.run.workflowId === "research"
+        && claim.run.workflowVersion !== undefined
+        && finalResult?.status === "completed"
+      ) {
+        try {
+          if (researchExecutionInvocationId === undefined) {
+            const invocation = this.repository.listAgentInvocations(claim.workItem.id, claim.run.id)
+              .filter((candidate) => (
+                candidate.stageKey === "execute"
+                && candidate.role === "executor"
+                && candidate.status === "finished"
+                && candidate.resultStatus === "completed"
+              ))
+              .at(-1);
+            if (invocation?.result?.status !== "completed" || invocation.result.output !== finalResult.output) {
+              throw new Error("Research result has no matching finished execution invocation");
+            }
+            researchExecutionInvocationId = invocation.id;
+          }
+          const report = parseResearchResult(finalResult.output);
+          const reportContent = Buffer.from(researchReportMarkdown(report), "utf8");
+          const sourcesContent = Buffer.from(researchSourcesJson(report), "utf8");
+          const assertActive = (): void => {
+            this.repository.assertRunAttemptActive(claim.run.id, claim.run.attemptToken);
+          };
+          const reportPath = publishImmutableResearchResult(
+            runDirectory,
+            "research-report.md",
+            reportContent,
+            claim.run.attemptToken,
+            assertActive,
+          );
+          const sourcesPath = publishImmutableResearchResult(
+            runDirectory,
+            "research-sources.json",
+            sourcesContent,
+            claim.run.attemptToken,
+            assertActive,
+          );
+          researchCheckpoint = {
+            executionInvocationId: researchExecutionInvocationId,
+            output: finalResult.output,
+            ...(finalResult.exitCode === undefined ? {} : { exitCode: finalResult.exitCode }),
+            report: {
+              path: reportPath,
+              bytes: reportContent.byteLength,
+              sha256: createHash("sha256").update(reportContent).digest("hex"),
+            },
+            sources: {
+              path: sourcesPath,
+              bytes: sourcesContent.byteLength,
+              sha256: createHash("sha256").update(sourcesContent).digest("hex"),
+            },
+          };
+          assertActive();
+        } catch (error) {
+          if (error instanceof RunAttemptNotActiveError) return true;
+          finalResult = failedAgentResult(error, false) as FinalAgentResult;
+          result = finalResult;
+        }
+      }
       const input = preparationInput
         ?? (articleResult === undefined
-          ? finishInput(this.repository, claim, result!, this.maxOutputBytes)
+          ? finishInput(this.repository, claim, finalResult!, this.maxOutputBytes)
           : articleFinishInput(this.repository, articleResult, this.maxOutputBytes));
       let artifactPath: string | undefined;
-      if (claim.workItem.workflow !== "article" && result?.status === "completed") {
+      if (
+        claim.workItem.workflow !== "article"
+        && !(claim.workItem.workflow === "research" && claim.run.workflowId === "research")
+        && finalResult?.status === "completed"
+      ) {
         artifactPath = join(runDirectory, "final.txt");
         writeFileSync(artifactPath, input.output ?? "", { encoding: "utf8", flag: "wx", mode: 0o600 });
         chmodSync(artifactPath, 0o400);
@@ -1289,16 +1471,26 @@ export class Worker {
         }];
       }
       const retry =
-        result !== undefined &&
-        result.status !== "completed" &&
-        result.status !== "cancelled" &&
-        result.status !== "unsupported" &&
-        result.transient === true &&
+        finalResult !== undefined &&
+        finalResult.status !== "completed" &&
+        finalResult.status !== "cancelled" &&
+        finalResult.status !== "unsupported" &&
+        finalResult.transient === true &&
         this.repository.retryFailureCount(claim.workItem.id) < 1;
       try {
-        const finishedItem = retry
-          ? this.repository.finishRunAndRequeue(claim.run.id, claim.run.attemptToken, input)
-          : this.repository.finishRun(claim.run.id, claim.run.attemptToken, input);
+        let finishedItem;
+        if (researchCheckpoint === undefined) {
+          finishedItem = retry
+            ? this.repository.finishRunAndRequeue(claim.run.id, claim.run.attemptToken, input)
+            : this.repository.finishRun(claim.run.id, claim.run.attemptToken, input);
+        } else {
+          this.repository.assertRunAttemptActive(claim.run.id, claim.run.attemptToken);
+          finishedItem = this.repository.finishResearchRun(
+            claim.run.id,
+            claim.run.attemptToken,
+            researchCheckpoint,
+          );
+        }
         if (artifactPath !== undefined && finishedItem.state !== input.state) {
           unlinkSync(artifactPath);
           artifactPath = undefined;
