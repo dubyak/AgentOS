@@ -2490,9 +2490,12 @@ export class AgentRepository {
         },
         now,
       );
-      const packResultArtifacts = (effectiveResult.artifacts ?? []).filter((artifact) => (
-        artifact.kind === "coding.result"
-      ));
+      const workflowPack = workflowPackForDefinition(run.workflowId, run.workflowVersion);
+      const packResultArtifacts = workflowPack === undefined
+        ? []
+        : (effectiveResult.artifacts ?? []).filter((artifact) => (
+          artifact.kind === workflowPack.resultArtifactKind
+        ));
       for (const artifact of packResultArtifacts) {
         this.insertArtifact(run.workItemId, run.id, artifact, now);
       }
@@ -2542,7 +2545,7 @@ export class AgentRepository {
         }
       }
       for (const artifact of effectiveResult.artifacts ?? []) {
-        if (artifact.kind === "coding.result") continue;
+        if (workflowPack !== undefined && artifact.kind === workflowPack.resultArtifactKind) continue;
         this.insertArtifact(run.workItemId, run.id, artifact, now);
       }
       if (requeue && effectiveResult.state === "failed") {
@@ -3272,7 +3275,7 @@ export class AgentRepository {
       || !/^[0-9a-f]{64}$/.test(outputHash)
     ) return false;
     const run = this.requireRun(runId);
-    const pack = run.workItemId === workItemId && run.workflowId === "coding"
+    const pack = run.workItemId === workItemId
       ? workflowPackForDefinition(run.workflowId, run.workflowVersion)
       : undefined;
     if (pack === undefined || createHash("sha256").update(payload.output as string).digest("hex") !== outputHash) {

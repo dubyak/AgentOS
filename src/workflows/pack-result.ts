@@ -35,7 +35,7 @@ export interface WorkflowPackResultArtifact {
   readonly run_id: string;
   readonly invocation_id: string;
   readonly output_sha256: string;
-  readonly output: Readonly<z.infer<WorkflowPack["resultSchema"]>>;
+  readonly output: unknown;
 }
 
 function sha256(value: string): string {
@@ -87,7 +87,7 @@ function existingCheckpoint(
 export function parseWorkflowPackResult(
   pack: WorkflowPack,
   output: string,
-): Readonly<z.infer<typeof pack.resultSchema>> {
+): unknown {
   try {
     if (Buffer.byteLength(output, "utf8") > WORKFLOW_PACK_RESULT_LIMIT_BYTES) {
       throw new Error(`result exceeds ${WORKFLOW_PACK_RESULT_LIMIT_BYTES} bytes`);

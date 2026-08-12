@@ -1363,6 +1363,148 @@ describe("Worker", () => {
       .toMatchObject({ status: "passed", attemptCount: 1 });
   });
 
+  it("persists a redacted reviewable Slack draft artifact without a post action", async () => {
+    const slackToken = "xoxb-worker-slack-secret";
+    const { repo, directory } = createStore([slackToken]);
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Draft launch update",
+      workflow: "slack_task",
+      payload: {
+        instructions: "Draft the response.",
+        work_item: "Respond to the launch question.",
+        slack_thread: [{ ts: "1723420800.000100", author: "Maya", text: `Can we share timing? ${slackToken}` }],
+        channel_policy: { channel: "#launch-updates", guidance: "Use approved facts only." },
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([{
+      status: "completed",
+      artifacts: [],
+      output: JSON.stringify({
+        draft: `The rollout remains on track. ${slackToken}`,
+        channel: "#launch-updates",
+        thread_ts: "1723420800.000100",
+        curation: { decision: "hold", reason: "Awaiting reviewer approval." },
+      }),
+    }]);
+
+    await new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick();
+
+    const artifact = repo.listArtifacts(item.id).find(({ kind }) => kind === "slack.draft")!;
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repo.listRunStages(repo.listRuns(item.id)[0]!.id).map(({ stageKey }) => stageKey)).toEqual([
+      "prepare",
+      "execute",
+      "review",
+    ]);
+    expect(repo.listReviews(item.id)).toHaveLength(1);
+    expect(repo.listReviews(item.id)[0]).toMatchObject({ action: "agent.output", status: "pending" });
+    expect(repo.listReviews(item.id).map(({ action }) => action)).not.toContain("slack.post");
+    expect(adapter.prompts[0]).toContain("[1723420800.000100] Maya: [REDACTED]");
+    expect(adapter.prompts[0]).toContain("#launch-updates");
+    expect(adapter.prompts[0]).not.toContain(slackToken);
+    const persistedDraft = JSON.parse(readFileSync(artifact.path, "utf8"));
+    expect(JSON.stringify(persistedDraft)).not.toContain(slackToken);
+    expect(artifact.metadata).toMatchObject({
+      output_sha256: createHash("sha256").update(JSON.stringify(persistedDraft.output)).digest("hex"),
+    });
+  });
+
+  it("blocks a malformed Slack curation decision without creating a review", async () => {
+    const { repo, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Draft launch update",
+      workflow: "slack_task",
+      payload: {
+        instructions: "Draft the response.",
+        work_item: "Respond to the launch question.",
+        slack_thread: [{ ts: "1723420800.000100", author: "Maya", text: "Can we share timing?" }],
+        channel_policy: { channel: "#launch-updates", guidance: "Use approved facts only." },
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([{
+      status: "completed",
+      artifacts: [],
+      output: JSON.stringify({
+        draft: "The rollout remains on track.",
+        channel: "#launch-updates",
+        thread_ts: null,
+        curation: { decision: "send", reason: "Not a valid curation decision." },
+      }),
+    }]);
+
+    await new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick();
+
+    expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+    expect(repo.listReviews(item.id)).toEqual([]);
+    expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).not.toContain("slack.draft");
+  });
+
+  it("reloads the exact Slack snapshot after a stale prepare attempt and creates no post action", async () => {
+    const { repo, database, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Recover Slack draft",
+      workflow: "slack_task",
+      payload: {
+        instructions: "Draft the response.",
+        work_item: "Respond to the launch question.",
+        slack_thread: [{ ts: "1723420800.000100", author: "Maya", text: "Can we share timing?" }],
+        channel_policy: { channel: "#launch-updates", guidance: "Use approved facts only." },
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const originalTransition = repo.transitionRunStage.bind(repo);
+    let crashed = false;
+    repo.transitionRunStage = (...arguments_) => {
+      if (!crashed && arguments_[2] === "prepare" && arguments_[3] === "passed") {
+        crashed = true;
+        database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", arguments_[0]);
+        throw new RunAttemptNotActiveError();
+      }
+      return originalTransition(...arguments_);
+    };
+    const adapter = new RecordingFakeAdapter([{
+      status: "completed",
+      artifacts: [],
+      output: JSON.stringify({
+        draft: "The rollout remains on track.",
+        channel: "#launch-updates",
+        thread_ts: null,
+        curation: { decision: "hold", reason: "Awaiting reviewer approval." },
+      }),
+    }]);
+
+    await new Worker(repo, { adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000 }).tick();
+
+    const run = repo.listRuns(item.id)[0]!;
+    const manifestPath = join(directory, "runs", run.id, "workflow-pack-context.json");
+    const snapshot = readFileSync(manifestPath, "utf8");
+    expect(crashed).toBe(true);
+    expect(adapter.prompts).toEqual([]);
+    repo.transitionRunStage = originalTransition;
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000,
+      recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(readFileSync(manifestPath, "utf8")).toBe(snapshot);
+    expect(adapter.prompts).toHaveLength(1);
+    expect(adapter.prompts[0]).toContain("Can we share timing?");
+    expect(repo.listReviews(item.id).map(({ action }) => action)).not.toContain("slack.post");
+  });
+
   it("fails execute and skips review when a general adapter fails", async () => {
     const repo = createRepository();
     const item = enqueue(repo);

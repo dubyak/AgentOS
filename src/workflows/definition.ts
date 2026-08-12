@@ -205,6 +205,19 @@ const codingPackPolicy = {
   defaultMode: "plan",
 } as const;
 
+const slackTaskPolicy = {
+  ...generalPolicy,
+  defaultMode: "direct",
+  roles: {
+    executor: { selectors: [{ capability: "slack_draft" }] },
+  },
+  gates: {
+    plan: "not_required",
+    output: "required",
+    protectedActions: "required",
+  },
+} as const;
+
 const deliberateResearchPolicy = {
   ...deliberateGeneralPolicy,
   roles: {
@@ -226,6 +239,12 @@ const deliberateStages = [
   { key: "plan", kind: "agent", maxAttempts: 1 },
   { key: "synthesis", kind: "agent", maxAttempts: 1 },
   { key: "plan_review", kind: "human_gate", maxAttempts: 1 },
+  { key: "execute", kind: "agent", maxAttempts: 1 },
+  { key: "review", kind: "human_gate", maxAttempts: 1 },
+] as const;
+
+const directStages = [
+  { key: "prepare", kind: "deterministic", maxAttempts: 1 },
   { key: "execute", kind: "agent", maxAttempts: 1 },
   { key: "review", kind: "human_gate", maxAttempts: 1 },
 ] as const;
@@ -268,6 +287,14 @@ export const CODING_WORKFLOW_V3 = parseWorkflowDefinition({
   stages: deliberateStages,
   completionGate: "review",
   policy: codingPackPolicy,
+});
+
+export const SLACK_TASK_WORKFLOW_V1 = parseWorkflowDefinition({
+  id: "slack_task",
+  version: "1.0.0",
+  stages: directStages,
+  completionGate: "review",
+  policy: slackTaskPolicy,
 });
 
 export const RESEARCH_WORKFLOW_V1 = parseWorkflowDefinition({

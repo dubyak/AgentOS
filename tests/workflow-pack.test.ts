@@ -10,8 +10,18 @@ import {
   loadWorkflowPackContext,
   prepareWorkflowPackContext,
 } from "../src/workflows/pack-context.js";
-import { CODING_WORKFLOW_PACK, workflowPack, workflowPackForDefinition } from "../src/workflows/pack.js";
-import { CODING_WORKFLOW_V1, CODING_WORKFLOW_V2, CODING_WORKFLOW_V3 } from "../src/workflows/definition.js";
+import {
+  CODING_WORKFLOW_PACK,
+  SLACK_TASK_WORKFLOW_PACK,
+  workflowPack,
+  workflowPackForDefinition,
+} from "../src/workflows/pack.js";
+import {
+  CODING_WORKFLOW_V1,
+  CODING_WORKFLOW_V2,
+  CODING_WORKFLOW_V3,
+  SLACK_TASK_WORKFLOW_V1,
+} from "../src/workflows/definition.js";
 import { buildExecutionPrompt, buildPlanningPrompt } from "../src/runner/planning.js";
 
 const secret = "Bearer integration-secret";
@@ -20,6 +30,34 @@ const payload = {
   repository: "agentos/services/greeting Authorization: Bearer integration-secret",
   relevant_specs: ["docs/api.md Authorization: Bearer integration-secret"],
 };
+
+const slackToken = "xoxb-slack-pack-secret";
+const slackFixture = JSON.parse(readFileSync(
+  new URL("./fixtures/workflow-packs/slack.json", import.meta.url),
+  "utf8",
+)) as Record<string, unknown>;
+const { result: fixtureSlackResult, ...slackPayload } = slackFixture;
+
+function slackWorkItem() {
+  return workItemSchema.parse({
+    id: "slack-pack-item",
+    source: "test",
+    source_event_id: "slack-pack-1",
+    title: "Draft launch Slack response",
+    workflow: "slack_task",
+    payload: {
+      ...slackPayload,
+      slack_thread: [{
+        ts: "1723420800.000100",
+        author: "Maya",
+        text: `Can we share the rollout timing? ${slackToken}`,
+      }],
+    },
+    state: "ready",
+    created_at: "2026-08-12T00:00:00.000Z",
+    updated_at: "2026-08-12T00:00:00.000Z",
+  });
+}
 
 function codingWorkItem() {
   return workItemSchema.parse({
@@ -133,5 +171,64 @@ describe("Coding workflow pack", () => {
       summary: "Completed.", changes: [], verification: [], unexpected: true,
     }))).toThrow(/workflow pack result protocol/i);
     expect(() => parseWorkflowPackResult(CODING_WORKFLOW_PACK, "not json")).toThrow(/workflow pack result protocol/i);
+  });
+});
+
+describe("Slack workflow pack", () => {
+  it("registers the immutable direct Slack pack with its strict draft contract", () => {
+    expect(workflowPack("slack_task")).toBe(SLACK_TASK_WORKFLOW_PACK);
+    expect(SLACK_TASK_WORKFLOW_PACK.definitionVersion).toBe("1.0.0");
+    expect(SLACK_TASK_WORKFLOW_PACK.contextSources).toEqual([
+      "work_item",
+      "slack_thread",
+      "channel_policy",
+    ]);
+    expect(SLACK_TASK_WORKFLOW_PACK.executorCapabilities).toEqual(["slack_draft"]);
+    expect(SLACK_TASK_WORKFLOW_PACK.protectedActions).toEqual(["slack.post"]);
+    expect(SLACK_TASK_WORKFLOW_PACK.resultArtifactKind).toBe("slack.draft");
+    expect(SLACK_TASK_WORKFLOW_PACK.gates).toEqual({
+      plan: "not_required", output: "required", protectedActions: "required",
+    });
+    expect(Object.isFrozen(SLACK_TASK_WORKFLOW_PACK)).toBe(true);
+    expect(workflowPackForDefinition("slack_task", SLACK_TASK_WORKFLOW_V1.version))
+      .toBe(SLACK_TASK_WORKFLOW_PACK);
+  });
+
+  it("captures redacted Slack thread and channel policy in the direct prompt", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-slack-pack-"));
+    const item = slackWorkItem();
+    const repository = {
+      sanitizeForPersistence: (value: unknown) => JSON.parse(JSON.stringify(value).replaceAll(slackToken, "[REDACTED]")),
+      assertRunAttemptActive: () => ({ workItemId: item.id }),
+    };
+    try {
+      const prepared = prepareWorkflowPackContext(item, directory, repository, "attempt-1");
+      const prompt = buildExecutionPrompt({
+        workItem: item,
+        role: "executor",
+        approvedPlan: "Direct execution; produce a reviewable Slack candidate only.",
+        workflowPack: SLACK_TASK_WORKFLOW_PACK,
+        workflowContext: prepared.prompt,
+        sensitiveValues: [slackToken],
+      });
+
+      expect(prompt).toContain("Can we share the rollout timing? [REDACTED]");
+      expect(prompt).toContain("#launch-updates");
+      expect(prompt).not.toContain(slackToken);
+      expect(loadWorkflowPackContext(item, directory)).toEqual(prepared);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects malformed Slack curation decisions", () => {
+    expect(parseWorkflowPackResult(SLACK_TASK_WORKFLOW_PACK, JSON.stringify(fixtureSlackResult)))
+      .toMatchObject({ curation: { decision: "hold" } });
+    expect(() => parseWorkflowPackResult(SLACK_TASK_WORKFLOW_PACK, JSON.stringify({
+      draft: "Rollout remains on track.",
+      channel: "#launch-updates",
+      thread_ts: null,
+      curation: { decision: "send", reason: "Invalid decision." },
+    }))).toThrow(/workflow pack result protocol/i);
   });
 });

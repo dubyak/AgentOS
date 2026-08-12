@@ -1,0 +1,24 @@
+{
+  "instructions": "Draft a concise launch response.",
+  "work_item": "Answer the launch question with the current rollout timing.",
+  "slack_thread": [
+    {
+      "ts": "1723420800.000100",
+      "author": "Maya",
+      "text": "Can we share the rollout timing?"
+    }
+  ],
+  "channel_policy": {
+    "channel": "#launch-updates",
+    "guidance": "Keep the response factual and do not promise dates that are not approved."
+  },
+  "result": {
+    "draft": "The rollout remains on track, pending final approval.",
+    "channel": "#launch-updates",
+    "thread_ts": "1723420800.000100",
+    "curation": {
+      "decision": "hold",
+      "reason": "Awaiting reviewer approval."
+    }
+  }
+}

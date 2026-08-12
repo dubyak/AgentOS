@@ -3,7 +3,7 @@ import { z } from "zod";
 import { redactForPersistence } from "../core/redaction.js";
 import type { WorkItem } from "../core/schema.js";
 import type { WorkflowMode } from "../workflows/definition.js";
-import { CODING_RESULT_SHAPE, type WorkflowPack } from "../workflows/pack.js";
+import { CODING_RESULT_SHAPE, SLACK_TASK_RESULT_SHAPE, type WorkflowPack } from "../workflows/pack.js";
 
 const MAX_CONTEXT_BYTES = 160_000;
 
@@ -132,6 +132,15 @@ const CODING_RESULT_ENVELOPE = [
   CODING_RESULT_SHAPE,
 ].join("\n");
 
+const SLACK_TASK_RESULT_ENVELOPE = [
+  "Return exactly one JSON object and no surrounding prose.",
+  `For completion: {"status":"completed","output":${JSON.stringify(SLACK_TASK_RESULT_SHAPE)},"artifacts":[]}`,
+  'For blocking input: {"status":"needs_input","questions":[{"id":"<id>","prompt":"<question>"}],"reason":"<why input is required>","suggested_assumptions":[]}',
+  'For failure: {"status":"failed","error":"<error>","retryable":false}',
+  "The completed output must use exactly this inner JSON shape:",
+  SLACK_TASK_RESULT_SHAPE,
+].join("\n");
+
 export function workflowPackRolePrompt(
   pack: WorkflowPack | undefined,
   role: "planner" | "executor" | "direct",
@@ -142,6 +151,7 @@ export function workflowPackRolePrompt(
 export function executionResultEnvelope(workflow: string, pack?: WorkflowPack): string {
   if (workflow === "research") return RESEARCH_RESULT_ENVELOPE;
   if (pack?.workflowId === "coding") return CODING_RESULT_ENVELOPE;
+  if (pack?.workflowId === "slack_task") return SLACK_TASK_RESULT_ENVELOPE;
   return STANDARD_RESULT_ENVELOPE;
 }
 

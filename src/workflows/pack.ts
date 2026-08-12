@@ -5,14 +5,21 @@ import { z } from "zod";
 export const WORKFLOW_PACK_CONTEXT_LIMIT_BYTES = 120_000;
 export const WORKFLOW_PACK_RESULT_LIMIT_BYTES = 1_048_576;
 
-const sourceSchema = z.enum(["repository", "relevant_specs", "approved_plan"]);
+const sourceSchema = z.enum([
+  "repository",
+  "relevant_specs",
+  "approved_plan",
+  "work_item",
+  "slack_thread",
+  "channel_policy",
+]);
 const rolePromptSchema = z.strictObject({
   planner: z.string().trim().min(1),
   executor: z.string().trim().min(1),
   direct: z.string().trim().min(1),
 });
 const packGatesSchema = z.strictObject({
-  plan: z.literal("required"),
+  plan: z.enum(["required", "not_required"]),
   output: z.literal("required"),
   protectedActions: z.literal("required"),
 });
@@ -25,6 +32,7 @@ const packLimitsSchema = z.strictObject({
 });
 
 export const CODING_RESULT_SHAPE = '{"summary":"...","changes":[{"path":"...","purpose":"..."}],"verification":["..."]}';
+export const SLACK_TASK_RESULT_SHAPE = '{"draft":"...","channel":"...","thread_ts":null|"...","curation":{"decision":"post|hold|discard","reason":"..."}}';
 
 const codingResultSchema = z.strictObject({
   summary: z.string().trim().min(1),
@@ -35,11 +43,20 @@ const codingResultSchema = z.strictObject({
   verification: z.array(z.string().trim().min(1)),
 });
 
-export const workflowPackSchema = z.strictObject({
-  workflowId: z.literal("coding"),
-  definitionVersion: z.literal("3.0.0"),
+const slackTaskResultSchema = z.strictObject({
+  draft: z.string().trim().min(1),
+  channel: z.string().trim().min(1),
+  thread_ts: z.string().trim().min(1).nullable(),
+  curation: z.strictObject({
+    decision: z.enum(["post", "hold", "discard"]),
+    reason: z.string().trim().min(1),
+  }),
+});
+
+const workflowPackBaseSchema = z.strictObject({
   contextSources: z.array(sourceSchema).min(1),
   executorCapabilities: z.array(z.string().trim().min(1)).min(1),
+  protectedActions: z.array(z.string().trim().min(1)),
   outputReview: z.literal("required"),
   resultArtifactKind: z.string().trim().min(1),
   rolePrompts: rolePromptSchema,
@@ -47,18 +64,30 @@ export const workflowPackSchema = z.strictObject({
   limits: packLimitsSchema,
 });
 
+export const workflowPackSchema = z.discriminatedUnion("workflowId", [
+  workflowPackBaseSchema.extend({
+    workflowId: z.literal("coding"),
+    definitionVersion: z.literal("3.0.0"),
+  }),
+  workflowPackBaseSchema.extend({
+    workflowId: z.literal("slack_task"),
+    definitionVersion: z.literal("1.0.0"),
+  }),
+]);
+
 export interface WorkflowPack {
-  readonly workflowId: "coding";
-  readonly definitionVersion: "3.0.0";
-  readonly contextSources: readonly ("repository" | "relevant_specs" | "approved_plan")[];
+  readonly workflowId: "coding" | "slack_task";
+  readonly definitionVersion: "3.0.0" | "1.0.0";
+  readonly contextSources: readonly z.infer<typeof sourceSchema>[];
   readonly executorCapabilities: readonly string[];
+  readonly protectedActions: readonly string[];
   readonly outputReview: "required";
   readonly resultArtifactKind: string;
   readonly rolePrompts: Readonly<z.infer<typeof rolePromptSchema>>;
   readonly gates: Readonly<z.infer<typeof packGatesSchema>>;
   readonly limits: Readonly<z.infer<typeof packLimitsSchema>>;
   readonly contractHash: string;
-  readonly resultSchema: typeof codingResultSchema;
+  readonly resultSchema: z.ZodTypeAny;
 }
 
 function deepFreeze<T>(value: T): T {
@@ -74,6 +103,7 @@ const codingPackContract = workflowPackSchema.parse({
   definitionVersion: "3.0.0",
   contextSources: ["repository", "relevant_specs", "approved_plan"],
   executorCapabilities: ["coding"],
+  protectedActions: [],
   outputReview: "required",
   resultArtifactKind: "coding.result",
   rolePrompts: {
@@ -99,8 +129,39 @@ export const CODING_WORKFLOW_PACK: WorkflowPack = deepFreeze({
   resultSchema: codingResultSchema,
 });
 
+const slackTaskPackContract = workflowPackSchema.parse({
+  workflowId: "slack_task",
+  definitionVersion: "1.0.0",
+  contextSources: ["work_item", "slack_thread", "channel_policy"],
+  executorCapabilities: ["slack_draft"],
+  protectedActions: ["slack.post"],
+  outputReview: "required",
+  resultArtifactKind: "slack.draft",
+  rolePrompts: {
+    planner: `Draft only a reviewable Slack candidate. The completed output must use exactly ${SLACK_TASK_RESULT_SHAPE}.`,
+    executor: `Draft only a reviewable Slack candidate. Do not post or dispatch it. The completed output must use exactly ${SLACK_TASK_RESULT_SHAPE}.`,
+    direct: `Draft only a reviewable Slack candidate. Do not post or dispatch it. The completed output must use exactly ${SLACK_TASK_RESULT_SHAPE}.`,
+  },
+  gates: { plan: "not_required", output: "required", protectedActions: "required" },
+  limits: {
+    clarificationRounds: 3,
+    planRevisions: 2,
+    outputRevisions: 2,
+    contextBytes: WORKFLOW_PACK_CONTEXT_LIMIT_BYTES,
+    resultBytes: WORKFLOW_PACK_RESULT_LIMIT_BYTES,
+  },
+});
+
+export const SLACK_TASK_WORKFLOW_PACK: WorkflowPack = deepFreeze({
+  ...slackTaskPackContract,
+  contractHash: createHash("sha256").update(JSON.stringify(slackTaskPackContract)).digest("hex"),
+  resultSchema: slackTaskResultSchema,
+});
+
 export function workflowPack(workflowId: string): WorkflowPack | undefined {
-  return workflowId === "coding" ? CODING_WORKFLOW_PACK : undefined;
+  if (workflowId === "coding") return CODING_WORKFLOW_PACK;
+  if (workflowId === "slack_task") return SLACK_TASK_WORKFLOW_PACK;
+  return undefined;
 }
 
 export function workflowPackForDefinition(

@@ -551,7 +551,7 @@ function directPrompt(
   const directRolePrompt = workflowPackRolePrompt(pack, "direct");
   if (directRolePrompt !== undefined) sections.push("## Workflow role contract", directRolePrompt);
   if (pack !== undefined) {
-    sections.push("## Required result envelope", executionResultEnvelope("coding", pack));
+    sections.push("## Required result envelope", executionResultEnvelope(claim.workItem.workflow, pack));
   }
   if (claim.workItem.workflow === "research") {
     sections.push("## Required result envelope", executionResultEnvelope("research"));

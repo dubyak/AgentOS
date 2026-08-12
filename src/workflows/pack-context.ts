@@ -24,14 +24,14 @@ const manifestSchema = z.strictObject({
   manifest_version: z.literal(1),
   work_item_id: z.string().min(1),
   source_event_id: z.string().min(1),
-  workflow: z.literal("coding"),
+  workflow: z.enum(["coding", "slack_task"]),
   pack_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/),
   stored_limit_bytes: z.literal(WORKFLOW_PACK_CONTEXT_LIMIT_BYTES),
   total_bytes: z.number().int().nonnegative().max(WORKFLOW_PACK_CONTEXT_LIMIT_BYTES),
   prompt: z.string(),
   prompt_sha256: z.string().regex(/^[0-9a-f]{64}$/),
   sources: z.array(z.strictObject({
-    source: z.enum(["repository", "relevant_specs"]),
+    source: z.enum(["repository", "relevant_specs", "work_item", "slack_thread", "channel_policy"]),
     bytes: z.number().int().nonnegative(),
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
   })),
@@ -43,8 +43,25 @@ const codingPayloadSchema = z.strictObject({
   relevant_specs: z.array(z.string().trim().min(1)).max(100),
 });
 
+const slackTaskPayloadSchema = z.strictObject({
+  instructions: z.string(),
+  work_item: z.string().trim().min(1),
+  slack_thread: z.array(z.strictObject({
+    ts: z.string().trim().min(1),
+    author: z.string().trim().min(1),
+    text: z.string().trim().min(1),
+  })).min(1).max(100),
+  channel_policy: z.strictObject({
+    channel: z.string().trim().min(1),
+    guidance: z.string().trim().min(1),
+  }),
+});
+
+const workflowPackPayloadSchema = z.union([codingPayloadSchema, slackTaskPayloadSchema]);
+type WorkflowPackPayload = z.infer<typeof workflowPackPayloadSchema>;
+
 export interface WorkflowPackSourceDescriptor {
-  readonly source: "repository" | "relevant_specs";
+  readonly source: "repository" | "relevant_specs" | "work_item" | "slack_thread" | "channel_policy";
   readonly bytes: number;
   readonly sha256: string;
 }
@@ -100,11 +117,18 @@ function frozen<T>(value: T): T {
   return value;
 }
 
-function parsePayload(item: WorkItem): z.infer<typeof codingPayloadSchema> {
-  if (item.workflow !== "coding") throw blocked("Workflow pack context requires a Coding work item");
-  const parsed = codingPayloadSchema.safeParse(item.payload);
-  if (!parsed.success) throw blocked("Coding workflow pack payload is invalid");
-  return parsed.data;
+function parsePayload(item: WorkItem): WorkflowPackPayload {
+  if (item.workflow === "coding") {
+    const parsed = codingPayloadSchema.safeParse(item.payload);
+    if (!parsed.success) throw blocked("Coding workflow pack payload is invalid");
+    return parsed.data;
+  }
+  if (item.workflow === "slack_task") {
+    const parsed = slackTaskPayloadSchema.safeParse(item.payload);
+    if (!parsed.success) throw blocked("Slack workflow pack payload is invalid");
+    return parsed.data;
+  }
+  throw blocked("Workflow pack context requires a declarative pack work item");
 }
 
 function physicalFile(path: string, label: string, maximum: number): Buffer {
@@ -167,7 +191,7 @@ function immutableWrite(runDirectory: string, content: Buffer, attemptToken: str
   }
 }
 
-function promptFor(payload: z.infer<typeof codingPayloadSchema>): string {
+function codingPromptFor(payload: z.infer<typeof codingPayloadSchema>): string {
   return [
     "# Coding workflow context",
     "Use only the approved repository boundary and relevant specifications below.",
@@ -177,6 +201,49 @@ function promptFor(payload: z.infer<typeof codingPayloadSchema>): string {
     "## Relevant specifications",
     ...payload.relevant_specs.map((specification) => `- ${specification}`),
   ].join("\n");
+}
+
+function slackPromptFor(payload: z.infer<typeof slackTaskPayloadSchema>): string {
+  return [
+    "# Slack drafting workflow context",
+    "Produce a reviewable draft or curation candidate only. Do not post, dispatch, authenticate, or mutate any external service.",
+    "## Work item",
+    payload.work_item,
+    "## Slack thread",
+    ...payload.slack_thread.map((message) => `[${message.ts}] ${message.author}: ${message.text}`),
+    "## Channel policy",
+    `Channel: ${payload.channel_policy.channel}`,
+    payload.channel_policy.guidance,
+  ].join("\n");
+}
+
+function promptFor(payload: WorkflowPackPayload): string {
+  return "repository" in payload ? codingPromptFor(payload) : slackPromptFor(payload);
+}
+
+function sourcesFor(payload: WorkflowPackPayload): WorkflowPackSourceDescriptor[] {
+  if ("repository" in payload) {
+    return [
+      { source: "repository", bytes: bytes(payload.repository), sha256: sha256(payload.repository) },
+      { source: "relevant_specs", bytes: bytes(JSON.stringify(payload.relevant_specs)), sha256: sha256(JSON.stringify(payload.relevant_specs)) },
+    ];
+  }
+  return [
+    { source: "work_item", bytes: bytes(payload.work_item), sha256: sha256(payload.work_item) },
+    { source: "slack_thread", bytes: bytes(JSON.stringify(payload.slack_thread)), sha256: sha256(JSON.stringify(payload.slack_thread)) },
+    { source: "channel_policy", bytes: bytes(JSON.stringify(payload.channel_policy)), sha256: sha256(JSON.stringify(payload.channel_policy)) },
+  ];
+}
+
+function hasExpectedSources(
+  workflow: "coding" | "slack_task",
+  sources: readonly WorkflowPackSourceDescriptor[],
+): boolean {
+  const expected = workflow === "coding"
+    ? ["repository", "relevant_specs"]
+    : ["work_item", "slack_thread", "channel_policy"];
+  return sources.length === expected.length
+    && sources.every(({ source }, index) => source === expected[index]);
 }
 
 function contextFromManifest(
@@ -203,22 +270,22 @@ export function prepareWorkflowPackContext(
   if (workflowPack(item.workflow) === undefined) throw blocked("Workflow has no declarative pack");
   const parsed = parsePayload(item);
   const sanitized = repository.sanitizeForPersistence(parsed);
-  const safe = codingPayloadSchema.safeParse(sanitized);
-  if (!safe.success) throw blocked("Redacted Coding workflow pack payload is invalid");
+  const safe = workflowPackPayloadSchema.safeParse(sanitized);
+  if (!safe.success) throw blocked("Redacted workflow pack payload is invalid");
+  if ((item.workflow === "coding") !== ("repository" in safe.data)) {
+    throw blocked("Redacted workflow pack payload does not match the work item");
+  }
   const prompt = promptFor(safe.data);
   const totalBytes = bytes(prompt);
   if (totalBytes > WORKFLOW_PACK_CONTEXT_LIMIT_BYTES) {
     throw blocked(`Workflow pack context exceeds ${WORKFLOW_PACK_CONTEXT_LIMIT_BYTES} bytes`);
   }
-  const sources = [
-    { source: "repository" as const, bytes: bytes(safe.data.repository), sha256: sha256(safe.data.repository) },
-    { source: "relevant_specs" as const, bytes: bytes(JSON.stringify(safe.data.relevant_specs)), sha256: sha256(JSON.stringify(safe.data.relevant_specs)) },
-  ];
+  const sources = sourcesFor(safe.data);
   const manifest = manifestSchema.parse({
     manifest_version: 1,
     work_item_id: item.id,
     source_event_id: item.source_event_id,
-    workflow: "coding",
+    workflow: item.workflow,
     pack_contract_sha256: workflowPack(item.workflow)!.contractHash,
     stored_limit_bytes: WORKFLOW_PACK_CONTEXT_LIMIT_BYTES,
     total_bytes: totalBytes,
@@ -256,6 +323,9 @@ export function loadWorkflowPackContext(
   }
   if (manifest.work_item_id !== item.id || manifest.source_event_id !== item.source_event_id || manifest.workflow !== item.workflow) {
     throw blocked("Workflow pack context manifest identity does not match the work item");
+  }
+  if (!hasExpectedSources(manifest.workflow, manifest.sources)) {
+    throw blocked("Workflow pack context manifest sources do not match the frozen pack");
   }
   if (repository !== undefined) {
     const matching = repository.listArtifacts(item.id).filter((artifact) => artifact.path === manifestPath);

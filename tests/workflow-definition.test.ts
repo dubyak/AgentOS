@@ -8,6 +8,7 @@ import {
   GENERAL_WORKFLOW_V2,
   GENERAL_WORKFLOW_V3,
   RESEARCH_WORKFLOW_V1,
+  SLACK_TASK_WORKFLOW_V1,
   parseWorkflowDefinition,
 } from "../src/workflows/definition.js";
 
@@ -141,6 +142,24 @@ describe("workflow definitions", () => {
       },
     });
     expect(Object.isFrozen(CODING_WORKFLOW_V3)).toBe(true);
+  });
+
+  it("defines the immutable direct Slack drafting workflow without planning stages", () => {
+    expect(SLACK_TASK_WORKFLOW_V1).toMatchObject({
+      id: "slack_task",
+      version: "1.0.0",
+      stages: [
+        { key: "prepare" },
+        { key: "execute" },
+        { key: "review" },
+      ],
+      policy: {
+        defaultMode: "direct",
+        roles: { executor: { selectors: [{ capability: "slack_draft" }] } },
+        gates: { plan: "not_required", output: "required", protectedActions: "required" },
+      },
+    });
+    expect(Object.isFrozen(SLACK_TASK_WORKFLOW_V1)).toBe(true);
   });
 
   it("defines an immutable deliberate Research workflow with both public-web executor capabilities", () => {
