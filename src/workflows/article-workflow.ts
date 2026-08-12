@@ -7,7 +7,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
@@ -232,6 +231,7 @@ export class ArticleWorkflow {
     runDirectory: string,
     prompt: string,
     workflowPackContractHash: string,
+    invocationId: string,
   ): void {
     const hash = createHash("sha256").update(prompt, "utf8").digest("hex");
     const contextDirectory = join(runDirectory, "article-context");
@@ -242,17 +242,14 @@ export class ArticleWorkflow {
       prompt_sha256: hash,
     }, null, 2)}\n`;
     try {
-      const committed = readdirSync(invocationDirectory).some((entry) => {
-        if (!entry.endsWith(".json")) return false;
-        try {
-          const value = JSON.parse(readImmutable(join(invocationDirectory, entry))) as Record<string, unknown>;
-          return value.workflow_pack_contract_sha256 === workflowPackContractHash
-            && value.prompt_sha256 === hash;
-        } catch {
-          return false;
-        }
-      });
-      if (!committed || readImmutable(join(directory, `${hash}.json`)) !== snapshotContent) {
+      const commitmentPath = join(invocationDirectory, `${invocationId}.json`);
+      const commitment = JSON.parse(readImmutable(commitmentPath)) as Record<string, unknown>;
+      if (
+        commitment.invocation_id !== invocationId
+        || commitment.workflow_pack_contract_sha256 !== workflowPackContractHash
+        || commitment.prompt_sha256 !== hash
+        || readImmutable(join(directory, `${hash}.json`)) !== snapshotContent
+      ) {
         throw new Error("missing provider prompt snapshot");
       }
     } catch {
@@ -260,24 +257,6 @@ export class ArticleWorkflow {
         "Article provider prompt snapshot is missing or does not match the recovered prompt",
       );
     }
-  }
-
-  hasProviderPromptSnapshot(runDirectory: string): boolean {
-    for (const directory of [
-      join(runDirectory, "article-context", "provider-prompts"),
-      join(runDirectory, "article-context", "provider-prompt-invocations"),
-    ]) {
-      try {
-        const status = lstatSync(directory);
-        if (status.isSymbolicLink() || !status.isDirectory()) {
-          throw new ArticleWorkflowBlockedError("Article provider prompt snapshot is invalid");
-        }
-        return true;
-      } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-      }
-    }
-    return false;
   }
 
   complete(

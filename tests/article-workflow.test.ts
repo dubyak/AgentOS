@@ -10,7 +10,6 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +22,8 @@ import { openDatabase } from "../src/db/database.js";
 import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
 import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
-import { ProfileRegistry } from "../src/runner/profile-registry.js";
+import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-registry.js";
+import { profileHash } from "../src/runner/profile.js";
 import { parseAgentResultEnvelope } from "../src/runner/result-contract.js";
 import { Worker } from "../src/runner/worker.js";
 import { ArticleWorkflow } from "../src/workflows/article-workflow.js";
@@ -177,6 +177,30 @@ function workerFor(
   });
 }
 
+function startArticleProviderInvocation(
+  fixture: ReturnType<typeof createFixture>,
+  run: { id: string; attemptToken: string },
+) {
+  const stages = fixture.repository.listRunStages(run.id);
+  const execute = stages.find(({ stageKey }) => stageKey === "execute")!;
+  for (const stage of stages.filter(({ position }) => position < execute.position)) {
+    if (stage.status === "pending" || stage.status === "retrying") {
+      fixture.repository.transitionRunStage(run.id, run.attemptToken, stage.stageKey, "running");
+      fixture.repository.transitionRunStage(run.id, run.attemptToken, stage.stageKey, "passed");
+    }
+  }
+  if (execute.status === "pending" || execute.status === "retrying") {
+    fixture.repository.transitionRunStage(run.id, run.attemptToken, "execute", "running");
+  }
+  const profile = defaultProfileRegistry.profiles.find(({ id }) => id === "fake")!;
+  return fixture.repository.startAgentInvocation(run.id, run.attemptToken, {
+    workItemId: fixture.item.id,
+    stageKey: "execute",
+    role: "executor",
+    resolvedProfile: { profile, profileHash: profileHash(profile) },
+  });
+}
+
 describe("article workflow orchestration", () => {
   it("blocks an execution-only profile before Article provider launch", async () => {
     const profileRegistry = new ProfileRegistry([{
@@ -314,7 +338,7 @@ describe("article workflow orchestration", () => {
       .toHaveLength(1);
   });
 
-  it.each(["mutated", "deleted"] as const)(
+  it.each(["swapped_commitment", "deleted"] as const)(
     "blocks recovered Article provider launch when its prompt snapshot is %s",
     async (change) => {
       const fixture = createFixture();
@@ -339,6 +363,10 @@ describe("article workflow orchestration", () => {
       fixture.repository.recordRunArtifact = originalRecordArtifact;
 
       const staleRun = fixture.repository.listRuns(fixture.item.id)[0]!;
+      const firstInvocation = startArticleProviderInvocation(fixture, staleRun);
+      const secondInvocation = change === "swapped_commitment"
+        ? startArticleProviderInvocation(fixture, staleRun)
+        : undefined;
       const runDirectory = join(fixture.runtimeDirectory, "runs", staleRun.id);
       const prepared = new ArticleWorkflow({
         vaultRoot: fixture.vaultRoot,
@@ -364,7 +392,7 @@ describe("article workflow orchestration", () => {
         runDirectory,
         prepared.prompt,
         ARTICLE_WORKFLOW_PACK.contractHash,
-        staleRun.id,
+        firstInvocation.id,
       );
       const promptDirectory = join(
         fixture.runtimeDirectory,
@@ -373,12 +401,39 @@ describe("article workflow orchestration", () => {
         "article-context",
         "provider-prompts",
       );
-      const promptSnapshot = join(promptDirectory, readdirSync(promptDirectory)[0]!);
-      if (change === "mutated") {
-        renameSync(promptSnapshot, join(promptDirectory, `${"c".repeat(64)}.json`));
+      const invocationDirectory = join(
+        fixture.runtimeDirectory,
+        "runs",
+        staleRun.id,
+        "article-context",
+        "provider-prompt-invocations",
+      );
+      if (change === "swapped_commitment") {
+        new ArticleWorkflow({
+          vaultRoot: fixture.vaultRoot,
+          wikiRoot: fixture.wikiRoot,
+          contextMaxBytes: 160_000,
+        }).freezeProviderPrompt(
+          runDirectory,
+          prepared.prompt,
+          ARTICLE_WORKFLOW_PACK.contractHash,
+          secondInvocation!.id,
+        );
+        const firstPath = join(invocationDirectory, `${firstInvocation.id}.json`);
+        const secondPath = join(invocationDirectory, `${secondInvocation!.id}.json`);
+        const temporaryPath = join(invocationDirectory, "swap.json");
+        renameSync(firstPath, temporaryPath);
+        renameSync(secondPath, firstPath);
+        renameSync(temporaryPath, secondPath);
       } else {
-        unlinkSync(promptSnapshot);
+        rmSync(promptDirectory, { recursive: true, force: true });
+        rmSync(invocationDirectory, { recursive: true, force: true });
       }
+      fixture.database.prepare(`
+        UPDATE run_stages
+        SET attempt_count = 0
+        WHERE run_id = ? AND stage_key = 'execute'
+      `).run(staleRun.id);
       fixture.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
         .run("2000-01-01T00:00:00.000Z", staleRun.id);
 

@@ -1137,16 +1137,22 @@ export class Worker {
               total_bytes: prepared.context.totalBytes,
             });
           }
-          if (
-            options.recovered
+          const recoveredExecutionInvocation = options.recovered
             && options.interactionGateId === undefined
             && activeWorkflowPack?.workflowId === "article"
-            && this.articleWorkflow.hasProviderPromptSnapshot(runDirectory)
-          ) {
+            ? this.repository.listAgentInvocations(claim.workItem.id, claim.run.id)
+              .filter(({ stageKey }) => stageKey === "execute")
+              .at(-1)
+            : undefined;
+          const articleContractHash = activeWorkflowPack?.workflowId === "article"
+            ? activeWorkflowPack.contractHash
+            : undefined;
+          if (recoveredExecutionInvocation !== undefined && articleContractHash !== undefined) {
             this.articleWorkflow.validateProviderPrompt(
               runDirectory,
               prepared.prompt,
-              activeWorkflowPack.contractHash,
+              articleContractHash,
+              recoveredExecutionInvocation.id,
             );
           }
           if (options.recoverArticleOutput) {
