@@ -1586,6 +1586,28 @@ describe("AgentRepository", () => {
       "pending",
       "skipped",
     ]);
+
+    const deliberateYolo = repository.ingest({
+      ...generalEnvelope,
+      source_event_id: "general-deliberate-yolo",
+      mode: "deliberate",
+      yolo: true,
+    });
+    repository.transition(deliberateYolo.id, "ready");
+    const deliberateYoloClaim = repository.claimNext({ engine: "fake" })!;
+    expect(deliberateYoloClaim.run).toMatchObject({
+      workflowVersion: "2.0.0",
+      selectedMode: "deliberate",
+      resolvedMode: "direct",
+      yolo: true,
+    });
+    expect(repository.listRunStages(deliberateYoloClaim.run.id).map((stage) => stage.status)).toEqual([
+      "pending",
+      "skipped",
+      "skipped",
+      "pending",
+      "skipped",
+    ]);
   });
 
   it("reads a frozen run policy without recomputing it from the workflow registry", () => {

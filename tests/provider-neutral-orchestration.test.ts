@@ -148,6 +148,64 @@ describe("provider-neutral orchestration acceptance", () => {
     );
   });
 
+  it("honors a pinned planner and reports typed diversity insufficiency", () => {
+    const profiles = new ProfileRegistry([
+      parseAgentProfile({
+        id: "codex_local",
+        version: "1.0.0",
+        adapter: "codex_cli",
+        providerFamily: "openai",
+        authMode: "subscription",
+        executionLocation: "local",
+        capabilities: ["planning"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "anthropic_planner",
+        version: "1.0.0",
+        adapter: "claude_code_cli",
+        providerFamily: "anthropic",
+        authMode: "subscription",
+        executionLocation: "local",
+        capabilities: ["planning"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+    ]);
+    const request = {
+      role: "planner",
+      requiredCapabilities: ["planning"],
+      classification: "internal" as const,
+      requestedEngine: "codex",
+    };
+    const availability = {
+      codex_local: { status: "ready" as const },
+      anthropic_planner: { status: "ready" as const },
+    };
+
+    expect(profiles.resolveDiverse(request, availability, 1).map(({ profile }) => profile.id))
+      .toEqual(["codex_local"]);
+    expect(() => profiles.resolveDiverse(request, availability, 2)).toThrow(
+      expect.objectContaining({ code: "insufficient_provider_diversity" } satisfies Partial<ProfileSelectionError>),
+    );
+    expect(() => profiles.resolveDiverse({ ...request, requestedEngine: "unknown" }, availability, 1)).toThrow(
+      expect.objectContaining({ code: "unknown_requested_engine" } satisfies Partial<ProfileSelectionError>),
+    );
+    expect(() => profiles.resolveDiverse(request, {
+      ...availability,
+      codex_local: { status: "unavailable", reason: "fixture offline" },
+    }, 1)).toThrow(
+      expect.objectContaining({ code: "requested_engine_unavailable" } satisfies Partial<ProfileSelectionError>),
+    );
+    expect(() => profiles.resolveDiverse({
+      ...request,
+      requiredCapabilities: ["synthesis"],
+    }, availability, 1)).toThrow(
+      expect.objectContaining({ code: "requested_engine_incompatible" } satisfies Partial<ProfileSelectionError>),
+    );
+  });
+
   it("freezes an explicit deliberate intake on the deliberate workflow definition", () => {
     const database = openDatabase(":memory:");
     try {

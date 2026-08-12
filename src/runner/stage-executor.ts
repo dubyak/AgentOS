@@ -146,6 +146,7 @@ export async function executeGeneralStages(
     requiredCapabilities: invocationSpec?.requiredCapabilities
       ?? definition.policy?.roles.executor.selectors.map(({ capability }) => capability)
       ?? ["execution"],
+    resolvedProfile: invocationSpec?.resolvedProfile,
   });
   return handlers.execute(started?.profile, started?.invocation);
 }

@@ -118,6 +118,14 @@ export class ProfileRegistry {
     if (!Number.isSafeInteger(count) || count < 1) {
       throw new Error("Diverse profile selection count must be a positive integer");
     }
+    if (parsedRequest.requestedEngine !== undefined) {
+      const profile = this.resolve(parsedRequest, parsedAvailability);
+      if (count === 1) return Object.freeze([profile]);
+      throw new ProfileSelectionError(
+        "insufficient_provider_diversity",
+        `Pinned profile ${profile.profile.id} provides one provider family; need ${count}`,
+      );
+    }
     const families = new Set<string>();
     const selected: ResolvedAgentProfile[] = [];
     for (const profile of this.profiles) {

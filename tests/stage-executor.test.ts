@@ -133,6 +133,24 @@ describe("executeGeneralStages", () => {
     expect(calls).toEqual(["start", "launch"]);
   });
 
+  it("forwards an explicitly resolved profile to the invocation callback", async () => {
+    const { repository, claim } = createClaim();
+    const resolvedProfile = { profile: { id: "pinned-executor" }, profileHash: "pinned-hash" } as ResolvedAgentProfile;
+
+    await executeGeneralStages(repository, claim, {
+      prepare: () => {},
+      startInvocation: async (spec) => {
+        expect(spec.resolvedProfile).toBe(resolvedProfile);
+        return { profile: resolvedProfile, invocation: { id: "pinned-invocation" } as AgentInvocationRecord };
+      },
+      execute: async () => ({ status: "completed", artifacts: [], output: "draft", exitCode: 0 }),
+    }, undefined, {
+      role: "executor",
+      requiredCapabilities: ["execution"],
+      resolvedProfile,
+    });
+  });
+
   it("runs prepare before starting execute", async () => {
     const { repository, claim } = createClaim();
     const calls: string[] = [];

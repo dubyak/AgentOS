@@ -623,8 +623,9 @@ function mapHumanGate(row: Row): HumanGateRecord {
 function claimWorkflowDefinition(
   workflowId: string,
   mode: WorkflowMode,
+  yolo: boolean,
 ): WorkflowDefinition | undefined {
-  return workflowDefinitionForMode(workflowId, mode);
+  return workflowDefinitionForMode(workflowId, yolo ? "direct" : mode);
 }
 
 function isFrozenApplicabilitySkip(
@@ -1636,12 +1637,13 @@ export class AgentRepository {
       const attemptNumber = numberValue(attemptRow!, "attempts") + 1;
       const workflow = value(candidate, "workflow");
       const selectedMode = (optionalString(candidate, "mode_override") ?? "workflow_default") as WorkflowMode;
-      const definition = claimWorkflowDefinition(workflow, selectedMode);
+      const yolo = booleanValue(candidate, "yolo");
+      const definition = claimWorkflowDefinition(workflow, selectedMode, yolo);
       const policy = definition === undefined
         ? undefined
         : resolveWorkflowPolicy(definition, {
             mode: selectedMode,
-            yolo: booleanValue(candidate, "yolo"),
+            yolo,
           });
       if (definition) this.registerWorkflowDefinition(definition, now);
 
