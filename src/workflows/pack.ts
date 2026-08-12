@@ -17,6 +17,9 @@ const sourceSchema = z.enum([
   "meeting_transcript",
   "attendees",
   "linked_material",
+  "objectives",
+  "constraints",
+  "evidence",
 ]);
 const rolePromptSchema = z.strictObject({
   planner: z.string().trim().min(1),
@@ -40,6 +43,7 @@ export const CODING_RESULT_SHAPE = '{"summary":"...","changes":[{"path":"...","p
 export const SLACK_TASK_RESULT_SHAPE = '{"draft":"...","channel":"...","thread_ts":null|"...","curation":{"decision":"post|hold|discard","reason":"..."}}';
 export const MEETING_FOLLOWUP_RESULT_SHAPE = '{"summary":"...","decisions":["..."],"action_items":[{"owner":"...","task":"...","due":"..."}],"follow_up_draft":"..."}';
 export const PRESENTATION_RESULT_SHAPE = '{"title":"...","slides":[{"title":"...","body":["..."],"speaker_notes":"..."}],"review_checklist":["..."]}';
+export const STRATEGY_RESULT_SHAPE = '{"recommendation":"...","options":[{"name":"...","tradeoffs":["..."]}],"assumptions":["..."],"next_steps":["..."]}';
 
 const codingResultSchema = z.strictObject({
   summary: z.string().trim().min(1),
@@ -92,6 +96,16 @@ const presentationResultSchema = z.strictObject({
   review_checklist: z.array(z.string().trim().min(1)).min(1),
 });
 
+const strategyResultSchema = z.strictObject({
+  recommendation: z.string().trim().min(1),
+  options: z.array(z.strictObject({
+    name: z.string().trim().min(1),
+    tradeoffs: z.array(z.string().trim().min(1)).min(1),
+  })).min(1),
+  assumptions: z.array(z.string().trim().min(1)),
+  next_steps: z.array(z.string().trim().min(1)).min(1),
+});
+
 const workflowPackBaseSchema = z.strictObject({
   contextSources: z.array(sourceSchema).min(1),
   executorCapabilities: z.array(z.string().trim().min(1)).min(1),
@@ -120,10 +134,14 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     workflowId: z.literal("presentation"),
     definitionVersion: z.literal("1.0.0"),
   }),
+  workflowPackBaseSchema.extend({
+    workflowId: z.literal("strategy"),
+    definitionVersion: z.literal("1.0.0"),
+  }),
 ]);
 
 export interface WorkflowPack {
-  readonly workflowId: "coding" | "slack_task" | "meeting_followup" | "presentation";
+  readonly workflowId: "coding" | "slack_task" | "meeting_followup" | "presentation" | "strategy";
   readonly definitionVersion: "3.0.0" | "1.0.0";
   readonly contextSources: readonly z.infer<typeof sourceSchema>[];
   readonly executorCapabilities: readonly string[];
@@ -263,11 +281,41 @@ export const PRESENTATION_WORKFLOW_PACK: WorkflowPack = deepFreeze({
   resultSchema: presentationResultSchema,
 });
 
+const strategyPackContract = workflowPackSchema.parse({
+  workflowId: "strategy",
+  definitionVersion: "1.0.0",
+  contextSources: ["work_item", "objectives", "constraints", "evidence"],
+  executorCapabilities: ["planning", "synthesis", "strategy"],
+  protectedActions: [],
+  outputReview: "required",
+  resultArtifactKind: "strategy.memo",
+  rolePrompts: {
+    planner: `Prepare a reviewable strategy plan only. Do not take, request, or dispatch any external action. The completed output must use exactly ${STRATEGY_RESULT_SHAPE}.`,
+    executor: `Produce a reviewable strategy memo only. Do not take, request, or dispatch any external action. The completed output must use exactly ${STRATEGY_RESULT_SHAPE}.`,
+    direct: `Produce a reviewable strategy memo only. Do not take, request, or dispatch any external action. The completed output must use exactly ${STRATEGY_RESULT_SHAPE}.`,
+  },
+  gates: { plan: "required", output: "required", protectedActions: "required" },
+  limits: {
+    clarificationRounds: 3,
+    planRevisions: 2,
+    outputRevisions: 2,
+    contextBytes: WORKFLOW_PACK_CONTEXT_LIMIT_BYTES,
+    resultBytes: WORKFLOW_PACK_RESULT_LIMIT_BYTES,
+  },
+});
+
+export const STRATEGY_WORKFLOW_PACK: WorkflowPack = deepFreeze({
+  ...strategyPackContract,
+  contractHash: createHash("sha256").update(JSON.stringify(strategyPackContract)).digest("hex"),
+  resultSchema: strategyResultSchema,
+});
+
 export function workflowPack(workflowId: string): WorkflowPack | undefined {
   if (workflowId === "coding") return CODING_WORKFLOW_PACK;
   if (workflowId === "slack_task") return SLACK_TASK_WORKFLOW_PACK;
   if (workflowId === "meeting_followup") return MEETING_FOLLOWUP_WORKFLOW_PACK;
   if (workflowId === "presentation") return PRESENTATION_WORKFLOW_PACK;
+  if (workflowId === "strategy") return STRATEGY_WORKFLOW_PACK;
   return undefined;
 }
 

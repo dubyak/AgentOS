@@ -22,6 +22,7 @@ export const WORKFLOWS = [
   "slack_task",
   "research",
   "coding",
+  "strategy",
 ] as const;
 
 export const CLASSIFICATIONS = ["public", "internal", "confidential", "restricted"] as const;

@@ -1262,6 +1262,103 @@ describe("Worker", () => {
     expect(profileRepository.getWorkItem(item.id)?.state).toBe("completed");
   });
 
+  it("recovers an approved Strategy plan into one immutable memo and output review", async () => {
+    const strategySecret = "strategy-evidence-secret";
+    const { database, directory } = createStore([strategySecret]);
+    const profiles = new ProfileRegistry([
+      {
+        id: "strategy_planner_a", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "planner-a", authMode: "subscription", executionLocation: "local",
+        capabilities: ["planning"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "strategy_planner_b", version: "1.0.0", adapter: "claude_code_cli",
+        providerFamily: "planner-b", authMode: "subscription", executionLocation: "local",
+        capabilities: ["planning"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "strategy_synthesizer", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "synthesis", authMode: "subscription", executionLocation: "local",
+        capabilities: ["synthesis"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "strategy_executor", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "strategy", authMode: "subscription", executionLocation: "local",
+        capabilities: ["strategy"], classifications: ["internal"], fixtureOnly: false,
+      },
+    ]);
+    const profileRepository = new AgentRepository(database, {
+      profileRegistry: profiles,
+      sensitiveValues: [strategySecret],
+    });
+    const item = profileRepository.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Recommend a launch strategy",
+      workflow: "strategy",
+      payload: {
+        instructions: "Prepare a reviewable recommendation only.",
+        work_item: "Recommend a launch strategy for leadership review.",
+        objectives: ["Meet the September target."],
+        constraints: ["Do not commit externally."],
+        evidence: [`Migration readiness is the delivery risk. ${strategySecret}`],
+      },
+    });
+    profileRepository.transition(item.id, "ready");
+    const codexResults: AgentResult[] = [
+      completedPlanningResult("# Candidate A"),
+      completedPlanningResult("# Approved Strategy plan\nUse a staged September launch."),
+      {
+        status: "completed", artifacts: [], output: JSON.stringify({
+          recommendation: "Launch in September with staged migration.",
+          options: [{ name: "Staged September launch", tradeoffs: ["Requires weekly risk review."] }],
+          assumptions: ["Readiness can be validated before the review."],
+          next_steps: ["Review the recommendation with leadership."],
+        }),
+      },
+    ];
+    const prompts: string[] = [];
+    const worker = () => new Worker(profileRepository, {
+      profileRegistry: profiles,
+      profiles: profiles.profiles,
+      adapterRegistry: new AdapterRegistry([
+        {
+          id: "codex_cli", name: "codex", availability: async () => ({ status: "ready" }),
+          start: async ({ prompt }) => {
+            prompts.push(prompt);
+            return codexResults.shift()!;
+          },
+        },
+        {
+          id: "claude_code_cli", name: "claude", availability: async () => ({ status: "ready" }),
+          start: async () => completedPlanningResult("# Candidate B"),
+        },
+      ]),
+      runtimeDirectory: directory,
+    });
+
+    await worker().tick();
+    const run = profileRepository.listRuns(item.id)[0]!;
+    const planReview = profileRepository.listReviews(item.id)[0]!;
+    expect(profileRepository.listAgentInvocations(item.id).map(({ role, providerFamily }) => ({ role, providerFamily }))).toEqual([
+      { role: "planner", providerFamily: "planner-a" },
+      { role: "planner", providerFamily: "planner-b" },
+      { role: "synthesizer", providerFamily: "synthesis" },
+    ]);
+    profileRepository.approvePlanReview(planReview.id, planReview.payloadHash, "reviewer");
+
+    await worker().tick();
+    await worker().tick();
+
+    expect(run).toMatchObject({ workflowVersion: "1.0.0", resolvedMode: "deliberate" });
+    expect(prompts.at(-1)).toContain("# Approved Strategy plan\nUse a staged September launch.");
+    expect(prompts.at(-1)).not.toContain(strategySecret);
+    expect(profileRepository.listArtifacts(item.id).filter(({ kind }) => kind === "strategy.memo")).toHaveLength(1);
+    expect(profileRepository.listReviews(item.id).filter(({ action }) => action === "agent.output")).toHaveLength(1);
+    expect(profileRepository.listAgentInvocations(item.id).filter(({ stageKey }) => stageKey === "execute"))
+      .toHaveLength(1);
+  });
+
   it("executes Coding through the current direct compatibility path", async () => {
     const repo = createRepository();
     const item = repo.ingest({

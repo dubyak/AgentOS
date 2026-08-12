@@ -10,6 +10,7 @@ import {
   PRESENTATION_WORKFLOW_V1,
   RESEARCH_WORKFLOW_V1,
   SLACK_TASK_WORKFLOW_V1,
+  STRATEGY_WORKFLOW_V1,
   parseWorkflowDefinition,
 } from "../src/workflows/definition.js";
 
@@ -218,6 +219,32 @@ describe("workflow definitions", () => {
       },
     });
     expect(Object.isFrozen(PRESENTATION_WORKFLOW_V1)).toBe(true);
+  });
+
+  it("defines the immutable deliberate Strategy workflow", () => {
+    expect(STRATEGY_WORKFLOW_V1).toMatchObject({
+      id: "strategy",
+      version: "1.0.0",
+      stages: [
+        { key: "prepare" },
+        { key: "plan" },
+        { key: "synthesis" },
+        { key: "plan_review" },
+        { key: "execute" },
+        { key: "review" },
+      ],
+      policy: {
+        defaultMode: "deliberate",
+        planning: { count: 2, diversityGroup: "provider_family" },
+        roles: {
+          executor: { selectors: [{ capability: "strategy" }] },
+          synthesizer: { selectors: [{ capability: "synthesis" }] },
+        },
+        gates: { plan: "required", output: "required", protectedActions: "required" },
+        fallback: { insufficientPlanners: "single_planner" },
+      },
+    });
+    expect(Object.isFrozen(STRATEGY_WORKFLOW_V1)).toBe(true);
   });
 
   it("rejects policy unknown keys, missing selectors, invalid limits, and plan gates without plan stages", () => {

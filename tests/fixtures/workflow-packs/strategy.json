@@ -1,0 +1,27 @@
+{
+  "instructions": "Prepare a reviewable recommendation for the launch decision only.",
+  "work_item": "Recommend a launch strategy for leadership review.",
+  "objectives": [
+    "Meet the September launch target.",
+    "Limit migration risk."
+  ],
+  "constraints": [
+    "Do not commit to external delivery dates.",
+    "Keep the recommendation within the approved budget."
+  ],
+  "evidence": [
+    "Migration readiness remains the primary delivery risk.",
+    "The launch decision is needed before the leadership review."
+  ],
+  "result": {
+    "recommendation": "Launch in September with a staged migration and weekly risk review.",
+    "options": [
+      {
+        "name": "Staged September launch",
+        "tradeoffs": ["Preserves target timing while requiring closer migration monitoring."]
+      }
+    ],
+    "assumptions": ["Migration readiness can be validated before the leadership review."],
+    "next_steps": ["Review the recommendation with leadership."]
+  }
+}

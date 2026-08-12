@@ -247,6 +247,14 @@ const deliberatePresentationPolicy = {
   },
 } as const;
 
+const deliberateStrategyPolicy = {
+  ...deliberateGeneralPolicy,
+  roles: {
+    executor: { selectors: [{ capability: "strategy" }] },
+    synthesizer: { selectors: [{ capability: "synthesis" }] },
+  },
+} as const;
+
 const policyStages = [
   { key: "prepare", kind: "deterministic", maxAttempts: 1 },
   { key: "plan", kind: "agent", maxAttempts: 1 },
@@ -348,4 +356,12 @@ export const PRESENTATION_WORKFLOW_V1 = parseWorkflowDefinition({
   stages: deliberateStages,
   completionGate: "review",
   policy: deliberatePresentationPolicy,
+});
+
+export const STRATEGY_WORKFLOW_V1 = parseWorkflowDefinition({
+  id: "strategy",
+  version: "1.0.0",
+  stages: deliberateStages,
+  completionGate: "review",
+  policy: deliberateStrategyPolicy,
 });

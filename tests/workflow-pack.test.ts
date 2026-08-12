@@ -20,6 +20,7 @@ import {
   PRESENTATION_WORKFLOW_PACK,
   PRESENTATION_RESULT_SHAPE,
   SLACK_TASK_WORKFLOW_PACK,
+  STRATEGY_RESULT_SHAPE,
   workflowPack,
   workflowPackForDefinition,
 } from "../src/workflows/pack.js";
@@ -58,6 +59,12 @@ const presentationFixture = JSON.parse(readFileSync(
 )) as Record<string, unknown>;
 const { result: rawPresentationResult, ...presentationPayload } = presentationFixture;
 const fixturePresentationResult = rawPresentationResult as Record<string, unknown>;
+const strategyFixture = JSON.parse(readFileSync(
+  new URL("./fixtures/workflow-packs/strategy.json", import.meta.url),
+  "utf8",
+)) as Record<string, unknown>;
+const { result: rawStrategyResult, ...strategyPayload } = strategyFixture;
+const fixtureStrategyResult = rawStrategyResult as Record<string, unknown>;
 
 function slackWorkItem() {
   return workItemSchema.parse({
@@ -116,6 +123,20 @@ function presentationWorkItem() {
     title: "Create launch strategy presentation",
     workflow: "presentation",
     payload: presentationPayload,
+    state: "ready",
+    created_at: "2026-08-12T00:00:00.000Z",
+    updated_at: "2026-08-12T00:00:00.000Z",
+  });
+}
+
+function strategyWorkItem() {
+  return workItemSchema.parse({
+    id: "strategy-pack-item",
+    source: "test",
+    source_event_id: "strategy-pack-1",
+    title: "Recommend a launch strategy",
+    workflow: "strategy",
+    payload: strategyPayload,
     state: "ready",
     created_at: "2026-08-12T00:00:00.000Z",
     updated_at: "2026-08-12T00:00:00.000Z",
@@ -429,5 +450,69 @@ describe("Presentation workflow pack", () => {
       ...fixturePresentationResult,
       unexpected: true,
     }))).toThrow(/workflow pack result protocol/i);
+  });
+});
+
+describe("Strategy workflow pack", () => {
+  it("registers an immutable deliberate memo pack with a strict recommendation contract", () => {
+    const pack = workflowPack("strategy");
+
+    expect(pack).toMatchObject({
+      definitionVersion: "1.0.0",
+      contextSources: ["work_item", "objectives", "constraints", "evidence"],
+      executorCapabilities: ["planning", "synthesis", "strategy"],
+      protectedActions: [],
+      resultArtifactKind: "strategy.memo",
+      gates: { plan: "required", output: "required", protectedActions: "required" },
+    });
+    expect(Object.isFrozen(pack)).toBe(true);
+
+    const strategyPack = pack!;
+    const executionPrompt = buildExecutionPrompt({
+      workItem: strategyWorkItem(),
+      role: "executor",
+      approvedPlan: "# Approved strategy plan",
+      workflowPack: strategyPack,
+    });
+    expect(executionPrompt).toContain(STRATEGY_RESULT_SHAPE);
+    expect(executionPrompt).toContain("Do not take, request, or dispatch any external action.");
+    expect(parseWorkflowPackResult(strategyPack, JSON.stringify(fixtureStrategyResult)))
+      .toMatchObject({ recommendation: "Launch in September with a staged migration and weekly risk review." });
+    expect(() => parseWorkflowPackResult(strategyPack, JSON.stringify({
+      ...fixtureStrategyResult,
+      next_steps: [],
+    }))).toThrow(/workflow pack result protocol/i);
+    expect(() => parseWorkflowPackResult(strategyPack, JSON.stringify({
+      ...fixtureStrategyResult,
+      options: [{ name: "Staged September launch", tradeoffs: [] }],
+    }))).toThrow(/workflow pack result protocol/i);
+    expect(() => parseWorkflowPackResult(strategyPack, JSON.stringify({
+      ...fixtureStrategyResult,
+      unexpected: true,
+    }))).toThrow(/workflow pack result protocol/i);
+  });
+
+  it("redacts frozen evidence before snapshotting strategy context", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-strategy-pack-"));
+    const evidenceSecret = "strategy-evidence-secret";
+    const item = strategyWorkItem();
+    const repository = {
+      sanitizeForPersistence: (value: unknown) => JSON.parse(JSON.stringify(value).replaceAll(evidenceSecret, "[REDACTED]")),
+      assertRunAttemptActive: () => ({ workItemId: item.id }),
+    };
+    const itemWithSensitiveEvidence = {
+      ...item,
+      payload: { ...(item.payload as Record<string, unknown>), evidence: [`The source contains ${evidenceSecret}.`] },
+    };
+    try {
+      const prepared = prepareWorkflowPackContext(itemWithSensitiveEvidence, directory, repository, "attempt-1");
+
+      expect(prepared.prompt).toContain("The source contains [REDACTED].");
+      expect(prepared.prompt).not.toContain(evidenceSecret);
+      expect(readFileSync(prepared.manifestPath, "utf8")).not.toContain(evidenceSecret);
+      expect(loadWorkflowPackContext(itemWithSensitiveEvidence, directory)).toEqual(prepared);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
