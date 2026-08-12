@@ -17,6 +17,7 @@ export const WORK_STATES = [
 export const WORKFLOWS = [
   "general",
   "article",
+  "presentation",
   "meeting_followup",
   "slack_task",
   "research",

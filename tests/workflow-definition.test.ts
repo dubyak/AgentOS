@@ -7,6 +7,7 @@ import {
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
   GENERAL_WORKFLOW_V3,
+  PRESENTATION_WORKFLOW_V1,
   RESEARCH_WORKFLOW_V1,
   SLACK_TASK_WORKFLOW_V1,
   parseWorkflowDefinition,
@@ -191,6 +192,32 @@ describe("workflow definitions", () => {
     });
     expect(Object.isFrozen(RESEARCH_WORKFLOW_V1)).toBe(true);
     expect(Object.isFrozen(RESEARCH_WORKFLOW_V1.policy)).toBe(true);
+  });
+
+  it("defines the immutable deliberate Presentation workflow", () => {
+    expect(PRESENTATION_WORKFLOW_V1).toMatchObject({
+      id: "presentation",
+      version: "1.0.0",
+      stages: [
+        { key: "prepare" },
+        { key: "plan" },
+        { key: "synthesis" },
+        { key: "plan_review" },
+        { key: "execute" },
+        { key: "review" },
+      ],
+      policy: {
+        defaultMode: "deliberate",
+        planning: { count: 2, diversityGroup: "provider_family" },
+        roles: {
+          executor: { selectors: [{ capability: "presentation" }] },
+          synthesizer: { selectors: [{ capability: "synthesis" }] },
+        },
+        gates: { plan: "required", output: "required", protectedActions: "required" },
+        fallback: { insufficientPlanners: "single_planner" },
+      },
+    });
+    expect(Object.isFrozen(PRESENTATION_WORKFLOW_V1)).toBe(true);
   });
 
   it("rejects policy unknown keys, missing selectors, invalid limits, and plan gates without plan stages", () => {

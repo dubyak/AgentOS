@@ -1087,6 +1087,111 @@ describe("Worker", () => {
     ]));
   });
 
+  it("keeps completed Presentation planner, synthesis, and output-review checkpoints recoverable", async () => {
+    const { database, directory } = createStore();
+    const profiles = new ProfileRegistry([
+      {
+        id: "presentation_planner_a", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "planner-a", authMode: "subscription", executionLocation: "local",
+        capabilities: ["planning"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "presentation_planner_b", version: "1.0.0", adapter: "claude_code_cli",
+        providerFamily: "planner-b", authMode: "subscription", executionLocation: "local",
+        capabilities: ["planning"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "presentation_synthesizer", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "synthesis", authMode: "subscription", executionLocation: "local",
+        capabilities: ["synthesis"], classifications: ["internal"], fixtureOnly: false,
+      },
+      {
+        id: "presentation_executor", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "presentation", authMode: "subscription", executionLocation: "local",
+        capabilities: ["presentation"], classifications: ["internal"], fixtureOnly: false,
+      },
+    ]);
+    const repo = new AgentRepository(database, { profileRegistry: profiles });
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Create launch strategy presentation",
+      workflow: "presentation",
+      payload: {
+        instructions: "Prepare a deck specification only.",
+        work_item: "Present the launch strategy.",
+        source_material: ["unique-presentation-source-snapshot"],
+        brand_guidance: "Use the approved executive narrative.",
+      },
+    });
+    repo.transition(item.id, "ready");
+    const codexResults: AgentResult[] = [
+      completedPlanningResult("# Candidate A"),
+      completedPlanningResult("# Approved presentation narrative"),
+      {
+        status: "completed", artifacts: [], output: JSON.stringify({
+          title: "Launch Strategy",
+          slides: [{
+            title: "Status",
+            body: ["Launch remains on schedule."],
+            speaker_notes: "State the decision needed.",
+          }],
+          review_checklist: ["Verify source claims."],
+        }),
+      },
+    ];
+    const codexPrompts: string[] = [];
+    const worker = () => new Worker(repo, {
+      profileRegistry: profiles,
+      profiles: profiles.profiles,
+      adapterRegistry: new AdapterRegistry([
+        {
+          id: "codex_cli", name: "codex", availability: async () => ({ status: "ready" }),
+          start: async ({ prompt }) => {
+            codexPrompts.push(prompt);
+            return codexResults.shift()!;
+          },
+        },
+        {
+          id: "claude_code_cli", name: "claude", availability: async () => ({ status: "ready" }),
+          start: async () => completedPlanningResult("# Candidate B"),
+        },
+      ]),
+      runtimeDirectory: directory,
+    });
+
+    await worker().tick();
+    const run = repo.listRuns(item.id)[0]!;
+    expect(run).toMatchObject({ workflowVersion: "1.0.0", resolvedMode: "deliberate" });
+    expect(repo.listAgentInvocations(item.id).map(({ role, providerFamily }) => ({ role, providerFamily }))).toEqual([
+      { role: "planner", providerFamily: "planner-a" },
+      { role: "planner", providerFamily: "planner-b" },
+      { role: "synthesizer", providerFamily: "synthesis" },
+    ]);
+    expect(codexPrompts).toHaveLength(2);
+    for (const prompt of codexPrompts) {
+      expect(prompt.match(/unique-presentation-source-snapshot/g)).toHaveLength(1);
+    }
+    expect(repo.listArtifacts(item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "workflow.pack_context" }),
+    ]));
+
+    expect(await worker().tick()).toBe(false);
+    expect(repo.listAgentInvocations(item.id)).toHaveLength(3);
+    const planReview = repo.listReviews(item.id)[0]!;
+    repo.approvePlanReview(planReview.id, planReview.payloadHash, "reviewer");
+    await worker().tick();
+
+    expect(repo.listArtifacts(item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "presentation.deck_spec" }),
+    ]));
+    expect(repo.listReviews(item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ action: "agent.output", status: "pending" }),
+    ]));
+    expect(await worker().tick()).toBe(false);
+    expect(repo.listAgentInvocations(item.id)).toHaveLength(4);
+  });
+
   it("executes Coding through the current direct compatibility path", async () => {
     const repo = createRepository();
     const item = repo.ingest({

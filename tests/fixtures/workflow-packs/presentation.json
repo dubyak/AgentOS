@@ -1,0 +1,20 @@
+{
+  "instructions": "Prepare a reviewable launch strategy presentation deck specification only.",
+  "work_item": "Create a launch strategy presentation for the leadership review.",
+  "source_material": [
+    "Launch remains on schedule for September.",
+    "Customer migration is the primary delivery risk."
+  ],
+  "brand_guidance": "Use the approved concise executive narrative and product terminology.",
+  "result": {
+    "title": "Launch Strategy",
+    "slides": [
+      {
+        "title": "Launch status",
+        "body": ["September remains the target.", "Migration is the primary risk."],
+        "speaker_notes": "Open with the current status and decision needed."
+      }
+    ],
+    "review_checklist": ["Verify each claim against the frozen source material."]
+  }
+}

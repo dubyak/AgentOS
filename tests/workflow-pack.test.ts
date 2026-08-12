@@ -17,6 +17,8 @@ import {
   CODING_WORKFLOW_PACK,
   MEETING_FOLLOWUP_WORKFLOW_PACK,
   MEETING_FOLLOWUP_RESULT_SHAPE,
+  PRESENTATION_WORKFLOW_PACK,
+  PRESENTATION_RESULT_SHAPE,
   SLACK_TASK_WORKFLOW_PACK,
   workflowPack,
   workflowPackForDefinition,
@@ -26,6 +28,7 @@ import {
   CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V3,
   MEETING_FOLLOWUP_WORKFLOW_V1,
+  PRESENTATION_WORKFLOW_V1,
   SLACK_TASK_WORKFLOW_V1,
 } from "../src/workflows/definition.js";
 import { buildExecutionPrompt, buildPlanningPrompt } from "../src/runner/planning.js";
@@ -49,6 +52,12 @@ const meetingFixture = JSON.parse(readFileSync(
 )) as Record<string, unknown>;
 const { result: rawMeetingResult, ...meetingPayload } = meetingFixture;
 const fixtureMeetingResult = rawMeetingResult as Record<string, unknown>;
+const presentationFixture = JSON.parse(readFileSync(
+  new URL("./fixtures/workflow-packs/presentation.json", import.meta.url),
+  "utf8",
+)) as Record<string, unknown>;
+const { result: rawPresentationResult, ...presentationPayload } = presentationFixture;
+const fixturePresentationResult = rawPresentationResult as Record<string, unknown>;
 
 function slackWorkItem() {
   return workItemSchema.parse({
@@ -93,6 +102,20 @@ function meetingWorkItem() {
     title: "Follow up on launch readiness meeting",
     workflow: "meeting_followup",
     payload: meetingPayload,
+    state: "ready",
+    created_at: "2026-08-12T00:00:00.000Z",
+    updated_at: "2026-08-12T00:00:00.000Z",
+  });
+}
+
+function presentationWorkItem() {
+  return workItemSchema.parse({
+    id: "presentation-pack-item",
+    source: "test",
+    source_event_id: "presentation-pack-1",
+    title: "Create launch strategy presentation",
+    workflow: "presentation",
+    payload: presentationPayload,
     state: "ready",
     created_at: "2026-08-12T00:00:00.000Z",
     updated_at: "2026-08-12T00:00:00.000Z",
@@ -362,6 +385,41 @@ describe("Meeting follow-up workflow pack", () => {
     expect(() => parseWorkflowPackResult(MEETING_FOLLOWUP_WORKFLOW_PACK, JSON.stringify({
       ...fixtureMeetingResult,
       action_items: [{ owner: "Maya", task: "Publish the launch checklist." }],
+    }))).toThrow(/workflow pack result protocol/i);
+  });
+});
+
+describe("Presentation workflow pack", () => {
+  it("registers the immutable deliberate deck-spec pack with strict slides", () => {
+    expect(workflowPack("presentation")).toBe(PRESENTATION_WORKFLOW_PACK);
+    expect(PRESENTATION_WORKFLOW_PACK).toMatchObject({
+      definitionVersion: "1.0.0",
+      contextSources: ["work_item", "source_material", "brand_guidance"],
+      executorCapabilities: ["presentation"],
+      protectedActions: [],
+      resultArtifactKind: "presentation.deck_spec",
+      gates: { plan: "required", output: "required", protectedActions: "required" },
+    });
+    expect(workflowPackForDefinition("presentation", PRESENTATION_WORKFLOW_V1.version))
+      .toBe(PRESENTATION_WORKFLOW_PACK);
+    expect(Object.isFrozen(PRESENTATION_WORKFLOW_PACK)).toBe(true);
+
+    const prompt = buildExecutionPrompt({
+      workItem: presentationWorkItem(),
+      role: "executor",
+      approvedPlan: "# Approved deck narrative",
+      workflowPack: PRESENTATION_WORKFLOW_PACK,
+    });
+    expect(prompt).toContain(PRESENTATION_RESULT_SHAPE);
+    expect(parseWorkflowPackResult(PRESENTATION_WORKFLOW_PACK, JSON.stringify(fixturePresentationResult)))
+      .toMatchObject({ title: "Launch Strategy" });
+    expect(() => parseWorkflowPackResult(PRESENTATION_WORKFLOW_PACK, JSON.stringify({
+      ...fixturePresentationResult,
+      slides: [],
+    }))).toThrow(/workflow pack result protocol/i);
+    expect(() => parseWorkflowPackResult(PRESENTATION_WORKFLOW_PACK, JSON.stringify({
+      ...fixturePresentationResult,
+      unexpected: true,
     }))).toThrow(/workflow pack result protocol/i);
   });
 });
