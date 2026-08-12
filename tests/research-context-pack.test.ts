@@ -3,7 +3,10 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  lstatSync,
   readFileSync,
+  readlinkSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -12,9 +15,28 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const filesystemRace = vi.hoisted(() => ({
+  beforeSeal: undefined as (() => void) | undefined,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    chmodSync(path: import("node:fs").PathLike, mode: import("node:fs").Mode) {
+      filesystemRace.beforeSeal?.();
+      actual.chmodSync(path, mode);
+    },
+    fchmodSync(descriptor: number, mode: import("node:fs").Mode) {
+      filesystemRace.beforeSeal?.();
+      actual.fchmodSync(descriptor, mode);
+    },
+  };
+});
 
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
@@ -26,6 +48,7 @@ import {
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
+  filesystemRace.beforeSeal = undefined;
   vi.restoreAllMocks();
   while (cleanups.length > 0) cleanups.pop()?.();
 });
@@ -54,6 +77,7 @@ function fixture(payload: Record<string, unknown> = {}) {
   mkdirSync(join(runDirectory, "home"), { mode: 0o700 });
   return {
     repository,
+    database,
     item: claim.workItem,
     runDirectory,
     attemptToken: claim.run.attemptToken,
@@ -230,14 +254,14 @@ Bearer [REDACTED]`);
     let assertions = 0;
     assertion.mockImplementation((...arguments_) => {
       assertions += 1;
-      if (assertions === 4) throw new Error("Run attempt is no longer active");
+      if (assertions === 5) throw new Error("Run attempt is no longer active");
       return original(...arguments_);
     });
 
     expect(() => prepareResearchContext(item, runDirectory, repository, attemptToken)).toThrow(
       "Run attempt is no longer active",
     );
-    expect(assertion).toHaveBeenCalledTimes(4);
+    expect(assertion).toHaveBeenCalledTimes(5);
     expect(readFileSync(join(runDirectory, "research-context", "project-files", "a"), "utf8")).toBe("a");
     expect(() => statSync(join(runDirectory, "research-context", "project-files", "b"))).toThrow();
     expect(() => statSync(join(runDirectory, "research-context-manifest.json"))).toThrow();
@@ -259,5 +283,36 @@ Bearer [REDACTED]`);
     truncateSync(pack.manifestPath, 300_000);
     chmodSync(pack.manifestPath, 0o400);
     expect(() => loadResearchContext(item, runDirectory)).toThrow("manifest exceeds");
+  });
+
+  it("does not chmod a symlink target or unlink a successor after the created path is swapped", () => {
+    const { repository, database, item, runDirectory, attemptToken } = fixture({
+      project_files: [{ path: "notes.md", content: "created snapshot bytes" }],
+    });
+    const snapshotPath = join(runDirectory, "research-context", "project-files", "notes.md");
+    const displacedPath = join(runDirectory, "displaced-created-file");
+    const outsidePath = join(runDirectory, "outside-target");
+    writeFileSync(outsidePath, "outside remains unchanged", { mode: 0o600 });
+    let injected = false;
+    filesystemRace.beforeSeal = () => {
+      if (injected) return;
+      injected = true;
+      filesystemRace.beforeSeal = undefined;
+      renameSync(snapshotPath, displacedPath);
+      symlinkSync(outsidePath, snapshotPath);
+      database.prepare("UPDATE runs SET attempt_token = ? WHERE id = ?")
+        .run("successor-attempt-token", basename(runDirectory));
+    };
+
+    expect(() => prepareResearchContext(item, runDirectory, repository, attemptToken)).toThrow(
+      "Run attempt is no longer active",
+    );
+
+    expect(injected).toBe(true);
+    expect(lstatSync(snapshotPath).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(snapshotPath)).toBe(outsidePath);
+    expect(readFileSync(outsidePath, "utf8")).toBe("outside remains unchanged");
+    expect(statSync(outsidePath).mode & 0o777).toBe(0o600);
+    expect(readFileSync(displacedPath, "utf8")).toBe("created snapshot bytes");
   });
 });

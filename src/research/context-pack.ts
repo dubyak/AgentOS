@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
+  fchmodSync,
   fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -368,26 +369,51 @@ function writeImmutable(
 ): string {
   const parent = ensureRunPathParent(runDirectory, runPath, assertActive);
   const path = join(parent, basename(runPath));
+  const expectedBytes = Buffer.isBuffer(content) ? content.byteLength : utf8Bytes(content);
   assertActive();
+  let descriptor: number;
   try {
-    writeFileSync(path, content, { flag: "wx", mode: 0o600 });
+    descriptor = openSync(
+      path,
+      constants.O_WRONLY
+        | constants.O_CREAT
+        | constants.O_EXCL
+        | constants.O_NOFOLLOW,
+      0o600,
+    );
   } catch (error) {
     throw blocked((error as NodeJS.ErrnoException).code === "EEXIST"
       ? `Research snapshot path already exists: ${runPath}`
       : `Research snapshot write failed: ${runPath}`);
   }
+  const created = fstatSync(descriptor);
   try {
-    chmodSync(path, 0o400);
-    verifyImmutableFile(
-      path,
-      `Research snapshot ${runPath}`,
-      Buffer.isBuffer(content) ? content.byteLength : utf8Bytes(content),
-    );
+    if (!created.isFile()) throw blocked(`Research snapshot ${runPath} must be a regular file`);
+    writeFileSync(descriptor, content);
+    fchmodSync(descriptor, 0o400);
+    fsyncSync(descriptor);
+    const sealed = fstatSync(descriptor);
+    if (
+      !sealed.isFile()
+      || sealed.dev !== created.dev
+      || sealed.ino !== created.ino
+      || sealed.size !== expectedBytes
+      || (sealed.mode & 0o777) !== 0o400
+    ) {
+      throw blocked(`Research snapshot ${runPath} failed immutable verification`);
+    }
+    assertActive();
+    verifyCreatedPath(path, `Research snapshot ${runPath}`, {
+      dev: sealed.dev,
+      ino: sealed.ino,
+      size: sealed.size,
+      mode: sealed.mode & 0o777,
+    });
   } catch (error) {
-    try {
-      unlinkSync(path);
-    } catch {}
+    unlinkCreatedPath(path, created.dev, created.ino);
     throw error;
+  } finally {
+    closeSync(descriptor);
   }
   return path;
 }
@@ -446,8 +472,57 @@ function immutableDescriptor(
   }
 }
 
-function verifyImmutableFile(path: string, label: string, expectedBytes: number): void {
-  closeSync(immutableDescriptor(path, label, expectedBytes, expectedBytes));
+function verifyCreatedPath(
+  path: string,
+  label: string,
+  created: { dev: number; ino: number; size: number; mode: number },
+): void {
+  const descriptor = immutableDescriptor(path, label, created.size, created.size);
+  try {
+    const status = fstatSync(descriptor);
+    if (
+      status.dev !== created.dev
+      || status.ino !== created.ino
+      || status.size !== created.size
+      || (status.mode & 0o777) !== created.mode
+    ) throw blocked(`${label} changed while it was being verified`);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+function unlinkCreatedPath(path: string, createdDev: number, createdIno: number): void {
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (
+      pathStatus.isSymbolicLink()
+      || !pathStatus.isFile()
+      || pathStatus.dev !== createdDev
+      || pathStatus.ino !== createdIno
+    ) return;
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (
+      !status.isFile()
+      || status.dev !== pathStatus.dev
+      || status.ino !== pathStatus.ino
+      || status.dev !== createdDev
+      || status.ino !== createdIno
+    ) return;
+    const finalPathStatus = lstatSync(path);
+    if (
+      finalPathStatus.isSymbolicLink()
+      || !finalPathStatus.isFile()
+      || finalPathStatus.dev !== status.dev
+      || finalPathStatus.ino !== status.ino
+    ) return;
+    unlinkSync(path);
+  } catch {
+    return;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
 }
 
 function readImmutable(
