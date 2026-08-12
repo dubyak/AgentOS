@@ -1137,6 +1137,18 @@ export class Worker {
               total_bytes: prepared.context.totalBytes,
             });
           }
+          if (
+            options.recovered
+            && options.interactionGateId === undefined
+            && activeWorkflowPack?.workflowId === "article"
+            && this.articleWorkflow.hasProviderPromptSnapshot(runDirectory)
+          ) {
+            this.articleWorkflow.validateProviderPrompt(
+              runDirectory,
+              prepared.prompt,
+              activeWorkflowPack.contractHash,
+            );
+          }
           if (options.recoverArticleOutput) {
             const recoveredResult = recoveredArticleResult(
               this.repository,
@@ -1201,13 +1213,6 @@ export class Worker {
               if (profile === undefined || invocation === undefined) {
                 throw new Error("Recorded agent invocation is required before adapter launch");
               }
-              if (activeWorkflowPack?.workflowId === "article") {
-                this.articleWorkflow.freezeProviderPrompt(
-                  runDirectory,
-                  prompt,
-                  activeWorkflowPack.contractHash,
-                );
-              }
               if (invocation.status === "finished") {
                 if (invocation.result === undefined) {
                   throw new Error("Recovered agent invocation has no result checkpoint");
@@ -1223,6 +1228,14 @@ export class Worker {
                   workflowPackExecutionInvocationId = invocation.id;
                 }
                 return invocation.result;
+              }
+              if (activeWorkflowPack?.workflowId === "article") {
+                this.articleWorkflow.freezeProviderPrompt(
+                  runDirectory,
+                  prompt,
+                  activeWorkflowPack.contractHash,
+                  invocation.id,
+                );
               }
               const request: AgentRequest = {
                 prompt,

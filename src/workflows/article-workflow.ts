@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
@@ -78,6 +79,12 @@ function writeImmutable(path: string, content: string, recover = false): void {
       throw error;
     }
   }
+  if (readImmutable(path) !== content) {
+    throw new Error("Recovered immutable artifact content does not match");
+  }
+}
+
+function readImmutable(path: string): string {
   let descriptor: number | undefined;
   try {
     const pathStatus = lstatSync(path);
@@ -85,9 +92,8 @@ function writeImmutable(path: string, content: string, recover = false): void {
       throw new Error("Recovered immutable artifact is invalid");
     }
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    if (!fstatSync(descriptor).isFile() || readFileSync(descriptor, "utf8") !== content) {
-      throw new Error("Recovered immutable artifact content does not match");
-    }
+    if (!fstatSync(descriptor).isFile()) throw new Error("Recovered immutable artifact is invalid");
+    return readFileSync(descriptor, "utf8");
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
@@ -195,10 +201,14 @@ export class ArticleWorkflow {
     runDirectory: string,
     prompt: string,
     workflowPackContractHash: string,
+    invocationId: string,
   ): void {
     const hash = createHash("sha256").update(prompt, "utf8").digest("hex");
-    const directory = join(runDirectory, "article-context", "provider-prompts");
+    const contextDirectory = join(runDirectory, "article-context");
+    const directory = join(contextDirectory, "provider-prompts");
+    const invocationDirectory = join(contextDirectory, "provider-prompt-invocations");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
+    mkdirSync(invocationDirectory, { recursive: true, mode: 0o700 });
     writeImmutable(
       join(directory, `${hash}.json`),
       `${JSON.stringify({
@@ -207,6 +217,67 @@ export class ArticleWorkflow {
       }, null, 2)}\n`,
       true,
     );
+    writeImmutable(
+      join(invocationDirectory, `${invocationId}.json`),
+      `${JSON.stringify({
+        invocation_id: invocationId,
+        workflow_pack_contract_sha256: workflowPackContractHash,
+        prompt_sha256: hash,
+      }, null, 2)}\n`,
+      true,
+    );
+  }
+
+  validateProviderPrompt(
+    runDirectory: string,
+    prompt: string,
+    workflowPackContractHash: string,
+  ): void {
+    const hash = createHash("sha256").update(prompt, "utf8").digest("hex");
+    const contextDirectory = join(runDirectory, "article-context");
+    const directory = join(contextDirectory, "provider-prompts");
+    const invocationDirectory = join(contextDirectory, "provider-prompt-invocations");
+    const snapshotContent = `${JSON.stringify({
+      workflow_pack_contract_sha256: workflowPackContractHash,
+      prompt_sha256: hash,
+    }, null, 2)}\n`;
+    try {
+      const committed = readdirSync(invocationDirectory).some((entry) => {
+        if (!entry.endsWith(".json")) return false;
+        try {
+          const value = JSON.parse(readImmutable(join(invocationDirectory, entry))) as Record<string, unknown>;
+          return value.workflow_pack_contract_sha256 === workflowPackContractHash
+            && value.prompt_sha256 === hash;
+        } catch {
+          return false;
+        }
+      });
+      if (!committed || readImmutable(join(directory, `${hash}.json`)) !== snapshotContent) {
+        throw new Error("missing provider prompt snapshot");
+      }
+    } catch {
+      throw new ArticleWorkflowBlockedError(
+        "Article provider prompt snapshot is missing or does not match the recovered prompt",
+      );
+    }
+  }
+
+  hasProviderPromptSnapshot(runDirectory: string): boolean {
+    for (const directory of [
+      join(runDirectory, "article-context", "provider-prompts"),
+      join(runDirectory, "article-context", "provider-prompt-invocations"),
+    ]) {
+      try {
+        const status = lstatSync(directory);
+        if (status.isSymbolicLink() || !status.isDirectory()) {
+          throw new ArticleWorkflowBlockedError("Article provider prompt snapshot is invalid");
+        }
+        return true;
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+      }
+    }
+    return false;
   }
 
   complete(

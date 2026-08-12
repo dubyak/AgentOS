@@ -6,9 +6,11 @@ import {
   readdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -311,6 +313,86 @@ describe("article workflow orchestration", () => {
     expect(fixture.repository.events(fixture.item.id).filter(({ type }) => type === "article.context_selected"))
       .toHaveLength(1);
   });
+
+  it.each(["mutated", "deleted"] as const)(
+    "blocks recovered Article provider launch when its prompt snapshot is %s",
+    async (change) => {
+      const fixture = createFixture();
+      const adapter = new StubAdapter([{
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "The target scope is required.",
+        suggestedAssumptions: [],
+      }]);
+      const originalRecordArtifact = fixture.repository.recordRunArtifact.bind(fixture.repository);
+      let interrupted = false;
+      fixture.repository.recordRunArtifact = (runId, attemptToken, input) => {
+        if (!interrupted && input.kind === "article.context") {
+          interrupted = true;
+          throw new RunAttemptNotActiveError();
+        }
+        return originalRecordArtifact(runId, attemptToken, input);
+      };
+
+      await workerFor(fixture, adapter).tick();
+
+      fixture.repository.recordRunArtifact = originalRecordArtifact;
+
+      const staleRun = fixture.repository.listRuns(fixture.item.id)[0]!;
+      const runDirectory = join(fixture.runtimeDirectory, "runs", staleRun.id);
+      const prepared = new ArticleWorkflow({
+        vaultRoot: fixture.vaultRoot,
+        wikiRoot: fixture.wikiRoot,
+        contextMaxBytes: 160_000,
+      }).prepare(fixture.item, runDirectory, {
+        assertActive: () => fixture.repository.assertRunAttemptActive(staleRun.id, staleRun.attemptToken),
+        event: () => {},
+        artifact: (input) => fixture.repository.recordRunArtifact(
+          staleRun.id,
+          staleRun.attemptToken,
+          input,
+        ),
+      }, {
+        snapshot: "required",
+        workflowPackContractHash: ARTICLE_WORKFLOW_PACK.contractHash,
+      });
+      new ArticleWorkflow({
+        vaultRoot: fixture.vaultRoot,
+        wikiRoot: fixture.wikiRoot,
+        contextMaxBytes: 160_000,
+      }).freezeProviderPrompt(
+        runDirectory,
+        prepared.prompt,
+        ARTICLE_WORKFLOW_PACK.contractHash,
+        staleRun.id,
+      );
+      const promptDirectory = join(
+        fixture.runtimeDirectory,
+        "runs",
+        staleRun.id,
+        "article-context",
+        "provider-prompts",
+      );
+      const promptSnapshot = join(promptDirectory, readdirSync(promptDirectory)[0]!);
+      if (change === "mutated") {
+        renameSync(promptSnapshot, join(promptDirectory, `${"c".repeat(64)}.json`));
+      } else {
+        unlinkSync(promptSnapshot);
+      }
+      fixture.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+        .run("2000-01-01T00:00:00.000Z", staleRun.id);
+
+      await new Worker(fixture.repository, {
+        adapters: [adapter],
+        runtimeDirectory: fixture.runtimeDirectory,
+        article: { vaultRoot: fixture.vaultRoot, articleContextMaxBytes: 160_000 },
+        recoverProcess: async () => "not_running",
+      }).tick();
+
+      expect(adapter.calls).toBe(0);
+      expect(fixture.repository.getWorkItem(fixture.item.id)?.state).toBe("blocked");
+    },
+  );
 
   it("continues an actual legacy unversioned Article run from its persisted context", async () => {
     const fixture = createFixture();
