@@ -36,7 +36,26 @@ describe("workflow registry", () => {
     expect(workflowDefinitionForMode("general", "deliberate")).toBe(GENERAL_WORKFLOW_V3);
     expect(workflowDefinitionForMode("coding", "deliberate")).toBe(CODING_WORKFLOW_V2);
     expect(workflowDefinitionForMode("research", "workflow_default")).toBe(RESEARCH_WORKFLOW_V1);
+    expect(workflowDefinitionForMode("research", "deliberate")).toBe(RESEARCH_WORKFLOW_V1);
+    expect(workflowDefinitionForMode("research", "direct")).toBe(RESEARCH_WORKFLOW_V1);
   });
+
+  it.each(["plan", "plan_only", "agent_selected"] as const)(
+    "selects a versioned single-planner Research topology for %s mode",
+    (mode) => {
+      const definition = workflowDefinitionForMode("research", mode);
+
+      expect(definition).toMatchObject({ id: "research", version: "1.1.0" });
+      expect(definition?.stages.map(({ key }) => key)).toEqual([
+        "prepare",
+        "plan",
+        "plan_review",
+        "execute",
+        "review",
+      ]);
+      expect(workflowDefinition("research", "1.1.0")).toBe(definition);
+    },
+  );
 
   it("does not resolve unsupported workflow IDs or versions", () => {
     expect(defaultWorkflowDefinition("article")).toBeUndefined();

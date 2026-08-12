@@ -41,7 +41,7 @@ function resolvedProfile(id: string): ResolvedAgentProfile {
   return { profile, profileHash: profileHash(profile) };
 }
 
-function createClaim(mode: WorkflowMode, yolo = false) {
+function createClaim(mode: WorkflowMode, yolo = false, workflow: "general" | "research" = "general") {
   const directory = mkdtempSync(join(tmpdir(), "agentos-planning-executor-"));
   const databasePath = join(directory, "agentos.sqlite");
   let activeDatabase = openDatabase(databasePath);
@@ -55,7 +55,7 @@ function createClaim(mode: WorkflowMode, yolo = false) {
     source: "test",
     source_event_id: crypto.randomUUID(),
     title: "Ship configurable planning",
-    workflow: "general",
+    workflow,
     mode,
     yolo,
     payload: { prompt: "Implement the frozen plan safely." },
@@ -1287,6 +1287,91 @@ describe("executePlanningStages", () => {
     expect(planOnlyExecutorCalls).toBe(0);
 
   });
+
+  it.each(["plan", "plan_only"] as const)(
+    "runs Research %s through one planner and survives restart at approval",
+    async (mode) => {
+      const fixture = createClaim(mode, false, "research");
+      let plannerCalls = 0;
+      let executorCalls = 0;
+      const parked = await executePlanningStages(
+        fixture.repository,
+        fixture.claim,
+        handlers(fixture.runDirectory, {
+          plan: async () => {
+            plannerCalls += 1;
+            return completed('{"decision":"plan","plan":"# Research plan"}');
+          },
+        }),
+      );
+      expect(parked).toEqual({ kind: "waiting_for_plan_review" });
+
+      expect(fixture.claim.run.workflowVersion).toBe("1.1.0");
+      expect(fixture.repository.listRunStages(fixture.claim.run.id).map(({ stageKey }) => stageKey))
+        .toEqual(["prepare", "plan", "plan_review", "execute", "review"]);
+      const review = fixture.repository.listReviews(fixture.item.id)[0]!;
+      fixture.repository.approvePlanReview(review.id, review.payloadHash, "reviewer");
+
+      if (mode === "plan_only") {
+        const reopened = fixture.reopen();
+        expect(reopened.getWorkItem(fixture.item.id)?.state).toBe("completed");
+        expect(reopened.claimPlanContinuation()).toBeUndefined();
+      } else {
+        const reopened = fixture.reopen();
+        const continued = reopened.claimPlanContinuation();
+        if (!continued) throw new Error("Expected approved Research continuation after restart");
+        const outcome = await executePlanningStages(reopened, continued, handlers(fixture.runDirectory, {
+          prepare: () => { throw new Error("Research prepare must not repeat after restart"); },
+          plan: async () => {
+            plannerCalls += 1;
+            return completed('{"decision":"plan","plan":"must not repeat"}');
+          },
+          execute: async () => {
+            executorCalls += 1;
+            return completed("Research complete");
+          },
+        }));
+        expect(outcome).toMatchObject({ kind: "result", result: { status: "completed" } });
+      }
+
+      expect(plannerCalls).toBe(1);
+      expect(executorCalls).toBe(mode === "plan" ? 1 : 0);
+    },
+  );
+
+  it.each(["direct", "plan"] as const)(
+    "supports the Research agent-selected %s outcome without synthesis",
+    async (decision) => {
+      const fixture = createClaim("agent_selected", false, "research");
+      let executorCalls = 0;
+      const outcome = await executePlanningStages(
+        fixture.repository,
+        fixture.claim,
+        handlers(fixture.runDirectory, {
+          plan: async () => completed(decision === "direct"
+            ? '{"decision":"direct"}'
+            : '{"decision":"plan","plan":"# Selected Research plan"}'),
+          execute: async () => {
+            executorCalls += 1;
+            return completed("Research complete");
+          },
+        }),
+      );
+
+      expect(fixture.repository.listRunStages(fixture.claim.run.id).map(({ stageKey }) => stageKey))
+        .toEqual(["prepare", "plan", "plan_review", "execute", "review"]);
+      if (decision === "direct") {
+        expect(outcome).toMatchObject({ kind: "result", result: { status: "completed" } });
+        expect(executorCalls).toBe(1);
+      } else {
+        expect(outcome).toEqual({ kind: "waiting_for_plan_review" });
+        const review = fixture.repository.listReviews(fixture.item.id)[0]!;
+        expect(() => fixture.repository.approvePlanReview(review.id, review.payloadHash, "reviewer"))
+          .not.toThrow();
+        expect(executorCalls).toBe(0);
+      }
+    },
+  );
 
   it("recovers only the exact physical plan checkpoint", () => {
     const { repository, claim, item, runDirectory } = createClaim("plan");

@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -25,12 +25,33 @@ const filesystemRace = vi.hoisted(() => ({
   beforeSeal: undefined as (() => void) | undefined,
   beforeLink: undefined as ((existingPath: import("node:fs").PathLike, newPath: import("node:fs").PathLike) => void) | undefined,
   beforeUnlink: undefined as ((path: import("node:fs").PathLike) => void) | undefined,
+  afterMkdir: undefined as ((path: string) => void) | undefined,
+  afterLink: undefined as ((path: string) => void) | undefined,
+  afterFsync: undefined as ((path: string | undefined) => void) | undefined,
+  descriptorPaths: new Map<number, string>(),
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
     ...actual,
+    openSync(path: import("node:fs").PathLike, flags: import("node:fs").OpenMode, mode?: import("node:fs").Mode) {
+      const descriptor = actual.openSync(path, flags, mode);
+      filesystemRace.descriptorPaths.set(descriptor, String(path));
+      return descriptor;
+    },
+    closeSync(descriptor: number) {
+      try {
+        actual.closeSync(descriptor);
+      } finally {
+        filesystemRace.descriptorPaths.delete(descriptor);
+      }
+    },
+    mkdirSync(path: import("node:fs").PathLike, options?: import("node:fs").MakeDirectoryOptions) {
+      const result = actual.mkdirSync(path, options);
+      filesystemRace.afterMkdir?.(String(path));
+      return result;
+    },
     chmodSync(path: import("node:fs").PathLike, mode: import("node:fs").Mode) {
       filesystemRace.beforeSeal?.();
       actual.chmodSync(path, mode);
@@ -42,6 +63,11 @@ vi.mock("node:fs", async (importOriginal) => {
     linkSync(existingPath: import("node:fs").PathLike, newPath: import("node:fs").PathLike) {
       filesystemRace.beforeLink?.(existingPath, newPath);
       actual.linkSync(existingPath, newPath);
+      filesystemRace.afterLink?.(String(newPath));
+    },
+    fsyncSync(descriptor: number) {
+      actual.fsyncSync(descriptor);
+      filesystemRace.afterFsync?.(filesystemRace.descriptorPaths.get(descriptor));
     },
     unlinkSync(path: import("node:fs").PathLike) {
       filesystemRace.beforeUnlink?.(path);
@@ -63,6 +89,10 @@ afterEach(() => {
   filesystemRace.beforeSeal = undefined;
   filesystemRace.beforeLink = undefined;
   filesystemRace.beforeUnlink = undefined;
+  filesystemRace.afterMkdir = undefined;
+  filesystemRace.afterLink = undefined;
+  filesystemRace.afterFsync = undefined;
+  filesystemRace.descriptorPaths.clear();
   vi.restoreAllMocks();
   while (cleanups.length > 0) cleanups.pop()?.();
 });
@@ -352,6 +382,72 @@ Bearer [REDACTED]`);
 
     expect(readFileSync(snapshotPath, "utf8")).toBe("successor canonical bytes");
     expect(statSync(snapshotPath).mode & 0o777).toBe(0o400);
+    expect(readdirSync(runDirectory).some((name) => name.startsWith(
+      `.research-context-stage-${attemptToken}-`,
+    ))).toBe(false);
+  });
+
+  it("fsyncs every new snapshot directory entry and canonical publication before returning", () => {
+    const { repository, item, runDirectory, attemptToken } = fixture({
+      project_files: [{ path: "docs/nested/notes.md", content: "durable snapshot" }],
+      sources: [{ url: "https://example.com/source", title: "Source", excerpt: "evidence" }],
+    });
+    const operations: Array<{ kind: "mkdir" | "link" | "fsync"; path: string }> = [];
+    filesystemRace.afterMkdir = (path) => operations.push({ kind: "mkdir", path });
+    filesystemRace.afterLink = (path) => operations.push({ kind: "link", path });
+    filesystemRace.afterFsync = (path) => {
+      if (path !== undefined && statSync(path).isDirectory()) {
+        operations.push({ kind: "fsync", path });
+      }
+    };
+
+    const pack = prepareResearchContext(item, runDirectory, repository, attemptToken);
+
+    const createdDirectories = operations.filter(({ kind }) => kind === "mkdir");
+    expect(createdDirectories.map(({ path }) => path)).toEqual([
+      join(runDirectory, "research-context"),
+      join(runDirectory, "research-context", "project-files"),
+      join(runDirectory, "research-context", "project-files", "docs"),
+      join(runDirectory, "research-context", "project-files", "docs", "nested"),
+      join(runDirectory, "research-context", "sources"),
+    ]);
+    for (const operation of createdDirectories) {
+      const createdAt = operations.indexOf(operation);
+      expect(operations.findIndex((candidate, index) => (
+        index > createdAt && candidate.kind === "fsync" && candidate.path === dirname(operation.path)
+      ))).toBeGreaterThan(createdAt);
+    }
+
+    const publications = operations.filter(({ kind }) => kind === "link");
+    expect(publications.map(({ path }) => path)).toEqual([
+      join(runDirectory, "research-context", "project-files", "docs", "nested", "notes.md"),
+      join(runDirectory, "research-context", "sources", "001.txt"),
+      pack.manifestPath,
+    ]);
+    for (const operation of publications) {
+      const publishedAt = operations.indexOf(operation);
+      expect(operations.findIndex((candidate, index) => (
+        index > publishedAt && candidate.kind === "fsync" && candidate.path === dirname(operation.path)
+      ))).toBeGreaterThan(publishedAt);
+    }
+  });
+
+  it("does not pass prepare when a canonical snapshot directory fsync fails", () => {
+    const { repository, item, runDirectory, attemptToken } = fixture({
+      project_files: [{ path: "notes.md", content: "durable snapshot" }],
+    });
+    const snapshotPath = join(runDirectory, "research-context", "project-files", "notes.md");
+    filesystemRace.afterFsync = (path) => {
+      if (path === dirname(snapshotPath) && existsSync(snapshotPath)) {
+        throw new Error("simulated snapshot directory fsync failure");
+      }
+    };
+
+    expect(() => prepareResearchContext(item, runDirectory, repository, attemptToken)).toThrow(
+      "Research context directory durability sync failed",
+    );
+    expect(existsSync(join(runDirectory, "research-context-manifest.json"))).toBe(false);
+    expect(readFileSync(snapshotPath, "utf8")).toBe("durable snapshot");
     expect(readdirSync(runDirectory).some((name) => name.startsWith(
       `.research-context-stage-${attemptToken}-`,
     ))).toBe(false);

@@ -322,6 +322,34 @@ function requirePhysicalDirectory(path: string, label: string, mode?: number): v
   }
 }
 
+function fsyncPhysicalDirectory(path: string): void {
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(path);
+    if (pathStatus.isSymbolicLink() || !pathStatus.isDirectory()) {
+      throw blocked("Research context durability target must be a physical directory");
+    }
+    descriptor = openSync(
+      path,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    const descriptorStatus = fstatSync(descriptor);
+    if (
+      !descriptorStatus.isDirectory()
+      || descriptorStatus.dev !== pathStatus.dev
+      || descriptorStatus.ino !== pathStatus.ino
+    ) {
+      throw blocked("Research context durability target changed during verification");
+    }
+    fsyncSync(descriptor);
+  } catch (error) {
+    if (error instanceof ResearchContextBlockedError) throw error;
+    throw blocked("Research context directory durability sync failed");
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
 function ensureDirectory(
   parent: string,
   segment: string,
@@ -347,6 +375,7 @@ function ensureDirectory(
   assertActive();
   mkdirSync(path, { mode: 0o700 });
   requirePhysicalDirectory(path, "Research context directory", 0o700);
+  fsyncPhysicalDirectory(parent);
   return path;
 }
 
@@ -429,6 +458,7 @@ function writeImmutable(
       size: sealed.size,
       mode: sealed.mode & 0o777,
     });
+    fsyncPhysicalDirectory(parent);
   } finally {
     try {
       closeSync(descriptor);

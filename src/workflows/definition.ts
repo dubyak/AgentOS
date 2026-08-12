@@ -264,3 +264,11 @@ export const RESEARCH_WORKFLOW_V1 = parseWorkflowDefinition({
   completionGate: "review",
   policy: deliberateResearchPolicy,
 });
+
+export const RESEARCH_WORKFLOW_V1_1 = parseWorkflowDefinition({
+  id: "research",
+  version: "1.1.0",
+  stages: policyStages,
+  completionGate: "review",
+  policy: deliberateResearchPolicy,
+});

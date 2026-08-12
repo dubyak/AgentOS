@@ -6,6 +6,7 @@ import {
   GENERAL_WORKFLOW_V3,
   CODING_WORKFLOW_V2,
   RESEARCH_WORKFLOW_V1,
+  RESEARCH_WORKFLOW_V1_1,
   type WorkflowDefinition,
   type WorkflowMode,
 } from "./definition.js";
@@ -18,6 +19,7 @@ const definitions = [
   GENERAL_WORKFLOW_V3,
   CODING_WORKFLOW_V2,
   RESEARCH_WORKFLOW_V1,
+  RESEARCH_WORKFLOW_V1_1,
 ] as const;
 const exact = new Map(definitions.map((definition) => [
   `${definition.id}@${definition.version}`,
@@ -48,6 +50,10 @@ export function workflowDefinitionForMode(
     if (workflowId === "general") return GENERAL_WORKFLOW_V3;
     if (workflowId === "coding") return CODING_WORKFLOW_V2;
   }
+  if (
+    workflowId === "research"
+    && (mode === "plan" || mode === "plan_only" || mode === "agent_selected")
+  ) return RESEARCH_WORKFLOW_V1_1;
   if (workflowId === "research") return RESEARCH_WORKFLOW_V1;
   if (workflowId === "general") return GENERAL_WORKFLOW_V2;
   if (workflowId === "coding") return CODING_WORKFLOW_V1;
