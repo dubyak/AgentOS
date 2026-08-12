@@ -12,6 +12,7 @@ import {
 } from "../src/workflows/pack-context.js";
 import {
   CODING_WORKFLOW_PACK,
+  MEETING_FOLLOWUP_WORKFLOW_PACK,
   SLACK_TASK_WORKFLOW_PACK,
   workflowPack,
   workflowPackForDefinition,
@@ -20,6 +21,7 @@ import {
   CODING_WORKFLOW_V1,
   CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V3,
+  MEETING_FOLLOWUP_WORKFLOW_V1,
   SLACK_TASK_WORKFLOW_V1,
 } from "../src/workflows/definition.js";
 import { buildExecutionPrompt, buildPlanningPrompt } from "../src/runner/planning.js";
@@ -37,6 +39,12 @@ const slackFixture = JSON.parse(readFileSync(
   "utf8",
 )) as Record<string, unknown>;
 const { result: fixtureSlackResult, ...slackPayload } = slackFixture;
+const meetingFixture = JSON.parse(readFileSync(
+  new URL("./fixtures/workflow-packs/meeting.json", import.meta.url),
+  "utf8",
+)) as Record<string, unknown>;
+const { result: rawMeetingResult, ...meetingPayload } = meetingFixture;
+const fixtureMeetingResult = rawMeetingResult as Record<string, unknown>;
 
 function slackWorkItem() {
   return workItemSchema.parse({
@@ -67,6 +75,20 @@ function codingWorkItem() {
     title: "Implement greeting",
     workflow: "coding",
     payload,
+    state: "ready",
+    created_at: "2026-08-12T00:00:00.000Z",
+    updated_at: "2026-08-12T00:00:00.000Z",
+  });
+}
+
+function meetingWorkItem() {
+  return workItemSchema.parse({
+    id: "meeting-pack-item",
+    source: "test",
+    source_event_id: "meeting-pack-1",
+    title: "Follow up on launch readiness meeting",
+    workflow: "meeting_followup",
+    payload: meetingPayload,
     state: "ready",
     created_at: "2026-08-12T00:00:00.000Z",
     updated_at: "2026-08-12T00:00:00.000Z",
@@ -236,6 +258,80 @@ describe("Slack workflow pack", () => {
       thread_ts: null,
       curation: { decision: "hold", reason: "Awaiting reviewer approval." },
       unexpected: true,
+    }))).toThrow(/workflow pack result protocol/i);
+  });
+});
+
+describe("Meeting follow-up workflow pack", () => {
+  it("registers an immutable direct pack with ordered transcript context and review-only output", () => {
+    expect(workflowPack("meeting_followup")).toBe(MEETING_FOLLOWUP_WORKFLOW_PACK);
+    expect(MEETING_FOLLOWUP_WORKFLOW_PACK.contextSources).toEqual([
+      "work_item",
+      "meeting_transcript",
+      "attendees",
+      "linked_material",
+    ]);
+    expect(MEETING_FOLLOWUP_WORKFLOW_PACK.executorCapabilities).toEqual(["meeting_followup"]);
+    expect(MEETING_FOLLOWUP_WORKFLOW_PACK.protectedActions).toEqual([
+      "email.send",
+      "calendar.write",
+      "task.create",
+      "chat.post",
+    ]);
+    expect(MEETING_FOLLOWUP_WORKFLOW_PACK.resultArtifactKind).toBe("meeting.follow_up");
+    expect(MEETING_FOLLOWUP_WORKFLOW_PACK.gates).toEqual({
+      plan: "not_required", output: "required", protectedActions: "required",
+    });
+    expect(Object.isFrozen(MEETING_FOLLOWUP_WORKFLOW_PACK)).toBe(true);
+    expect(workflowPackForDefinition("meeting_followup", MEETING_FOLLOWUP_WORKFLOW_V1.version))
+      .toBe(MEETING_FOLLOWUP_WORKFLOW_PACK);
+  });
+
+  it("snapshots a redacted transcript and attendees in deterministic source order", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-meeting-pack-"));
+    const item = meetingWorkItem();
+    const repository = {
+      sanitizeForPersistence: (value: unknown) => JSON.parse(JSON.stringify(value)
+        .replaceAll("maya@example.com", "[REDACTED]")
+        .replaceAll("jon@example.com", "[REDACTED]")),
+      assertRunAttemptActive: () => ({ workItemId: item.id }),
+    };
+    try {
+      const prepared = prepareWorkflowPackContext(item, directory, repository, "attempt-1");
+      const prompt = buildExecutionPrompt({
+        workItem: item,
+        role: "executor",
+        approvedPlan: "Direct execution; produce a reviewable follow-up only.",
+        workflowPack: MEETING_FOLLOWUP_WORKFLOW_PACK,
+        workflowContext: prepared.prompt,
+        sensitiveValues: ["maya@example.com", "jon@example.com"],
+      });
+
+      expect(prompt.indexOf("## Work item")).toBeLessThan(prompt.indexOf("## Meeting transcript"));
+      expect(prompt.indexOf("## Meeting transcript")).toBeLessThan(prompt.indexOf("## Attendees"));
+      expect(prompt.indexOf("## Attendees")).toBeLessThan(prompt.indexOf("## Linked material"));
+      expect(prompt).toContain("Maya <[REDACTED]>");
+      expect(prompt).not.toContain("maya@example.com");
+      expect(prompt).not.toContain("jon@example.com");
+      expect(loadWorkflowPackContext(item, directory)).toEqual(prepared);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects duplicate or malformed action items", () => {
+    expect(parseWorkflowPackResult(MEETING_FOLLOWUP_WORKFLOW_PACK, JSON.stringify(fixtureMeetingResult)))
+      .toMatchObject({ summary: "The launch remains on track pending checklist publication." });
+    expect(() => parseWorkflowPackResult(MEETING_FOLLOWUP_WORKFLOW_PACK, JSON.stringify({
+      ...fixtureMeetingResult,
+      action_items: [
+        { owner: "Maya", task: "Publish the launch checklist.", due: "Friday" },
+        { owner: "Maya", task: "Publish the launch checklist.", due: "Friday" },
+      ],
+    }))).toThrow(/workflow pack result protocol/i);
+    expect(() => parseWorkflowPackResult(MEETING_FOLLOWUP_WORKFLOW_PACK, JSON.stringify({
+      ...fixtureMeetingResult,
+      action_items: [{ owner: "Maya", task: "Publish the launch checklist." }],
     }))).toThrow(/workflow pack result protocol/i);
   });
 });

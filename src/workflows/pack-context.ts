@@ -24,14 +24,17 @@ const manifestSchema = z.strictObject({
   manifest_version: z.literal(1),
   work_item_id: z.string().min(1),
   source_event_id: z.string().min(1),
-  workflow: z.enum(["coding", "slack_task"]),
+  workflow: z.enum(["coding", "slack_task", "meeting_followup"]),
   pack_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/),
   stored_limit_bytes: z.literal(WORKFLOW_PACK_CONTEXT_LIMIT_BYTES),
   total_bytes: z.number().int().nonnegative().max(WORKFLOW_PACK_CONTEXT_LIMIT_BYTES),
   prompt: z.string(),
   prompt_sha256: z.string().regex(/^[0-9a-f]{64}$/),
   sources: z.array(z.strictObject({
-    source: z.enum(["repository", "relevant_specs", "work_item", "slack_thread", "channel_policy"]),
+    source: z.enum([
+      "repository", "relevant_specs", "work_item", "slack_thread", "channel_policy",
+      "meeting_transcript", "attendees", "linked_material",
+    ]),
     bytes: z.number().int().nonnegative(),
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
   })),
@@ -57,11 +60,33 @@ const slackTaskPayloadSchema = z.strictObject({
   }),
 });
 
-const workflowPackPayloadSchema = z.union([codingPayloadSchema, slackTaskPayloadSchema]);
+const meetingFollowupPayloadSchema = z.strictObject({
+  instructions: z.string(),
+  work_item: z.string().trim().min(1),
+  meeting_transcript: z.array(z.strictObject({
+    timestamp: z.string().trim().min(1),
+    speaker: z.strictObject({
+      name: z.string().trim().min(1),
+      email: z.string().trim().min(1),
+    }),
+    text: z.string().trim().min(1),
+  })).min(1).max(1_000),
+  attendees: z.array(z.strictObject({
+    name: z.string().trim().min(1),
+    email: z.string().trim().min(1),
+  })).min(1).max(1_000),
+  linked_material: z.array(z.string().trim().min(1)).max(100),
+});
+
+const workflowPackPayloadSchema = z.union([
+  codingPayloadSchema,
+  slackTaskPayloadSchema,
+  meetingFollowupPayloadSchema,
+]);
 type WorkflowPackPayload = z.infer<typeof workflowPackPayloadSchema>;
 
 export interface WorkflowPackSourceDescriptor {
-  readonly source: "repository" | "relevant_specs" | "work_item" | "slack_thread" | "channel_policy";
+  readonly source: "repository" | "relevant_specs" | "work_item" | "slack_thread" | "channel_policy" | "meeting_transcript" | "attendees" | "linked_material";
   readonly bytes: number;
   readonly sha256: string;
 }
@@ -126,6 +151,11 @@ function parsePayload(item: WorkItem): WorkflowPackPayload {
   if (item.workflow === "slack_task") {
     const parsed = slackTaskPayloadSchema.safeParse(item.payload);
     if (!parsed.success) throw blocked("Slack workflow pack payload is invalid");
+    return parsed.data;
+  }
+  if (item.workflow === "meeting_followup") {
+    const parsed = meetingFollowupPayloadSchema.safeParse(item.payload);
+    if (!parsed.success) throw blocked("Meeting follow-up workflow pack payload is invalid");
     return parsed.data;
   }
   throw blocked("Workflow pack context requires a declarative pack work item");
@@ -217,8 +247,27 @@ function slackPromptFor(payload: z.infer<typeof slackTaskPayloadSchema>): string
   ].join("\n");
 }
 
+function meetingFollowupPromptFor(payload: z.infer<typeof meetingFollowupPayloadSchema>): string {
+  return [
+    "# Meeting follow-up workflow context",
+    "Produce a reviewable follow-up only. Do not send, schedule, create, or post anything externally.",
+    "## Work item",
+    payload.work_item,
+    "## Meeting transcript",
+    ...payload.meeting_transcript.map((entry) => (
+      `[${entry.timestamp}] ${entry.speaker.name} <${entry.speaker.email}>: ${entry.text}`
+    )),
+    "## Attendees",
+    ...payload.attendees.map((attendee) => `- ${attendee.name} <${attendee.email}>`),
+    "## Linked material",
+    ...payload.linked_material.map((material) => `- ${material}`),
+  ].join("\n");
+}
+
 function promptFor(payload: WorkflowPackPayload): string {
-  return "repository" in payload ? codingPromptFor(payload) : slackPromptFor(payload);
+  if ("repository" in payload) return codingPromptFor(payload);
+  if ("meeting_transcript" in payload) return meetingFollowupPromptFor(payload);
+  return slackPromptFor(payload);
 }
 
 function sourcesFor(payload: WorkflowPackPayload): WorkflowPackSourceDescriptor[] {
@@ -226,6 +275,14 @@ function sourcesFor(payload: WorkflowPackPayload): WorkflowPackSourceDescriptor[
     return [
       { source: "repository", bytes: bytes(payload.repository), sha256: sha256(payload.repository) },
       { source: "relevant_specs", bytes: bytes(JSON.stringify(payload.relevant_specs)), sha256: sha256(JSON.stringify(payload.relevant_specs)) },
+    ];
+  }
+  if ("meeting_transcript" in payload) {
+    return [
+      { source: "work_item", bytes: bytes(payload.work_item), sha256: sha256(payload.work_item) },
+      { source: "meeting_transcript", bytes: bytes(JSON.stringify(payload.meeting_transcript)), sha256: sha256(JSON.stringify(payload.meeting_transcript)) },
+      { source: "attendees", bytes: bytes(JSON.stringify(payload.attendees)), sha256: sha256(JSON.stringify(payload.attendees)) },
+      { source: "linked_material", bytes: bytes(JSON.stringify(payload.linked_material)), sha256: sha256(JSON.stringify(payload.linked_material)) },
     ];
   }
   return [
@@ -236,12 +293,14 @@ function sourcesFor(payload: WorkflowPackPayload): WorkflowPackSourceDescriptor[
 }
 
 function hasExpectedSources(
-  workflow: "coding" | "slack_task",
+  workflow: "coding" | "slack_task" | "meeting_followup",
   sources: readonly WorkflowPackSourceDescriptor[],
 ): boolean {
   const expected = workflow === "coding"
     ? ["repository", "relevant_specs"]
-    : ["work_item", "slack_thread", "channel_policy"];
+    : workflow === "slack_task"
+      ? ["work_item", "slack_thread", "channel_policy"]
+      : ["work_item", "meeting_transcript", "attendees", "linked_material"];
   return sources.length === expected.length
     && sources.every(({ source }, index) => source === expected[index]);
 }
@@ -272,7 +331,11 @@ export function prepareWorkflowPackContext(
   const sanitized = repository.sanitizeForPersistence(parsed);
   const safe = workflowPackPayloadSchema.safeParse(sanitized);
   if (!safe.success) throw blocked("Redacted workflow pack payload is invalid");
-  if ((item.workflow === "coding") !== ("repository" in safe.data)) {
+  if (
+    (item.workflow === "coding" && !("repository" in safe.data))
+    || (item.workflow === "slack_task" && !("slack_thread" in safe.data))
+    || (item.workflow === "meeting_followup" && !("meeting_transcript" in safe.data))
+  ) {
     throw blocked("Redacted workflow pack payload does not match the work item");
   }
   const prompt = promptFor(safe.data);

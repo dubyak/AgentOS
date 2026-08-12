@@ -1,0 +1,41 @@
+{
+  "instructions": "Produce a reviewable meeting follow-up only.",
+  "work_item": "Summarize the launch readiness meeting and prepare its follow-up.",
+  "meeting_transcript": [
+    {
+      "timestamp": "2026-08-12T14:00:00.000Z",
+      "speaker": {
+        "name": "Maya",
+        "email": "maya@example.com"
+      },
+      "text": "Release remains on track; Maya will publish the checklist by Friday."
+    }
+  ],
+  "attendees": [
+    {
+      "name": "Maya",
+      "email": "maya@example.com"
+    },
+    {
+      "name": "Jon",
+      "email": "jon@example.com"
+    }
+  ],
+  "linked_material": [
+    "docs/launch-readiness.md"
+  ],
+  "result": {
+    "summary": "The launch remains on track pending checklist publication.",
+    "decisions": [
+      "Keep the current launch timeline."
+    ],
+    "action_items": [
+      {
+        "owner": "Maya",
+        "task": "Publish the launch checklist.",
+        "due": "Friday"
+      }
+    ],
+    "follow_up_draft": "Thanks everyone. Maya will publish the launch checklist by Friday."
+  }
+}

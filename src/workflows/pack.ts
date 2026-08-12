@@ -12,6 +12,9 @@ const sourceSchema = z.enum([
   "work_item",
   "slack_thread",
   "channel_policy",
+  "meeting_transcript",
+  "attendees",
+  "linked_material",
 ]);
 const rolePromptSchema = z.strictObject({
   planner: z.string().trim().min(1),
@@ -33,6 +36,7 @@ const packLimitsSchema = z.strictObject({
 
 export const CODING_RESULT_SHAPE = '{"summary":"...","changes":[{"path":"...","purpose":"..."}],"verification":["..."]}';
 export const SLACK_TASK_RESULT_SHAPE = '{"draft":"...","channel":"...","thread_ts":null|"...","curation":{"decision":"post|hold|discard","reason":"..."}}';
+export const MEETING_FOLLOWUP_RESULT_SHAPE = '{"summary":"...","decisions":["..."],"action_items":[{"owner":"...","task":"...","due":"..."}],"follow_up_draft":"..."}';
 
 const codingResultSchema = z.strictObject({
   summary: z.string().trim().min(1),
@@ -51,6 +55,28 @@ const slackTaskResultSchema = z.strictObject({
     decision: z.enum(["post", "hold", "discard"]),
     reason: z.string().trim().min(1),
   }),
+});
+
+const meetingActionItemSchema = z.strictObject({
+  owner: z.string().trim().min(1),
+  task: z.string().trim().min(1),
+  due: z.string().trim().min(1),
+});
+
+const meetingFollowupResultSchema = z.strictObject({
+  summary: z.string().trim().min(1),
+  decisions: z.array(z.string().trim().min(1)),
+  action_items: z.array(meetingActionItemSchema).superRefine((items, context) => {
+    const duplicates = new Set<string>();
+    for (const [index, item] of items.entries()) {
+      const key = `${item.owner}\u0000${item.task}\u0000${item.due}`;
+      if (duplicates.has(key)) {
+        context.addIssue({ code: "custom", message: "Duplicate meeting action item", path: [index] });
+      }
+      duplicates.add(key);
+    }
+  }),
+  follow_up_draft: z.string().trim().min(1),
 });
 
 const workflowPackBaseSchema = z.strictObject({
@@ -73,10 +99,14 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     workflowId: z.literal("slack_task"),
     definitionVersion: z.literal("1.0.0"),
   }),
+  workflowPackBaseSchema.extend({
+    workflowId: z.literal("meeting_followup"),
+    definitionVersion: z.literal("1.0.0"),
+  }),
 ]);
 
 export interface WorkflowPack {
-  readonly workflowId: "coding" | "slack_task";
+  readonly workflowId: "coding" | "slack_task" | "meeting_followup";
   readonly definitionVersion: "3.0.0" | "1.0.0";
   readonly contextSources: readonly z.infer<typeof sourceSchema>[];
   readonly executorCapabilities: readonly string[];
@@ -158,9 +188,39 @@ export const SLACK_TASK_WORKFLOW_PACK: WorkflowPack = deepFreeze({
   resultSchema: slackTaskResultSchema,
 });
 
+const meetingFollowupPackContract = workflowPackSchema.parse({
+  workflowId: "meeting_followup",
+  definitionVersion: "1.0.0",
+  contextSources: ["work_item", "meeting_transcript", "attendees", "linked_material"],
+  executorCapabilities: ["meeting_followup"],
+  protectedActions: ["email.send", "calendar.write", "task.create", "chat.post"],
+  outputReview: "required",
+  resultArtifactKind: "meeting.follow_up",
+  rolePrompts: {
+    planner: `Prepare a reviewable meeting follow-up only. Do not send, schedule, create, or post anything externally. The completed output must use exactly ${MEETING_FOLLOWUP_RESULT_SHAPE}.`,
+    executor: `Prepare a reviewable meeting follow-up only. Do not send, schedule, create, or post anything externally. The completed output must use exactly ${MEETING_FOLLOWUP_RESULT_SHAPE}.`,
+    direct: `Prepare a reviewable meeting follow-up only. Do not send, schedule, create, or post anything externally. The completed output must use exactly ${MEETING_FOLLOWUP_RESULT_SHAPE}.`,
+  },
+  gates: { plan: "not_required", output: "required", protectedActions: "required" },
+  limits: {
+    clarificationRounds: 3,
+    planRevisions: 2,
+    outputRevisions: 2,
+    contextBytes: WORKFLOW_PACK_CONTEXT_LIMIT_BYTES,
+    resultBytes: WORKFLOW_PACK_RESULT_LIMIT_BYTES,
+  },
+});
+
+export const MEETING_FOLLOWUP_WORKFLOW_PACK: WorkflowPack = deepFreeze({
+  ...meetingFollowupPackContract,
+  contractHash: createHash("sha256").update(JSON.stringify(meetingFollowupPackContract)).digest("hex"),
+  resultSchema: meetingFollowupResultSchema,
+});
+
 export function workflowPack(workflowId: string): WorkflowPack | undefined {
   if (workflowId === "coding") return CODING_WORKFLOW_PACK;
   if (workflowId === "slack_task") return SLACK_TASK_WORKFLOW_PACK;
+  if (workflowId === "meeting_followup") return MEETING_FOLLOWUP_WORKFLOW_PACK;
   return undefined;
 }
 

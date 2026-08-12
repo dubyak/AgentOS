@@ -9,6 +9,7 @@ import {
   RESEARCH_WORKFLOW_V1,
   RESEARCH_WORKFLOW_V1_1,
   SLACK_TASK_WORKFLOW_V1,
+  MEETING_FOLLOWUP_WORKFLOW_V1,
   type WorkflowDefinition,
   type WorkflowMode,
 } from "./definition.js";
@@ -24,6 +25,7 @@ const definitions = [
   RESEARCH_WORKFLOW_V1,
   RESEARCH_WORKFLOW_V1_1,
   SLACK_TASK_WORKFLOW_V1,
+  MEETING_FOLLOWUP_WORKFLOW_V1,
 ] as const;
 const exact = new Map(definitions.map((definition) => [
   `${definition.id}@${definition.version}`,
@@ -34,6 +36,7 @@ const defaults = new Map([
   [CODING_WORKFLOW_V3.id, CODING_WORKFLOW_V3],
   [RESEARCH_WORKFLOW_V1.id, RESEARCH_WORKFLOW_V1],
   [SLACK_TASK_WORKFLOW_V1.id, SLACK_TASK_WORKFLOW_V1],
+  [MEETING_FOLLOWUP_WORKFLOW_V1.id, MEETING_FOLLOWUP_WORKFLOW_V1],
 ]);
 
 export function defaultWorkflowDefinition(workflowId: string): WorkflowDefinition | undefined {
@@ -63,5 +66,6 @@ export function workflowDefinitionForMode(
   if (workflowId === "general") return GENERAL_WORKFLOW_V2;
   if (workflowId === "coding") return CODING_WORKFLOW_V3;
   if (workflowId === "slack_task") return SLACK_TASK_WORKFLOW_V1;
+  if (workflowId === "meeting_followup") return MEETING_FOLLOWUP_WORKFLOW_V1;
   return undefined;
 }

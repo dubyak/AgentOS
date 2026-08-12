@@ -1551,6 +1551,129 @@ describe("Worker", () => {
     expect(repo.listReviews(item.id).map(({ action }) => action)).not.toContain("slack.post");
   });
 
+  it("rebuilds a Meeting continuation from the immutable transcript snapshot and response", async () => {
+    const attendeeEmail = "maya@meeting.example";
+    const { repo, directory } = createStore([attendeeEmail]);
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Follow up on launch readiness",
+      workflow: "meeting_followup",
+      payload: {
+        instructions: "Prepare a reviewable follow-up.",
+        work_item: "Summarize the launch readiness meeting.",
+        meeting_transcript: [{
+          timestamp: "2026-08-12T14:00:00.000Z",
+          speaker: { name: "Maya", email: attendeeEmail },
+          text: "unique-meeting-transcript-snapshot",
+        }],
+        attendees: [{ name: "Maya", email: attendeeEmail }],
+        linked_material: ["docs/launch-readiness.md"],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const adapter = new RecordingFakeAdapter([
+      {
+        status: "needs_input",
+        questions: [{ id: "due-date", prompt: "When is the checklist due?" }],
+        reason: "The follow-up needs a due date.",
+        suggestedAssumptions: [],
+      },
+      {
+        status: "completed",
+        artifacts: [],
+        output: JSON.stringify({
+          summary: "Launch readiness is on track.",
+          decisions: ["Keep the launch timeline."],
+          action_items: [{ owner: "Maya", task: "Publish the checklist.", due: "Friday" }],
+          follow_up_draft: "Maya will publish the checklist by Friday.",
+        }),
+        exitCode: 0,
+      },
+    ]);
+    const worker = () => new Worker(repo, { adapters: [adapter], runtimeDirectory: directory });
+
+    await worker().tick();
+    const gate = repo.listHumanGates(item.id)[0]!;
+    repo.respondToInputGate(gate.id, gate.requestHash, "Friday");
+    await worker().tick();
+
+    expect(adapter.prompts).toHaveLength(2);
+    for (const prompt of adapter.prompts) {
+      expect(prompt.match(/unique-meeting-transcript-snapshot/g)).toHaveLength(1);
+      expect(prompt).toContain("Maya <[REDACTED]>");
+      expect(prompt).not.toContain(attendeeEmail);
+    }
+    expect(adapter.prompts[1]).toContain("Response: Friday");
+  });
+
+  it("recovers a completed Meeting follow-up checkpoint without duplicating its artifact", async () => {
+    const { repo, database, directory } = createStore();
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Recover meeting follow-up",
+      workflow: "meeting_followup",
+      payload: {
+        instructions: "Prepare a reviewable follow-up.",
+        work_item: "Summarize the launch readiness meeting.",
+        meeting_transcript: [{
+          timestamp: "2026-08-12T14:00:00.000Z",
+          speaker: { name: "Maya", email: "maya@meeting.example" },
+          text: "Launch remains on track.",
+        }],
+        attendees: [{ name: "Maya", email: "maya@meeting.example" }],
+        linked_material: ["docs/launch-readiness.md"],
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(item.id, "ready");
+    const originalFinishInvocation = repo.finishAgentInvocation.bind(repo);
+    let expiredAfterCheckpoint = false;
+    repo.finishAgentInvocation = (...arguments_) => {
+      const settled = originalFinishInvocation(...arguments_);
+      if (!expiredAfterCheckpoint && settled.result?.status === "completed") {
+        expiredAfterCheckpoint = true;
+        database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", arguments_[1]);
+      }
+      return settled;
+    };
+    const adapter = new RecordingFakeAdapter([{
+      status: "completed",
+      artifacts: [],
+      output: JSON.stringify({
+        summary: "Launch readiness is on track.",
+        decisions: ["Keep the launch timeline."],
+        action_items: [{ owner: "Maya", task: "Publish the checklist.", due: "Friday" }],
+        follow_up_draft: "Maya will publish the checklist by Friday.",
+      }),
+    }]);
+
+    await new Worker(repo, { adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000 }).tick();
+
+    expect(expiredAfterCheckpoint).toBe(true);
+    expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).toEqual(["workflow.pack_context"]);
+    repo.finishAgentInvocation = originalFinishInvocation;
+
+    await new Worker(repo, {
+      adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000,
+      recoverProcess: async () => "not_running",
+    }).tick();
+
+    expect(adapter.prompts).toHaveLength(1);
+    expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).toEqual([
+      "workflow.pack_context",
+      "meeting.follow_up",
+      "agent.final_text",
+    ]);
+    expect(repo.listArtifacts(item.id).filter(({ kind }) => kind === "meeting.follow_up")).toHaveLength(1);
+    expect(repo.listReviews(item.id)).toEqual([
+      expect.objectContaining({ action: "agent.output", status: "pending" }),
+    ]);
+  });
+
   it("fails execute and skips review when a general adapter fails", async () => {
     const repo = createRepository();
     const item = enqueue(repo);

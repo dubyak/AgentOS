@@ -218,6 +218,19 @@ const slackTaskPolicy = {
   },
 } as const;
 
+const meetingFollowupPolicy = {
+  ...generalPolicy,
+  defaultMode: "direct",
+  roles: {
+    executor: { selectors: [{ capability: "meeting_followup" }] },
+  },
+  gates: {
+    plan: "not_required",
+    output: "required",
+    protectedActions: "required",
+  },
+} as const;
+
 const deliberateResearchPolicy = {
   ...deliberateGeneralPolicy,
   roles: {
@@ -295,6 +308,14 @@ export const SLACK_TASK_WORKFLOW_V1 = parseWorkflowDefinition({
   stages: directStages,
   completionGate: "review",
   policy: slackTaskPolicy,
+});
+
+export const MEETING_FOLLOWUP_WORKFLOW_V1 = parseWorkflowDefinition({
+  id: "meeting_followup",
+  version: "1.0.0",
+  stages: directStages,
+  completionGate: "review",
+  policy: meetingFollowupPolicy,
 });
 
 export const RESEARCH_WORKFLOW_V1 = parseWorkflowDefinition({
