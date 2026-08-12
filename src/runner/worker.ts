@@ -464,7 +464,7 @@ function publishImmutableResearchResult(
       readImmutableResearchResult(path, content);
     }
     readImmutableResearchResult(path, content, published ? identity : undefined);
-    if (published) fsyncDirectory(dirname(path));
+    fsyncDirectory(dirname(path));
     return path;
   } finally {
     closeSync(descriptor);

@@ -2345,6 +2345,7 @@ export class AgentRepository {
       const researchCheckpoint = researchResult === undefined || run.status === "cancelling"
         ? undefined
         : this.validateResearchCheckpoint(run, researchResult);
+      const requiresResearchOutputReview = researchCheckpoint !== undefined && !run.yolo;
 
       if (yoloSettlement) {
         const stages = this.listRunStages(run.id);
@@ -2450,7 +2451,7 @@ export class AgentRepository {
             execution_invocation_id: researchResult!.executionInvocationId,
           },
         }, now);
-        if (effectiveResult.state === "needs_review") {
+        if (requiresResearchOutputReview) {
           const payload = {
             execution_invocation_id: researchResult!.executionInvocationId,
             report_artifact_id: reportArtifact.id,

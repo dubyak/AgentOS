@@ -223,6 +223,93 @@ describe("Research cited result persistence", () => {
     expect(directorySyncsAtLaunch).toBeGreaterThanOrEqual(3);
   });
 
+  it("fsyncs a verified existing result before recovery reaches the SQLite checkpoint", async () => {
+    const { database, directory, repository } = fixture();
+    const item = enqueue(repository, "research-existing-result-directory-fsync");
+    const adapter = new CountingResearchAdapter({
+      status: "completed",
+      output: citedOutput(),
+      artifacts: [],
+      exitCode: 0,
+    });
+    const originalFsync = fs.fsyncSync;
+    let crashed = false;
+    fs.fsyncSync = (descriptor) => {
+      const run = repository.listRuns(item.id)[0];
+      if (run !== undefined && fs.fstatSync(descriptor).isDirectory()) {
+        const runDirectory = join(directory, "runs", run.id);
+        if (
+          !crashed
+          && existsSync(join(runDirectory, "research-report.md"))
+          && !existsSync(join(runDirectory, "research-sources.json"))
+        ) {
+          crashed = true;
+          database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+            .run("2000-01-01T00:00:00.000Z", run.id);
+          throw new RunAttemptNotActiveError();
+        }
+      }
+      return originalFsync(descriptor);
+    };
+    syncBuiltinESMExports();
+    try {
+      expect(await new Worker(repository, {
+        adapters: [adapter],
+        runtimeDirectory: directory,
+        heartbeatMs: 60_000,
+      }).tick()).toBe(true);
+    } finally {
+      fs.fsyncSync = originalFsync;
+      syncBuiltinESMExports();
+    }
+
+    const run = repository.listRuns(item.id)[0]!;
+    const runDirectory = join(directory, "runs", run.id);
+    expect(crashed).toBe(true);
+    expect(existsSync(join(runDirectory, "research-report.md"))).toBe(true);
+    expect(existsSync(join(runDirectory, "research-sources.json"))).toBe(false);
+    expect(repository.listArtifacts(item.id)).toEqual([]);
+
+    const events: string[] = [];
+    const originalFinish = repository.finishResearchRun.bind(repository);
+    repository.finishResearchRun = (...args) => {
+      events.push("sqlite_checkpoint");
+      return originalFinish(...args);
+    };
+    fs.fsyncSync = (descriptor) => {
+      if (fs.fstatSync(descriptor).isDirectory()) {
+        const reportExists = existsSync(join(runDirectory, "research-report.md"));
+        const sourcesExist = existsSync(join(runDirectory, "research-sources.json"));
+        if (reportExists && !sourcesExist) events.push("verified_report_directory");
+        if (reportExists && sourcesExist) events.push("published_sources_directory");
+      }
+      return originalFsync(descriptor);
+    };
+    syncBuiltinESMExports();
+    try {
+      expect(await new Worker(repository, {
+        adapters: [adapter],
+        runtimeDirectory: directory,
+        heartbeatMs: 60_000,
+        recoverProcess: async () => "not_running",
+      }).tick()).toBe(true);
+    } finally {
+      fs.fsyncSync = originalFsync;
+      syncBuiltinESMExports();
+      repository.finishResearchRun = originalFinish;
+    }
+
+    expect(events).toContain("verified_report_directory");
+    expect(events).toContain("published_sources_directory");
+    expect(events.indexOf("verified_report_directory"))
+      .toBeLessThan(events.indexOf("published_sources_directory"));
+    expect(events.indexOf("published_sources_directory"))
+      .toBeLessThan(events.indexOf("sqlite_checkpoint"));
+    expect(adapter.calls).toBe(1);
+    expect(repository.listArtifacts(item.id)).toHaveLength(2);
+    expect(repository.listReviews(item.id)).toHaveLength(1);
+  });
+
   it.each([
     "after_first_publication",
     "after_both_publications",
@@ -314,6 +401,57 @@ describe("Research cited result persistence", () => {
     for (const artifact of repository.listArtifacts(item.id)) {
       expect(repository.verifyResearchArtifact(artifact.id)).toEqual(artifact);
     }
+  });
+
+  it("keeps only a pending protected-action review after Research YOLO materialization", async () => {
+    const { directory, repository } = fixture();
+    const item = enqueue(repository, "research-yolo-protected-review", true);
+    const protectedPayload = { repository: "AgentOS", branch: "main", commit: "abc123" };
+    const protectedReview = repository.createReview(item.id, {
+      action: "github.push",
+      payload: protectedPayload,
+      payloadHash: repository.reviewPayloadHash(protectedPayload),
+    });
+    const output = citedOutput();
+    const adapter = new CountingResearchAdapter({
+      status: "completed",
+      output,
+      artifacts: [],
+      exitCode: 0,
+    });
+
+    await new Worker(repository, { adapters: [adapter], runtimeDirectory: directory }).tick();
+
+    const run = repository.listRuns(item.id)[0]!;
+    const invocation = repository.listAgentInvocations(item.id)[0]!;
+    const artifacts = repository.listArtifacts(item.id);
+    const report = artifacts.find(({ kind }) => kind === "research.report")!;
+    const sources = artifacts.find(({ kind }) => kind === "research.sources")!;
+    const reportContent = readFileSync(report.path);
+    const sourcesContent = readFileSync(sources.path);
+    expect(repository.finishResearchRun(run.id, run.attemptToken, {
+      executionInvocationId: invocation.id,
+      output,
+      exitCode: 0,
+      report: {
+        path: report.path,
+        bytes: reportContent.byteLength,
+        sha256: createHash("sha256").update(reportContent).digest("hex"),
+      },
+      sources: {
+        path: sources.path,
+        bytes: sourcesContent.byteLength,
+        sha256: createHash("sha256").update(sourcesContent).digest("hex"),
+      },
+    }).state).toBe("needs_review");
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+    expect(repository.listReviews(item.id)).toEqual([protectedReview]);
+    expect(repository.getReview(protectedReview.id)?.status).toBe("pending");
+    expect(repository.listArtifacts(item.id).map(({ kind }) => kind).sort()).toEqual([
+      "research.report",
+      "research.sources",
+    ]);
+    expect(adapter.calls).toBe(1);
   });
 
   it.each(["missing", "corrupt"] as const)(
