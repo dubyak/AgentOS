@@ -43,9 +43,11 @@ function resolvedProfile(id: string): ResolvedAgentProfile {
 
 function createClaim(mode: WorkflowMode, yolo = false) {
   const directory = mkdtempSync(join(tmpdir(), "agentos-planning-executor-"));
-  const database = openDatabase(join(directory, "agentos.sqlite"));
+  const databasePath = join(directory, "agentos.sqlite");
+  let activeDatabase = openDatabase(databasePath);
+  const database = activeDatabase;
   cleanups.push(() => {
-    database.close();
+    activeDatabase.close();
     rmSync(directory, { recursive: true, force: true });
   });
   const repository = new AgentRepository(database);
@@ -65,7 +67,19 @@ function createClaim(mode: WorkflowMode, yolo = false) {
   const runDirectory = join(directory, "runs", claim.run.id);
   mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
   mkdirSync(join(runDirectory, "home"), { mode: 0o700 });
-  return { database, repository, claim, item, directory, runDirectory };
+  return {
+    database,
+    repository,
+    claim,
+    item,
+    directory,
+    runDirectory,
+    reopen: () => {
+      activeDatabase.close();
+      activeDatabase = openDatabase(databasePath);
+      return new AgentRepository(activeDatabase);
+    },
+  };
 }
 
 function handlers(
@@ -669,6 +683,207 @@ describe("executePlanningStages", () => {
     expect(repository.listAgentInvocations(item.id, claim.run.id)).toHaveLength(3);
     expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 1)).toBeDefined();
     expect(repository.listReviews(item.id)).toHaveLength(1);
+  });
+
+  it("reuses a candidate artifact left unlinked by an interrupted persistence step", async () => {
+    const { repository, claim, item, runDirectory, reopen } = createClaim("deliberate");
+    const codex = resolvedProfile("codex_local");
+    const claude = resolvedProfile("claude_local");
+    const synthesizer = resolvedProfile("openrouter_fixture");
+    const originalRecordCandidate = repository.recordDeliberationCandidate.bind(repository);
+    repository.recordDeliberationCandidate = () => {
+      throw new Error("simulated interruption after candidate artifact insert");
+    };
+
+    await expect(executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles: async (spec) => spec.role === "planner" ? [codex, claude] : [synthesizer],
+      startInvocation: async (spec) => {
+        const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+          workItemId: item.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: spec.resolvedProfile!,
+        });
+        return { profile: spec.resolvedProfile!, invocation };
+      },
+      plan: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Reusable candidate"}');
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+      synthesize: async () => { throw new Error("synthesis must not start before restart"); },
+    }))).rejects.toThrow("simulated interruption after candidate artifact insert");
+    repository.recordDeliberationCandidate = originalRecordCandidate;
+    const orphanCandidate = repository.listArtifacts(item.id)
+      .find(({ kind }) => kind === "agent.plan_candidate")!;
+    expect(orphanCandidate).toBeDefined();
+    expect(repository.listDeliberationCandidates(item.id, claim.run.id)).toEqual([]);
+
+    const restartedRepository = reopen();
+    const recoveryStarts: string[] = [];
+    const outcome = await executePlanningStages(restartedRepository, claim, handlers(runDirectory, {
+      preselectProfiles: async (spec) => spec.role === "planner"
+        ? [claude]
+        : [synthesizer],
+      startInvocation: async (spec) => {
+        recoveryStarts.push(`${spec.stageKey}:${spec.resolvedProfile?.profile.id}`);
+        const invocation = restartedRepository.startAgentInvocation(
+          claim.run.id,
+          claim.run.attemptToken,
+          {
+            workItemId: item.id,
+            stageKey: spec.stageKey,
+            role: spec.role,
+            resolvedProfile: spec.resolvedProfile!,
+          },
+        );
+        return { profile: spec.resolvedProfile!, invocation };
+      },
+      plan: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Fresh candidate"}');
+        restartedRepository.finishAgentInvocation(
+          invocation!.id,
+          claim.run.id,
+          claim.run.attemptToken,
+          { status: result.status, result },
+        );
+        return result;
+      },
+      synthesize: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Candidate recovery synthesis"}');
+        restartedRepository.finishAgentInvocation(
+          invocation!.id,
+          claim.run.id,
+          claim.run.attemptToken,
+          { status: result.status, result },
+        );
+        return result;
+      },
+    }));
+
+    expect(outcome).toEqual({ kind: "waiting_for_plan_review" });
+    expect(recoveryStarts).toEqual(["plan:claude_local", "synthesis:openrouter_fixture"]);
+    expect(restartedRepository.listArtifacts(item.id)
+      .filter(({ kind }) => kind === "agent.plan_candidate")).toHaveLength(2);
+    const recoveredCandidates = restartedRepository.listDeliberationCandidates(item.id, claim.run.id);
+    expect(recoveredCandidates).toHaveLength(2);
+    expect(recoveredCandidates.find(({ plannerOrdinal }) => plannerOrdinal === 1)?.candidateArtifactId)
+      .toBe(orphanCandidate.id);
+    expect(restartedRepository.getDeliberationSynthesis(item.id, claim.run.id, 1)).toBeDefined();
+    expect(restartedRepository.listReviews(item.id)).toHaveLength(1);
+  });
+
+  it("reuses an unlinked synthesized plan without poisoning checkpoint or revision recovery", async () => {
+    const { repository, claim, item, runDirectory, reopen } = createClaim("deliberate");
+    const codex = resolvedProfile("codex_local");
+    const claude = resolvedProfile("claude_local");
+    const synthesizer = resolvedProfile("openrouter_fixture");
+    repository.recordDeliberationSynthesis = () => {
+      throw new Error("simulated interruption after synthesis artifact insert");
+    };
+
+    await expect(executePlanningStages(repository, claim, handlers(runDirectory, {
+      preselectProfiles: async (spec) => spec.role === "planner" ? [codex, claude] : [synthesizer],
+      startInvocation: async (spec) => {
+        const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+          workItemId: item.id,
+          stageKey: spec.stageKey,
+          role: spec.role,
+          resolvedProfile: spec.resolvedProfile!,
+        });
+        return { profile: spec.resolvedProfile!, invocation };
+      },
+      plan: async (_prompt, _profile, invocation) => {
+        const result = completed(`{"decision":"plan","plan":"# Candidate ${invocation!.sequence}"}`);
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+      synthesize: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Reusable synthesis"}');
+        repository.finishAgentInvocation(invocation!.id, claim.run.id, claim.run.attemptToken, {
+          status: result.status,
+          result,
+        });
+        return result;
+      },
+    }))).rejects.toThrow("simulated interruption after synthesis artifact insert");
+    const orphanSynthesis = repository.listArtifacts(item.id)
+      .find(({ kind }) => kind === "agent.plan")!;
+    expect(orphanSynthesis).toBeDefined();
+    expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 1)).toBeUndefined();
+
+    const restartedRepository = reopen();
+    expect(recoverPlanningCheckpoint(restartedRepository, claim, runDirectory)).toBe(false);
+    expect(restartedRepository.listReviews(item.id)).toEqual([]);
+    const recovered = await executePlanningStages(restartedRepository, claim, handlers(runDirectory, {
+      preselectProfiles: async () => { throw new Error("profiles must not be reselected"); },
+      startInvocation: async () => { throw new Error("provider must not relaunch"); },
+      plan: async () => { throw new Error("planner must not relaunch"); },
+      synthesize: async () => { throw new Error("synthesizer must not relaunch"); },
+    }));
+
+    expect(recovered).toEqual({ kind: "waiting_for_plan_review" });
+    const roundOneSynthesis = restartedRepository.getDeliberationSynthesis(item.id, claim.run.id, 1);
+    expect(roundOneSynthesis).toBeDefined();
+    expect(roundOneSynthesis?.synthesizedArtifactId).toBe(orphanSynthesis.id);
+    expect(restartedRepository.listArtifacts(item.id)
+      .filter(({ kind }) => kind === "agent.plan")).toHaveLength(1);
+    expect(restartedRepository.listAgentInvocations(item.id, claim.run.id)).toHaveLength(3);
+    expect(restartedRepository.listReviews(item.id)).toHaveLength(1);
+
+    const firstReview = restartedRepository.listReviews(item.id)[0]!;
+    restartedRepository.requestPlanRevision(firstReview.id, firstReview.payloadHash, "Add rollback.");
+    const continued = restartedRepository.claimPlanContinuation()!;
+    const revised = await executePlanningStages(restartedRepository, continued, handlers(runDirectory, {
+      preselectProfiles: async (spec) => spec.role === "planner" ? [codex, claude] : [synthesizer],
+      startInvocation: async (spec) => {
+        const invocation = restartedRepository.startAgentInvocation(
+          continued.run.id,
+          continued.run.attemptToken,
+          {
+            workItemId: item.id,
+            stageKey: spec.stageKey,
+            role: spec.role,
+            resolvedProfile: spec.resolvedProfile!,
+          },
+        );
+        return { profile: spec.resolvedProfile!, invocation };
+      },
+      plan: async (_prompt, _profile, invocation) => {
+        const result = completed(`{"decision":"plan","plan":"# Revision ${invocation!.sequence}"}`);
+        restartedRepository.finishAgentInvocation(
+          invocation!.id,
+          continued.run.id,
+          continued.run.attemptToken,
+          { status: result.status, result },
+        );
+        return result;
+      },
+      synthesize: async (_prompt, _profile, invocation) => {
+        const result = completed('{"decision":"plan","plan":"# Revised synthesis"}');
+        restartedRepository.finishAgentInvocation(
+          invocation!.id,
+          continued.run.id,
+          continued.run.attemptToken,
+          { status: result.status, result },
+        );
+        return result;
+      },
+    }));
+
+    expect(revised).toEqual({ kind: "waiting_for_plan_review" });
+    expect(restartedRepository.listDeliberationCandidates(item.id, claim.run.id).map(({ round }) => round))
+      .toEqual([1, 1, 2, 2]);
+    expect(restartedRepository.getDeliberationSynthesis(item.id, claim.run.id, 2)).toBeDefined();
+    expect(restartedRepository.listArtifacts(item.id)
+      .filter(({ kind }) => kind === "agent.plan")).toHaveLength(2);
+    expect(restartedRepository.listReviews(item.id)).toHaveLength(2);
   });
 
   it("starts a fresh candidate and synthesis round after deliberate plan revision", async () => {

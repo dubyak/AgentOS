@@ -354,6 +354,41 @@ function persistCandidate(
   ensurePhysicalDirectory(resolve(runDirectory, "plans"));
   ensurePhysicalDirectory(dirname(path));
   persistReadOnlyFile(path, content);
+  const recovered = repository.listArtifacts(claim.workItem.id).filter((artifact) => {
+    const metadata = record(artifact.metadata);
+    return artifact.runId === claim.run.id
+      && artifact.kind === "agent.plan_candidate"
+      && (
+        resolve(artifact.path) === path
+        || (
+          metadata?.round === round
+          && metadata.planner_ordinal === ordinal
+          && metadata.invocation_id === invocation.id
+        )
+      );
+  });
+  if (recovered.length > 1) throw new Error("Recovered candidate artifact checkpoint is ambiguous");
+  if (recovered.length === 1) {
+    const artifact = recovered[0]!;
+    if (readVerifiedCandidate(
+      artifact,
+      claim,
+      runDirectory,
+      round,
+      ordinal,
+      invocation,
+    ).plan !== safePlan) {
+      throw new Error("Recovered candidate artifact content does not match invocation result");
+    }
+    repository.recordDeliberationCandidate(claim.run.id, claim.run.attemptToken, {
+      workItemId: claim.workItem.id,
+      round,
+      plannerOrdinal: ordinal,
+      invocationId: invocation.id,
+      candidateArtifactId: artifact.id,
+    });
+    return artifact;
+  }
   const metadata = expectedMetadata(claim, round, content);
   const artifact = repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
     kind: "agent.plan_candidate",
@@ -373,6 +408,61 @@ function persistCandidate(
     candidateArtifactId: artifact.id,
   });
   return artifact;
+}
+
+function persistSynthesisPlan(
+  repository: AgentRepository,
+  claim: ClaimedRun,
+  runDirectory: string,
+  round: number,
+  invocation: AgentInvocationRecord,
+  plan: string,
+): ArtifactRecord {
+  const safePlan = String(repository.sanitizeForPersistence(plan));
+  const content = Buffer.from(safePlan, "utf8");
+  const path = planPath(runDirectory, round);
+  repository.assertRunAttemptActive(claim.run.id, claim.run.attemptToken);
+  ensurePhysicalDirectory(resolve(runDirectory, "plans"));
+  ensurePhysicalDirectory(dirname(path));
+  persistReadOnlyFile(path, content);
+  const recovered = repository.listArtifacts(claim.workItem.id).filter((artifact) => {
+    const metadata = record(artifact.metadata);
+    return artifact.runId === claim.run.id
+      && artifact.kind === "agent.plan"
+      && (
+        resolve(artifact.path) === path
+        || (
+          metadata?.round === round
+          && metadata.deliberation_role === "synthesizer"
+          && metadata.invocation_id === invocation.id
+        )
+      );
+  });
+  if (recovered.length > 1) throw new Error("Recovered synthesis artifact checkpoint is ambiguous");
+  if (recovered.length === 1) {
+    const artifact = recovered[0]!;
+    const metadata = record(artifact.metadata);
+    if (
+      metadata?.deliberation_role !== "synthesizer"
+      || metadata.invocation_id !== invocation.id
+    ) {
+      throw new Error("Synthesis artifact metadata is invalid");
+    }
+    if (readVerifiedPlan(artifact, claim, runDirectory, round) !== safePlan) {
+      throw new Error("Recovered synthesis artifact content does not match invocation result");
+    }
+    return artifact;
+  }
+  return repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+    kind: "agent.plan",
+    path,
+    metadata: {
+      label: `Plan ${round}`,
+      ...expectedMetadata(claim, round, content),
+      deliberation_role: "synthesizer",
+      invocation_id: invocation.id,
+    },
+  });
 }
 
 function readVerifiedCandidate(
@@ -502,6 +592,7 @@ export function recoverPlanningCheckpoint(
   claim: ClaimedRun,
   runDirectory: string,
 ): boolean {
+  if (claim.run.resolvedMode === "deliberate") return false;
   const plan = repository.listRunStages(claim.run.id)
     .find(({ stageKey }) => stageKey === "plan");
   if (plan?.status !== "running") return false;
@@ -972,11 +1063,12 @@ async function executeDeliberatePlanning(
     return { kind: "result", result: failed };
   }
   if (synthesisDecision.decision !== "plan") throw new Error("Synthesizer did not produce a plan");
-  const artifact = persistPlan(
+  const artifact = persistSynthesisPlan(
     repository,
     claim,
     handlers.runDirectory,
     round,
+    synthesisInvocation,
     synthesisDecision.plan,
   );
   repository.recordDeliberationSynthesis(claim.run.id, claim.run.attemptToken, {

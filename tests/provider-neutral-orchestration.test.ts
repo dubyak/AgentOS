@@ -90,6 +90,7 @@ class CountingAdapter implements AgentAdapter {
 class ScriptedProviderAdapter implements AgentAdapter {
   readonly starts: string[] = [];
   available = true;
+  beforeStart?: () => void;
   private nextResult = 0;
 
   constructor(
@@ -110,6 +111,7 @@ class ScriptedProviderAdapter implements AgentAdapter {
     profile?: Parameters<AgentAdapter["start"]>[2],
   ): Promise<AgentResult> {
     if (!profile) throw new Error("Scripted provider start requires a resolved profile");
+    this.beforeStart?.();
     this.starts.push(profile.profile.id);
     const result = this.results[this.nextResult];
     if (!result) throw new Error(`No scripted result for ${profile.profile.id}`);
@@ -1166,6 +1168,13 @@ describe("provider-neutral orchestration acceptance", () => {
       });
       repository.transition(item.id, "ready");
       const claim = repository.claimNext({ leaseMs: 60_000 })!;
+      let launchCount = 0;
+      adapter.beforeStart = () => {
+        launchCount += 1;
+        if (launchCount === 1) {
+          expect(repository.listRuns(item.id)[0]?.reducedDeliberation).toBe(true);
+        }
+      };
       const snapshot = JSON.parse(claim.run.policySnapshot!) as {
         policy: { fallback: { insufficientPlanners: string } };
       };
@@ -1195,6 +1204,7 @@ describe("provider-neutral orchestration acceptance", () => {
       }).tick()).toBe(true);
 
       expect(adapter.starts).toEqual(["solo_provider", "solo_provider"]);
+      expect(launchCount).toBe(2);
       expect(repository.listRuns(item.id)[0]?.reducedDeliberation).toBe(true);
       expect(repository.listDeliberationCandidates(item.id, claim.run.id)).toHaveLength(1);
       expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 1)).toBeDefined();
