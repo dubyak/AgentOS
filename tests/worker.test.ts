@@ -1447,7 +1447,32 @@ describe("Worker", () => {
     expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).not.toContain("slack.draft");
   });
 
-  it("reloads the exact Slack snapshot after a stale prepare attempt and creates no post action", async () => {
+  it.each(["plan", "plan_only", "agent_selected", "deliberate"] as const)(
+    "rejects the unsupported Slack %s mode before claiming work",
+    (mode) => {
+      const repo = createRepository();
+      const item = repo.ingest({
+        source: "test",
+        source_event_id: crypto.randomUUID(),
+        title: "Draft launch update",
+        workflow: "slack_task",
+        mode,
+        payload: {
+          instructions: "Draft the response.",
+          work_item: "Respond to the launch question.",
+          slack_thread: [{ ts: "1723420800.000100", author: "Maya", text: "Can we share timing?" }],
+          channel_policy: { channel: "#launch-updates", guidance: "Use approved facts only." },
+        },
+      });
+      repo.transition(item.id, "ready");
+
+      expect(() => repo.claimNext({ engine: "fake" })).toThrow(/does not support planning mode/i);
+      expect(repo.getWorkItem(item.id)?.state).toBe("ready");
+      expect(repo.listRuns(item.id)).toEqual([]);
+    },
+  );
+
+  it("recovers a completed Slack post candidate checkpoint without relaunching or posting", async () => {
     const { repo, database, directory } = createStore();
     const item = repo.ingest({
       source: "test",
@@ -1463,16 +1488,16 @@ describe("Worker", () => {
       requested_engine: "fake",
     });
     repo.transition(item.id, "ready");
-    const originalTransition = repo.transitionRunStage.bind(repo);
-    let crashed = false;
-    repo.transitionRunStage = (...arguments_) => {
-      if (!crashed && arguments_[2] === "prepare" && arguments_[3] === "passed") {
-        crashed = true;
+    const originalFinishInvocation = repo.finishAgentInvocation.bind(repo);
+    let expiredAfterCheckpoint = false;
+    repo.finishAgentInvocation = (...arguments_) => {
+      const settled = originalFinishInvocation(...arguments_);
+      if (!expiredAfterCheckpoint && settled.result?.status === "completed") {
+        expiredAfterCheckpoint = true;
         database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
-          .run("2000-01-01T00:00:00.000Z", arguments_[0]);
-        throw new RunAttemptNotActiveError();
+          .run("2000-01-01T00:00:00.000Z", arguments_[1]);
       }
-      return originalTransition(...arguments_);
+      return settled;
     };
     const adapter = new RecordingFakeAdapter([{
       status: "completed",
@@ -1480,8 +1505,8 @@ describe("Worker", () => {
       output: JSON.stringify({
         draft: "The rollout remains on track.",
         channel: "#launch-updates",
-        thread_ts: null,
-        curation: { decision: "hold", reason: "Awaiting reviewer approval." },
+        thread_ts: "1723420800.000100",
+        curation: { decision: "post", reason: "Ready for reviewer approval." },
       }),
     }]);
 
@@ -1490,9 +1515,13 @@ describe("Worker", () => {
     const run = repo.listRuns(item.id)[0]!;
     const manifestPath = join(directory, "runs", run.id, "workflow-pack-context.json");
     const snapshot = readFileSync(manifestPath, "utf8");
-    expect(crashed).toBe(true);
-    expect(adapter.prompts).toEqual([]);
-    repo.transitionRunStage = originalTransition;
+    expect(expiredAfterCheckpoint).toBe(true);
+    expect(adapter.prompts).toHaveLength(1);
+    expect(repo.listAgentInvocations(item.id)).toEqual([
+      expect.objectContaining({ stageKey: "execute", status: "finished", resultStatus: "completed" }),
+    ]);
+    expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).toEqual(["workflow.pack_context"]);
+    repo.finishAgentInvocation = originalFinishInvocation;
 
     await new Worker(repo, {
       adapters: [adapter], runtimeDirectory: directory, heartbeatMs: 60_000,
@@ -1501,7 +1530,14 @@ describe("Worker", () => {
 
     expect(readFileSync(manifestPath, "utf8")).toBe(snapshot);
     expect(adapter.prompts).toHaveLength(1);
-    expect(adapter.prompts[0]).toContain("Can we share timing?");
+    expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).toEqual([
+      "workflow.pack_context",
+      "slack.draft",
+      "agent.final_text",
+    ]);
+    expect(repo.listReviews(item.id)).toEqual([
+      expect.objectContaining({ action: "agent.output", status: "pending" }),
+    ]);
     expect(repo.listReviews(item.id).map(({ action }) => action)).not.toContain("slack.post");
   });
 

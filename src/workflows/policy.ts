@@ -55,6 +55,9 @@ export function resolveWorkflowPolicy(
   const policy = policyFor(definition);
   const selectedMode = parsedSelection.mode;
   const requestedMode = selectedMode === "workflow_default" ? policy.defaultMode : selectedMode;
+  if (policy.gates.plan === "not_required" && !parsedSelection.yolo && requestedMode !== "direct") {
+    throw new Error(`Workflow ${definition.id} does not support planning mode ${requestedMode}`);
+  }
   if (requestedMode === "plan_only" && parsedSelection.yolo) {
     throw new Error("plan_only mode cannot be used with YOLO");
   }

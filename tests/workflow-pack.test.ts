@@ -230,5 +230,12 @@ describe("Slack workflow pack", () => {
       thread_ts: null,
       curation: { decision: "send", reason: "Invalid decision." },
     }))).toThrow(/workflow pack result protocol/i);
+    expect(() => parseWorkflowPackResult(SLACK_TASK_WORKFLOW_PACK, JSON.stringify({
+      draft: "Rollout remains on track.",
+      channel: "#launch-updates",
+      thread_ts: null,
+      curation: { decision: "hold", reason: "Awaiting reviewer approval." },
+      unexpected: true,
+    }))).toThrow(/workflow pack result protocol/i);
   });
 });
