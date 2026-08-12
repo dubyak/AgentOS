@@ -1055,8 +1055,16 @@ export class Worker {
                 readonly role: "planner" | "synthesizer";
                 readonly requiredCapabilities: readonly string[];
                 readonly count: number;
+                readonly excludedProviderFamilies?: readonly string[];
               }): Promise<readonly ResolvedAgentProfile[]> => {
                 const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
+                const excludedFamilies = new Set(spec.excludedProviderFamilies ?? []);
+                const filteredAvailability = Object.fromEntries(this.profiles.map((profile) => [
+                  profile.id,
+                  excludedFamilies.has(profile.providerFamily)
+                    ? { status: "unavailable" as const, reason: "Provider family already recovered" }
+                    : availability[profile.id] ?? { status: "unavailable" as const, reason: "No availability result" },
+                ]));
                 const request = {
                   role: spec.role,
                   requiredCapabilities: spec.requiredCapabilities,
@@ -1064,8 +1072,8 @@ export class Worker {
                   requestedEngine: claim.workItem.requested_engine,
                 } as const;
                 return spec.count === 1
-                  ? [this.profileRegistry.resolve(request, availability)]
-                  : this.profileRegistry.resolveDiverse(request, availability, spec.count);
+                  ? [this.profileRegistry.resolve(request, filteredAvailability)]
+                  : this.profileRegistry.resolveDiverse(request, filteredAvailability, spec.count);
               };
               const outcome = await executePlanningStages(this.repository, claim, {
                 runDirectory,

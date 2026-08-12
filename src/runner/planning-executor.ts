@@ -39,6 +39,7 @@ export interface PlanningStageHandlers {
     readonly requiredCapabilities: readonly string[];
     readonly count: number;
     readonly diversityGroup?: "provider_family";
+    readonly excludedProviderFamilies?: readonly string[];
   }): Promise<readonly ResolvedAgentProfile[]>;
   startInvocation?(spec: AgentInvocationSpec): Promise<StartedAgentInvocation>;
   plan(
@@ -581,6 +582,7 @@ function validatePreselection(
   selected: readonly ResolvedAgentProfile[],
   count: number,
   diverse: boolean,
+  excludedProviderFamilies: ReadonlySet<string> = new Set(),
 ): readonly ResolvedAgentProfile[] {
   if (selected.length !== count) {
     throw new ProfileSelectionError(
@@ -594,7 +596,24 @@ function validatePreselection(
       `Expected ${count} distinct provider families`,
     );
   }
+  if (selected.some(({ profile }) => excludedProviderFamilies.has(profile.providerFamily))) {
+    throw new ProfileSelectionError(
+      "insufficient_provider_diversity",
+      "Preselected profile duplicates a recovered provider family",
+    );
+  }
   return selected;
+}
+
+function validateRecoveredPlannerInvocation(invocation: AgentInvocationRecord): void {
+  if (
+    invocation.stageKey !== "plan"
+    || invocation.role !== "planner"
+    || invocation.status !== "finished"
+    || invocation.result === undefined
+  ) {
+    throw new Error("Recovered planner invocation checkpoint is invalid");
+  }
 }
 
 async function executeDeliberatePlanning(
@@ -638,35 +657,90 @@ async function executeDeliberatePlanning(
   const synthesizerSelectors = policy.policy.roles.synthesizer?.selectors;
   if (!synthesizerSelectors) throw new Error("Deliberate policy has no synthesizer role");
   const synthesizerCapabilities = synthesizerSelectors.map(({ capability }) => capability);
-  let plannerProfiles: readonly ResolvedAgentProfile[];
+  const history = planHistory(repository, claim, handlers.runDirectory);
+  const round = history.length + 1;
+  const allCandidates = repository.listDeliberationCandidates(claim.workItem.id, claim.run.id);
+  const currentCandidates = allCandidates.filter((candidate) => candidate.round === round);
+  const invocations = repository.listAgentInvocations(claim.workItem.id, claim.run.id);
+  const invocationById = new Map(invocations.map((invocation) => [invocation.id, invocation]));
+  const usedInvocationIds = new Set(allCandidates.map(({ invocationId }) => invocationId));
+  const checkpointInvocations = new Map<number, AgentInvocationRecord>();
+  for (const candidate of currentCandidates) {
+    const invocation = invocationById.get(candidate.invocationId);
+    if (!invocation) throw new Error("Deliberation candidate checkpoint is incomplete");
+    validateRecoveredPlannerInvocation(invocation);
+    checkpointInvocations.set(candidate.plannerOrdinal, invocation);
+  }
+  const unmaterialized = invocations.filter((invocation) => (
+    invocation.stageKey === "plan"
+    && invocation.role === "planner"
+    && invocation.status === "finished"
+    && !usedInvocationIds.has(invocation.id)
+  ));
+  let targetPlannerCount = claim.run.reducedDeliberation ? 1 : policy.policy.planning.count;
+  for (const invocation of unmaterialized) {
+    validateRecoveredPlannerInvocation(invocation);
+    const ordinal = Array.from({ length: targetPlannerCount }, (_, index) => index + 1)
+      .find((candidateOrdinal) => !checkpointInvocations.has(candidateOrdinal));
+    if (ordinal === undefined) throw new Error("Recovered planner invocation checkpoint is ambiguous");
+    checkpointInvocations.set(ordinal, invocation);
+  }
+  if (Array.from(checkpointInvocations.keys()).some((ordinal) => ordinal > targetPlannerCount)) {
+    throw new Error("Recovered planner ordinal exceeds the persisted deliberation topology");
+  }
+  const recoveredFamilies = new Set<string>();
+  for (const invocation of checkpointInvocations.values()) {
+    if (recoveredFamilies.has(invocation.providerFamily)) {
+      throw new Error("Recovered planner checkpoints duplicate a provider family");
+    }
+    recoveredFamilies.add(invocation.providerFamily);
+  }
+  let missingOrdinals = Array.from({ length: targetPlannerCount }, (_, index) => index + 1)
+    .filter((ordinal) => !checkpointInvocations.has(ordinal));
+  let plannerProfiles: readonly ResolvedAgentProfile[] = [];
   let synthesizerProfiles: readonly ResolvedAgentProfile[];
   try {
     try {
-      plannerProfiles = validatePreselection(
-        await handlers.preselectProfiles({
-          role: "planner",
-          requiredCapabilities: plannerCapabilities,
-          count: policy.policy.planning.count,
-          diversityGroup: policy.policy.planning.diversityGroup,
-        }),
-        policy.policy.planning.count,
-        policy.policy.planning.diversityGroup === "provider_family",
-      );
+      if (missingOrdinals.length > 0) {
+        plannerProfiles = validatePreselection(
+          await handlers.preselectProfiles({
+            role: "planner",
+            requiredCapabilities: plannerCapabilities,
+            count: missingOrdinals.length,
+            diversityGroup: policy.policy.planning.diversityGroup,
+            excludedProviderFamilies: [...recoveredFamilies],
+          }),
+          missingOrdinals.length,
+          policy.policy.planning.diversityGroup === "provider_family",
+          recoveredFamilies,
+        );
+      }
     } catch (error) {
       if (
         !(error instanceof ProfileSelectionError)
         || error.code !== "insufficient_provider_diversity"
         || policy.policy.fallback.insufficientPlanners !== "single_planner"
       ) throw error;
-      plannerProfiles = validatePreselection(
-        await handlers.preselectProfiles({
-          role: "planner",
-          requiredCapabilities: plannerCapabilities,
-          count: 1,
-        }),
-        1,
-        false,
-      );
+      targetPlannerCount = 1;
+      if (Array.from(checkpointInvocations.keys()).some((ordinal) => ordinal > 1)) {
+        throw new Error("Cannot reduce a deliberation round with multiple recovered planners");
+      }
+      missingOrdinals = checkpointInvocations.has(1) ? [] : [1];
+      if (missingOrdinals.length > 0) {
+        plannerProfiles = validatePreselection(
+          await handlers.preselectProfiles({
+            role: "planner",
+            requiredCapabilities: plannerCapabilities,
+            count: 1,
+            excludedProviderFamilies: [...recoveredFamilies],
+          }),
+          1,
+          false,
+          recoveredFamilies,
+        );
+      } else {
+        plannerProfiles = [];
+      }
     }
     synthesizerProfiles = validatePreselection(
       await handlers.preselectProfiles({
@@ -677,18 +751,20 @@ async function executeDeliberatePlanning(
       1,
       false,
     );
-    if (plannerProfiles.length < policy.policy.planning.count) {
+    if (targetPlannerCount < policy.policy.planning.count && !claim.run.reducedDeliberation) {
       const run = repository.recordReducedDeliberation(claim.run.id, claim.run.attemptToken);
       claim = { ...claim, run };
       policy = frozenPolicy(claim);
     }
   } catch (error) {
     if (!(error instanceof ProfileSelectionError)) throw error;
-    if (planStage.status !== "running") {
-      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
+    const activeStage = planStage.status === "passed" ? "synthesis" : "plan";
+    const currentStage = activeStage === "plan" ? planStage : synthesisStage;
+    if (currentStage.status === "pending" || currentStage.status === "retrying") {
+      repository.transitionRunStage(claim.run.id, claim.run.attemptToken, activeStage, "running");
     }
     const result = unsupportedSelectionResult(repository, error);
-    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "failed", {
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, activeStage, "failed", {
       errorSummary: result.status === "unsupported" ? result.error : undefined,
     });
     return { kind: "result", result };
@@ -700,17 +776,12 @@ async function executeDeliberatePlanning(
   if (planStage.status === "pending" || planStage.status === "retrying") {
     repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "plan", "running");
   }
-  const history = planHistory(repository, claim, handlers.runDirectory);
-  const round = history.length + 1;
-  const allCandidates = repository.listDeliberationCandidates(claim.workItem.id, claim.run.id);
-  const currentCandidates = allCandidates.filter((candidate) => candidate.round === round);
-  const invocations = repository.listAgentInvocations(claim.workItem.id, claim.run.id);
-  const invocationById = new Map(invocations.map((invocation) => [invocation.id, invocation]));
-  const usedInvocationIds = new Set(allCandidates.map(({ invocationId }) => invocationId));
   const candidateInputs: Array<{ label: string; plan: string; artifactId: string }> = [];
+  const selectedByOrdinal = new Map(missingOrdinals.map((ordinal, index) => (
+    [ordinal, plannerProfiles[index]!] as const
+  )));
 
-  for (let index = 0; index < plannerProfiles.length; index += 1) {
-    const ordinal = index + 1;
+  for (let ordinal = 1; ordinal <= targetPlannerCount; ordinal += 1) {
     const existing = currentCandidates.find((candidate) => candidate.plannerOrdinal === ordinal);
     if (existing) {
       const invocation = invocationById.get(existing.invocationId);
@@ -723,24 +794,14 @@ async function executeDeliberatePlanning(
       continue;
     }
 
-    const selected = plannerProfiles[index]!;
-    let invocation = invocations.find((candidate) => (
-      candidate.stageKey === "plan"
-      && candidate.role === "planner"
-      && candidate.status === "finished"
-      && !usedInvocationIds.has(candidate.id)
-    ));
+    let invocation = checkpointInvocations.get(ordinal);
     let result: AgentResult;
     if (invocation) {
-      if (
-        invocation.profileId !== selected.profile.id
-        || invocation.profileHash !== selected.profileHash
-        || invocation.result === undefined
-      ) {
-        throw new Error("Recovered planner invocation does not match its selected profile");
-      }
+      if (invocation.result === undefined) throw new Error("Recovered planner invocation has no result");
       result = invocation.result;
     } else {
+      const selected = selectedByOrdinal.get(ordinal);
+      if (!selected) throw new Error("Missing planner ordinal has no preselected profile");
       const started = await handlers.startInvocation({
         stageKey: "plan",
         role: "planner",
