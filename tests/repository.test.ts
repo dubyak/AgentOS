@@ -13,6 +13,7 @@ import {
   AgentRepository,
   parseAgentInvocationResult,
   RunAttemptNotActiveError,
+  type DeliberationCandidateRecord,
   type StagedRecoveryResult,
 } from "../src/db/repository.js";
 import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-registry.js";
@@ -382,16 +383,85 @@ describe("AgentRepository", () => {
     expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
-  it("applies migrations 10 and 11 to migration-9 databases", () => {
+  it("applies migrations 10 and 11 to populated migration-9 databases", () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-migration-9-to-11-"));
     const databasePath = join(directory, "agentos.sqlite");
     const legacyDatabase = openDatabase(databasePath);
+    const legacyRepository = new AgentRepository(legacyDatabase);
+    const item = legacyRepository.ingest({ ...generalEnvelope, source_event_id: "legacy-v9-lineage" });
+    legacyRepository.transition(item.id, "ready");
+    const claim = legacyRepository.claimNext({ engine: "fake" })!;
+    legacyRepository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    legacyRepository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    legacyRepository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    const invocation = legacyRepository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id),
+    );
+    const artifact = legacyRepository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+      kind: "legacy.artifact",
+      path: "/tmp/legacy-v9.txt",
+    });
+    legacyDatabase.exec("PRAGMA foreign_keys=OFF");
     legacyDatabase.exec(`
+      BEGIN IMMEDIATE;
+      DROP INDEX IF EXISTS one_active_run_per_work;
+      CREATE TABLE runs_v9 (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK (status IN (
+          'claimed', 'running', 'cancelling', 'completed', 'failed', 'cancelled'
+        )),
+        engine TEXT NOT NULL,
+        process_id INTEGER,
+        attempt_number INTEGER NOT NULL,
+        attempt_token TEXT NOT NULL UNIQUE,
+        lease_expires_at TEXT,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        exit_code INTEGER,
+        output_text TEXT,
+        error_summary TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        process_group_id INTEGER,
+        process_started_at TEXT,
+        process_ownership_token TEXT,
+        retry_consumed INTEGER NOT NULL DEFAULT 1 CHECK (retry_consumed IN (0, 1)),
+        workflow_id TEXT,
+        workflow_version TEXT,
+        selected_mode TEXT CHECK (selected_mode IS NULL OR selected_mode IN (
+          'workflow_default', 'direct', 'plan', 'deliberate', 'agent_selected', 'plan_only'
+        )),
+        resolved_mode TEXT CHECK (resolved_mode IS NULL OR resolved_mode IN (
+          'direct', 'plan', 'agent_selected', 'plan_only'
+        )),
+        policy_snapshot_json TEXT,
+        policy_snapshot_hash TEXT CHECK (
+          (policy_snapshot_hash IS NULL AND policy_snapshot_json IS NULL)
+          OR (
+            policy_snapshot_json IS NOT NULL
+            AND policy_snapshot_hash IS NOT NULL
+            AND length(policy_snapshot_hash) = 64
+            AND policy_snapshot_hash NOT GLOB '*[^0-9a-f]*'
+          )
+        ),
+        yolo INTEGER NOT NULL DEFAULT 0 CHECK (yolo IN (0, 1)),
+        reduced_deliberation INTEGER NOT NULL DEFAULT 0 CHECK (reduced_deliberation IN (0, 1))
+      );
+      INSERT INTO runs_v9 SELECT * FROM runs;
+      DROP TABLE runs;
+      ALTER TABLE runs_v9 RENAME TO runs;
+      CREATE UNIQUE INDEX one_active_run_per_work
+      ON runs(work_item_id) WHERE status IN ('claimed','running','cancelling');
       DROP TABLE IF EXISTS deliberation_synthesis_candidates;
       DROP TABLE IF EXISTS deliberation_syntheses;
       DROP TABLE IF EXISTS deliberation_candidates;
       DELETE FROM schema_migrations WHERE version IN (10, 11);
+      COMMIT;
     `);
+    legacyDatabase.exec("PRAGMA foreign_keys=ON");
     legacyDatabase.close();
 
     const database = openDatabase(databasePath);
@@ -402,14 +472,18 @@ describe("AgentRepository", () => {
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
       .toEqual(Array.from({ length: 11 }, (_, index) => ({ version: index + 1 })));
-    expect(database.prepare("PRAGMA table_info(runs)").all()).toEqual(expect.arrayContaining([
-      expect.objectContaining({ name: "resolved_mode" }),
-    ]));
+    const repository = new AgentRepository(database);
+    expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
+    expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
+    expect(repository.listAgentInvocations(item.id, claim.run.id)).toEqual([
+      expect.objectContaining({ id: invocation.id }),
+    ]);
+    expect(repository.getArtifact(artifact.id)).toEqual(artifact);
     expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
   it("persists fenced ordered deliberation candidate and synthesis lineage", () => {
-    const { repository } = createSensitiveRepositoryFixture();
+    const { database, repository } = createSensitiveRepositoryFixture();
     const first = claimDeliberatingRun(repository, "deliberation-lineage");
     const firstInvocation = repository.startAgentInvocation(
       first.claim.run.id,
@@ -444,6 +518,10 @@ describe("AgentRepository", () => {
       invocationId: firstInvocation.id,
       candidateArtifactId: firstArtifact.id,
     });
+    expect(Object.isFrozen(firstCandidate)).toBe(true);
+    expect(() => {
+      (firstCandidate as unknown as { plannerOrdinal: number }).plannerOrdinal = 99;
+    }).toThrow(TypeError);
     expect(JSON.stringify(firstArtifact.metadata)).not.toContain("installation-secret");
     expect(JSON.stringify(repository.events(first.item.id))).not.toContain("installation-secret");
     expect(() => repository.verifyPlanArtifact(firstArtifact.id)).toThrow("Artifact is not an agent plan");
@@ -514,6 +592,22 @@ describe("AgentRepository", () => {
       "foreign-candidate",
       "agent.plan_candidate",
     );
+    const foreignInvocation = repository.startAgentInvocation(
+      foreign.claim.run.id,
+      foreign.claim.run.attemptToken,
+      invocationInput(foreign.item.id, "plan"),
+    );
+    const foreignCandidate = repository.recordDeliberationCandidate(
+      foreign.claim.run.id,
+      foreign.claim.run.attemptToken,
+      {
+        workItemId: foreign.item.id,
+        round: 1,
+        plannerOrdinal: 1,
+        invocationId: foreignInvocation.id,
+        candidateArtifactId: foreignArtifact.id,
+      },
+    );
     expect(() => repository.recordDeliberationCandidate(
       first.claim.run.id,
       first.claim.run.attemptToken,
@@ -563,10 +657,16 @@ describe("AgentRepository", () => {
       },
     );
 
-    expect(repository.listDeliberationCandidates(first.item.id, first.claim.run.id)).toEqual([
+    const candidates = repository.listDeliberationCandidates(first.item.id, first.claim.run.id);
+    expect(candidates).toEqual([
       firstCandidate,
       secondCandidate,
     ]);
+    expect(Object.isFrozen(candidates)).toBe(true);
+    expect(candidates.every(Object.isFrozen)).toBe(true);
+    expect(() => {
+      (candidates as unknown as DeliberationCandidateRecord[]).pop();
+    }).toThrow(TypeError);
     expect(synthesis).toMatchObject({
       runId: first.claim.run.id,
       workItemId: first.item.id,
@@ -575,7 +675,19 @@ describe("AgentRepository", () => {
       synthesizedArtifactId: synthesisArtifact.id,
       candidateIds: [secondCandidate.candidateArtifactId, firstCandidate.candidateArtifactId],
     });
-    expect(repository.getDeliberationSynthesis(first.item.id, first.claim.run.id, 1)).toEqual(synthesis);
+    expect(Object.isFrozen(synthesis)).toBe(true);
+    expect(Object.isFrozen(synthesis.candidateIds)).toBe(true);
+    expect(() => {
+      (synthesis.candidateIds as unknown as string[]).push(foreignCandidate.candidateArtifactId);
+    }).toThrow(TypeError);
+    const loadedSynthesis = repository.getDeliberationSynthesis(first.item.id, first.claim.run.id, 1)!;
+    expect(loadedSynthesis).toEqual(synthesis);
+    expect(Object.isFrozen(loadedSynthesis)).toBe(true);
+    expect(Object.isFrozen(loadedSynthesis.candidateIds)).toBe(true);
+    expect(() => database.prepare(`
+      INSERT INTO deliberation_synthesis_candidates (run_id, round, candidate_artifact_id, position)
+      VALUES (?, ?, ?, ?)
+    `).run(first.claim.run.id, 1, foreignCandidate.candidateArtifactId, 2)).toThrow();
   });
 
   it("preserves version-4 rows and foreign keys while adding input gates", () => {

@@ -275,13 +275,13 @@ export interface CreateArtifactInput {
 }
 
 export interface DeliberationCandidateRecord {
-  workItemId: string;
-  runId: string;
-  round: number;
-  plannerOrdinal: number;
-  invocationId: string;
-  candidateArtifactId: string;
-  createdAt: string;
+  readonly workItemId: string;
+  readonly runId: string;
+  readonly round: number;
+  readonly plannerOrdinal: number;
+  readonly invocationId: string;
+  readonly candidateArtifactId: string;
+  readonly createdAt: string;
 }
 
 export interface RecordDeliberationCandidateInput {
@@ -293,13 +293,13 @@ export interface RecordDeliberationCandidateInput {
 }
 
 export interface DeliberationSynthesisRecord {
-  workItemId: string;
-  runId: string;
-  round: number;
-  invocationId: string;
-  synthesizedArtifactId: string;
-  candidateIds: string[];
-  createdAt: string;
+  readonly workItemId: string;
+  readonly runId: string;
+  readonly round: number;
+  readonly invocationId: string;
+  readonly synthesizedArtifactId: string;
+  readonly candidateIds: readonly string[];
+  readonly createdAt: string;
 }
 
 export interface RecordDeliberationSynthesisInput {
@@ -635,7 +635,7 @@ function mapArtifact(row: Row): ArtifactRecord {
 }
 
 function mapDeliberationCandidate(row: Row): DeliberationCandidateRecord {
-  return {
+  return Object.freeze({
     workItemId: value(row, "work_item_id"),
     runId: value(row, "run_id"),
     round: numberValue(row, "round"),
@@ -643,22 +643,22 @@ function mapDeliberationCandidate(row: Row): DeliberationCandidateRecord {
     invocationId: value(row, "invocation_id"),
     candidateArtifactId: value(row, "candidate_artifact_id"),
     createdAt: value(row, "created_at"),
-  };
+  });
 }
 
 function mapDeliberationSynthesis(
   row: Row,
-  candidateIds: string[],
+  candidateIds: readonly string[],
 ): DeliberationSynthesisRecord {
-  return {
+  return Object.freeze({
     workItemId: value(row, "work_item_id"),
     runId: value(row, "run_id"),
     round: numberValue(row, "round"),
     invocationId: value(row, "invocation_id"),
     synthesizedArtifactId: value(row, "synthesized_artifact_id"),
-    candidateIds,
+    candidateIds: Object.freeze([...candidateIds]),
     createdAt: value(row, "created_at"),
-  };
+  });
 }
 
 function mapHumanGate(row: Row): HumanGateRecord {
@@ -1862,13 +1862,16 @@ export class AgentRepository {
     });
   }
 
-  listDeliberationCandidates(workItemId: string, runId: string): DeliberationCandidateRecord[] {
+  listDeliberationCandidates(
+    workItemId: string,
+    runId: string,
+  ): readonly DeliberationCandidateRecord[] {
     this.requireDeliberationRun(workItemId, runId);
-    return this.database.prepare(`
+    return Object.freeze(this.database.prepare(`
       SELECT * FROM deliberation_candidates
       WHERE work_item_id = ? AND run_id = ?
       ORDER BY round, planner_ordinal
-    `).all(workItemId, runId).map(mapDeliberationCandidate);
+    `).all(workItemId, runId).map(mapDeliberationCandidate));
   }
 
   recordDeliberationSynthesis(

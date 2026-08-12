@@ -386,7 +386,8 @@ const MIGRATIONS: readonly Migration[] = [
         created_at TEXT NOT NULL,
         PRIMARY KEY (run_id, round, planner_ordinal),
         UNIQUE (invocation_id),
-        UNIQUE (candidate_artifact_id)
+        UNIQUE (candidate_artifact_id),
+        UNIQUE (run_id, round, candidate_artifact_id)
       );
 
       CREATE TABLE deliberation_syntheses (
@@ -404,13 +405,14 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE TABLE deliberation_synthesis_candidates (
         run_id TEXT NOT NULL,
         round INTEGER NOT NULL CHECK (round >= 1),
-        candidate_artifact_id TEXT NOT NULL REFERENCES deliberation_candidates(candidate_artifact_id)
-          ON DELETE RESTRICT,
+        candidate_artifact_id TEXT NOT NULL,
         position INTEGER NOT NULL CHECK (position >= 0),
         PRIMARY KEY (run_id, round, position),
         UNIQUE (run_id, round, candidate_artifact_id),
         FOREIGN KEY (run_id, round)
-          REFERENCES deliberation_syntheses(run_id, round) ON DELETE CASCADE
+          REFERENCES deliberation_syntheses(run_id, round) ON DELETE CASCADE,
+        FOREIGN KEY (run_id, round, candidate_artifact_id)
+          REFERENCES deliberation_candidates(run_id, round, candidate_artifact_id) ON DELETE RESTRICT
       );
     `,
   },
