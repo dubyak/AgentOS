@@ -1,10 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
   fchmodSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -365,16 +366,24 @@ function writeImmutable(
   runDirectory: string,
   runPath: string,
   content: Buffer | string,
+  attemptToken: string,
   assertActive: () => void,
 ): string {
   const parent = ensureRunPathParent(runDirectory, runPath, assertActive);
   const path = join(parent, basename(runPath));
   const expectedBytes = Buffer.isBuffer(content) ? content.byteLength : utf8Bytes(content);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(attemptToken)) {
+    throw blocked("Research run attempt token is not safe for snapshot staging");
+  }
+  const stagingPath = join(
+    resolve(runDirectory),
+    `.research-context-stage-${attemptToken}-${randomUUID()}`,
+  );
   assertActive();
   let descriptor: number;
   try {
     descriptor = openSync(
-      path,
+      stagingPath,
       constants.O_WRONLY
         | constants.O_CREAT
         | constants.O_EXCL
@@ -382,12 +391,10 @@ function writeImmutable(
       0o600,
     );
   } catch (error) {
-    throw blocked((error as NodeJS.ErrnoException).code === "EEXIST"
-      ? `Research snapshot path already exists: ${runPath}`
-      : `Research snapshot write failed: ${runPath}`);
+    throw blocked(`Research snapshot staging failed: ${runPath}`);
   }
-  const created = fstatSync(descriptor);
   try {
+    const created = fstatSync(descriptor);
     if (!created.isFile()) throw blocked(`Research snapshot ${runPath} must be a regular file`);
     writeFileSync(descriptor, content);
     fchmodSync(descriptor, 0o400);
@@ -402,18 +409,34 @@ function writeImmutable(
     ) {
       throw blocked(`Research snapshot ${runPath} failed immutable verification`);
     }
+    verifyCreatedPath(stagingPath, `Research snapshot staging ${runPath}`, {
+      dev: sealed.dev,
+      ino: sealed.ino,
+      size: sealed.size,
+      mode: sealed.mode & 0o777,
+    });
     assertActive();
+    try {
+      linkSync(stagingPath, path);
+    } catch (error) {
+      throw blocked((error as NodeJS.ErrnoException).code === "EEXIST"
+        ? `Research snapshot path already exists: ${runPath}`
+        : `Research snapshot publication failed: ${runPath}`);
+    }
     verifyCreatedPath(path, `Research snapshot ${runPath}`, {
       dev: sealed.dev,
       ino: sealed.ino,
       size: sealed.size,
       mode: sealed.mode & 0o777,
     });
-  } catch (error) {
-    unlinkCreatedPath(path, created.dev, created.ino);
-    throw error;
   } finally {
-    closeSync(descriptor);
+    try {
+      closeSync(descriptor);
+    } finally {
+      try {
+        unlinkSync(stagingPath);
+      } catch {}
+    }
   }
   return path;
 }
@@ -488,40 +511,6 @@ function verifyCreatedPath(
     ) throw blocked(`${label} changed while it was being verified`);
   } finally {
     closeSync(descriptor);
-  }
-}
-
-function unlinkCreatedPath(path: string, createdDev: number, createdIno: number): void {
-  let descriptor: number | undefined;
-  try {
-    const pathStatus = lstatSync(path);
-    if (
-      pathStatus.isSymbolicLink()
-      || !pathStatus.isFile()
-      || pathStatus.dev !== createdDev
-      || pathStatus.ino !== createdIno
-    ) return;
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const status = fstatSync(descriptor);
-    if (
-      !status.isFile()
-      || status.dev !== pathStatus.dev
-      || status.ino !== pathStatus.ino
-      || status.dev !== createdDev
-      || status.ino !== createdIno
-    ) return;
-    const finalPathStatus = lstatSync(path);
-    if (
-      finalPathStatus.isSymbolicLink()
-      || !finalPathStatus.isFile()
-      || finalPathStatus.dev !== status.dev
-      || finalPathStatus.ino !== status.ino
-    ) return;
-    unlinkSync(path);
-  } catch {
-    return;
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
@@ -622,16 +611,28 @@ export function prepareResearchContext(
   }
 
   for (const file of projectFiles) {
-    writeImmutable(runDirectory, file.runPath, file.content, assertActive);
+    writeImmutable(runDirectory, file.runPath, file.content, attemptToken, assertActive);
   }
   for (const source of sources) {
     if (source.excerptRunPath !== undefined) {
-      writeImmutable(runDirectory, source.excerptRunPath, source.excerpt!, assertActive);
+      writeImmutable(
+        runDirectory,
+        source.excerptRunPath,
+        source.excerpt!,
+        attemptToken,
+        assertActive,
+      );
     }
   }
   ensureRunPathParent(runDirectory, posix.join(CONTEXT_ROOT_RUN_PATH, "project-files", ".keep"), assertActive);
   ensureRunPathParent(runDirectory, posix.join(CONTEXT_ROOT_RUN_PATH, "sources", ".keep"), assertActive);
-  const manifestPath = writeImmutable(runDirectory, MANIFEST_RUN_PATH, serializedManifest, assertActive);
+  const manifestPath = writeImmutable(
+    runDirectory,
+    MANIFEST_RUN_PATH,
+    serializedManifest,
+    attemptToken,
+    assertActive,
+  );
   return freezePack(
     prompt,
     manifestPath,

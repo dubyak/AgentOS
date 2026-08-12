@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   lstatSync,
   readFileSync,
+  readdirSync,
   readlinkSync,
   renameSync,
   rmSync,
@@ -21,6 +23,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const filesystemRace = vi.hoisted(() => ({
   beforeSeal: undefined as (() => void) | undefined,
+  beforeLink: undefined as ((existingPath: import("node:fs").PathLike, newPath: import("node:fs").PathLike) => void) | undefined,
+  beforeUnlink: undefined as ((path: import("node:fs").PathLike) => void) | undefined,
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -34,6 +38,14 @@ vi.mock("node:fs", async (importOriginal) => {
     fchmodSync(descriptor: number, mode: import("node:fs").Mode) {
       filesystemRace.beforeSeal?.();
       actual.fchmodSync(descriptor, mode);
+    },
+    linkSync(existingPath: import("node:fs").PathLike, newPath: import("node:fs").PathLike) {
+      filesystemRace.beforeLink?.(existingPath, newPath);
+      actual.linkSync(existingPath, newPath);
+    },
+    unlinkSync(path: import("node:fs").PathLike) {
+      filesystemRace.beforeUnlink?.(path);
+      actual.unlinkSync(path);
     },
   };
 });
@@ -49,6 +61,8 @@ const cleanups: Array<() => void> = [];
 
 afterEach(() => {
   filesystemRace.beforeSeal = undefined;
+  filesystemRace.beforeLink = undefined;
+  filesystemRace.beforeUnlink = undefined;
   vi.restoreAllMocks();
   while (cleanups.length > 0) cleanups.pop()?.();
 });
@@ -285,7 +299,7 @@ Bearer [REDACTED]`);
     expect(() => loadResearchContext(item, runDirectory)).toThrow("manifest exceeds");
   });
 
-  it("does not chmod a symlink target or unlink a successor after the created path is swapped", () => {
+  it("never removes a successor canonical path swapped in after failure identity checks", () => {
     const { repository, database, item, runDirectory, attemptToken } = fixture({
       project_files: [{ path: "notes.md", content: "created snapshot bytes" }],
     });
@@ -294,14 +308,18 @@ Bearer [REDACTED]`);
     const outsidePath = join(runDirectory, "outside-target");
     writeFileSync(outsidePath, "outside remains unchanged", { mode: 0o600 });
     let injected = false;
+    let cleanupPath = "";
     filesystemRace.beforeSeal = () => {
-      if (injected) return;
-      injected = true;
       filesystemRace.beforeSeal = undefined;
-      renameSync(snapshotPath, displacedPath);
-      symlinkSync(outsidePath, snapshotPath);
       database.prepare("UPDATE runs SET attempt_token = ? WHERE id = ?")
         .run("successor-attempt-token", basename(runDirectory));
+    };
+    filesystemRace.beforeUnlink = (path) => {
+      filesystemRace.beforeUnlink = undefined;
+      injected = true;
+      cleanupPath = String(path);
+      if (existsSync(snapshotPath)) renameSync(snapshotPath, displacedPath);
+      symlinkSync(outsidePath, snapshotPath);
     };
 
     expect(() => prepareResearchContext(item, runDirectory, repository, attemptToken)).toThrow(
@@ -309,10 +327,33 @@ Bearer [REDACTED]`);
     );
 
     expect(injected).toBe(true);
+    expect(cleanupPath).not.toBe(snapshotPath);
     expect(lstatSync(snapshotPath).isSymbolicLink()).toBe(true);
     expect(readlinkSync(snapshotPath)).toBe(outsidePath);
     expect(readFileSync(outsidePath, "utf8")).toBe("outside remains unchanged");
     expect(statSync(outsidePath).mode & 0o777).toBe(0o600);
-    expect(readFileSync(displacedPath, "utf8")).toBe("created snapshot bytes");
+    expect(existsSync(displacedPath)).toBe(false);
+  });
+
+  it("publishes with no-clobber semantics when a successor canonical file wins the link race", () => {
+    const { repository, item, runDirectory, attemptToken } = fixture({
+      project_files: [{ path: "notes.md", content: "staged snapshot bytes" }],
+    });
+    const snapshotPath = join(runDirectory, "research-context", "project-files", "notes.md");
+    filesystemRace.beforeLink = (_stagingPath, canonicalPath) => {
+      filesystemRace.beforeLink = undefined;
+      expect(String(canonicalPath)).toBe(snapshotPath);
+      writeFileSync(snapshotPath, "successor canonical bytes", { mode: 0o400 });
+    };
+
+    expect(() => prepareResearchContext(item, runDirectory, repository, attemptToken)).toThrow(
+      "snapshot path already exists",
+    );
+
+    expect(readFileSync(snapshotPath, "utf8")).toBe("successor canonical bytes");
+    expect(statSync(snapshotPath).mode & 0o777).toBe(0o400);
+    expect(readdirSync(runDirectory).some((name) => name.startsWith(
+      `.research-context-stage-${attemptToken}-`,
+    ))).toBe(false);
   });
 });
