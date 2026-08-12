@@ -112,6 +112,8 @@ describe("workflow definitions", () => {
       expect(Object.isFrozen(definition)).toBe(true);
       expect(Object.isFrozen(definition.policy)).toBe(true);
     }
+    expect(GENERAL_WORKFLOW_V3.policy?.fallback.insufficientPlanners).toBe("single_planner");
+    expect(CODING_WORKFLOW_V2.policy?.fallback.insufficientPlanners).toBe("block");
   });
 
   it("rejects policy unknown keys, missing selectors, invalid limits, and plan gates without plan stages", () => {

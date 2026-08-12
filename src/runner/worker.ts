@@ -1061,6 +1061,7 @@ export class Worker {
                 readonly role: "planner" | "synthesizer";
                 readonly requiredCapabilities: readonly string[];
                 readonly count: number;
+                readonly diversityGroup?: "provider_family";
                 readonly excludedProviderFamilies?: readonly string[];
               }): Promise<readonly ResolvedAgentProfile[]> => {
                 const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
@@ -1081,7 +1082,19 @@ export class Worker {
                   return spec.count === 1
                     ? [this.profileRegistry.resolve(request, filteredAvailability)]
                     : this.profileRegistry.resolveDiverse(request, filteredAvailability, spec.count);
-                } catch (error) {
+                } catch (caught) {
+                  const error = caught instanceof ProfileSelectionError
+                    && spec.diversityGroup === "provider_family"
+                    && excludedFamilies.size > 0
+                    && (
+                      caught.code === "no_matching_profile"
+                      || caught.code === "requested_engine_unavailable"
+                    )
+                    ? new ProfileSelectionError(
+                        "insufficient_provider_diversity",
+                        "No ready provider family remains after excluding recovered planner families",
+                      )
+                    : caught;
                   if (error instanceof ProfileSelectionError) {
                     this.repository.recordRunEvent(
                       claim.run.id,

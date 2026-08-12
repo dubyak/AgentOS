@@ -1136,6 +1136,158 @@ describe("provider-neutral orchestration acceptance", () => {
     }
   });
 
+  it("reduces after a durable planner checkpoint when the remaining provider family disappears", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-deliberate-family-loss-"));
+    const databasePath = join(runtimeDirectory, "agentos.sqlite");
+    const profiles = new ProfileRegistry([
+      parseAgentProfile({
+        id: "codex_all",
+        version: "1.0.0",
+        adapter: "codex_cli",
+        providerFamily: "openai",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning", "synthesis", "execution"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "claude_planner",
+        version: "1.0.0",
+        adapter: "claude_code_cli",
+        providerFamily: "anthropic",
+        authMode: "fixture",
+        executionLocation: "local",
+        capabilities: ["planning"],
+        classifications: ["internal"],
+        fixtureOnly: false,
+      }),
+    ]);
+    const codex = new ScriptedProviderAdapter("codex_cli", "codex", [
+      plannedResult("# Durable OpenAI candidate"),
+      plannedResult("# Reduced synthesis"),
+      completed("Executed reduced synthesis"),
+    ]);
+    const claude = new ScriptedProviderAdapter("claude_code_cli", "claude", [
+      plannedResult("# Must not launch Anthropic candidate"),
+    ]);
+    const adapters = new AdapterRegistry([codex, claude]);
+    let database = openDatabase(databasePath);
+
+    try {
+      let repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: crypto.randomUUID(),
+        title: "Recover with one durable provider family",
+        workflow: "general",
+        mode: "deliberate",
+        classification: "internal",
+        payload: { prompt: "Keep the durable candidate if another provider disappears." },
+      });
+      repository.transition(item.id, "ready");
+      const claim = repository.claimNext({ leaseMs: 60_000 })!;
+      const runDirectory = join(runtimeDirectory, "runs", claim.run.id);
+      const homeDirectory = join(runDirectory, "home");
+      mkdirSync(homeDirectory, { recursive: true, mode: 0o700 });
+
+      await expect(executePlanningStages(repository, claim, {
+        runDirectory,
+        prepare: () => {},
+        preselectProfiles: async (spec) => {
+          const availability = await adapters.availabilitySnapshot(profiles.profiles);
+          const request = {
+            role: spec.role,
+            requiredCapabilities: spec.requiredCapabilities,
+            classification: "internal" as const,
+          };
+          return spec.count === 1
+            ? [profiles.resolve(request, availability)]
+            : profiles.resolveDiverse(request, availability, spec.count);
+        },
+        startInvocation: async (spec) => {
+          if (spec.resolvedProfile?.profile.id === "claude_planner") {
+            throw new Error("simulated restart before planner 2");
+          }
+          if (!spec.resolvedProfile) throw new Error("Expected preselected profile");
+          const invocation = repository.startAgentInvocation(
+            claim.run.id,
+            claim.run.attemptToken,
+            {
+              workItemId: item.id,
+              stageKey: spec.stageKey,
+              role: spec.role,
+              resolvedProfile: spec.resolvedProfile,
+            },
+          );
+          return { profile: spec.resolvedProfile, invocation };
+        },
+        plan: async (prompt, profile, invocation) => {
+          if (!profile || !invocation) throw new Error("Expected durable planner invocation");
+          const result = await adapters.resolve(profile.profile).start({
+            prompt,
+            cwd: runDirectory,
+            homeDirectory,
+            onProcessStarted: () => {},
+            onProcessFinished: () => {},
+          }, new AbortController().signal, profile);
+          repository.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+            status: result.status,
+            result,
+          });
+          return result;
+        },
+        synthesize: async () => plannedResult("# Must not synthesize before restart"),
+        execute: async () => completed("Must not execute before approval"),
+      })).rejects.toThrow("simulated restart before planner 2");
+
+      expect(repository.listDeliberationCandidates(item.id, claim.run.id)).toHaveLength(1);
+      expect(profileStartCount(codex, "codex_all")).toBe(1);
+      expect(claude.starts).toEqual([]);
+      database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+        .run(new Date(Date.now() - 1_000).toISOString(), claim.run.id);
+      database.close();
+
+      claude.available = false;
+      database = openDatabase(databasePath);
+      repository = new AgentRepository(database, { profileRegistry: profiles });
+      const worker = () => new Worker(repository, {
+        adapterRegistry: adapters,
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+        recoverProcess: async () => "not_running",
+      });
+
+      expect(await worker().tick()).toBe(true);
+      expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+      expect(repository.listRuns(item.id)[0]?.reducedDeliberation).toBe(true);
+      expect(repository.listDeliberationCandidates(item.id, claim.run.id)).toHaveLength(1);
+      expect(repository.getDeliberationSynthesis(item.id, claim.run.id, 1)).toBeDefined();
+      expect(profileStartCount(codex, "codex_all")).toBe(2);
+      expect(claude.starts).toEqual([]);
+      expect(repository.events(item.id)).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          type: "agent.profile_selection_failed",
+          data: expect.objectContaining({ code: "insufficient_provider_diversity" }),
+        }),
+      ]));
+
+      const planReview = repository.listReviews(item.id).at(-1)!;
+      expect(planReview.action).toBe("agent.plan");
+      repository.approvePlanReview(planReview.id, planReview.payloadHash, "acceptance-reviewer");
+      expect(await worker().tick()).toBe(true);
+
+      expect(profileStartCount(codex, "codex_all")).toBe(3);
+      expect(repository.listAgentInvocations(item.id, claim.run.id)
+        .filter(({ role }) => role === "planner")).toHaveLength(1);
+      expect(repository.listReviews(item.id).at(-1)?.action).toBe("agent.output");
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
   it("persists one-family fallback before starting one candidate and synthesis", async () => {
     const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-deliberate-reduced-"));
     const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
@@ -1175,21 +1327,8 @@ describe("provider-neutral orchestration acceptance", () => {
           expect(repository.listRuns(item.id)[0]?.reducedDeliberation).toBe(true);
         }
       };
-      const snapshot = JSON.parse(claim.run.policySnapshot!) as {
-        policy: { fallback: { insufficientPlanners: string } };
-      };
-      snapshot.policy.fallback.insufficientPlanners = "single_planner";
-      const policySnapshot = JSON.stringify(snapshot);
-      database.prepare(`
-        UPDATE runs
-        SET policy_snapshot_json = ?, policy_snapshot_hash = ?, lease_expires_at = ?
-        WHERE id = ?
-      `).run(
-        policySnapshot,
-        createHash("sha256").update(policySnapshot).digest("hex"),
-        new Date(Date.now() - 1_000).toISOString(),
-        claim.run.id,
-      );
+      database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+        .run(new Date(Date.now() - 1_000).toISOString(), claim.run.id);
       mkdirSync(join(runtimeDirectory, "runs", claim.run.id, "home"), {
         recursive: true,
         mode: 0o700,
@@ -1248,7 +1387,7 @@ describe("provider-neutral orchestration acceptance", () => {
         source: "acceptance",
         source_event_id: crypto.randomUUID(),
         title: "Enforce strict provider diversity",
-        workflow: "general",
+        workflow: "coding",
         mode: "deliberate",
         classification: "internal",
         payload: { prompt: "Require two provider families." },
@@ -1265,6 +1404,8 @@ describe("provider-neutral orchestration acceptance", () => {
       expect(adapter.starts).toEqual([]);
       expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
       expect(repository.listRuns(item.id)[0]).toMatchObject({
+        workflowId: "coding",
+        workflowVersion: "2.0.0",
         reducedDeliberation: false,
         errorSummary: "Need two provider families [REDACTED]",
       });

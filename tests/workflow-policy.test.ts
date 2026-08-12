@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import {
+  CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V1,
   GENERAL_WORKFLOW_V2,
   GENERAL_WORKFLOW_V3,
@@ -30,6 +31,12 @@ describe("workflow policy resolution", () => {
 
     expect(resolved.resolvedMode).toBe("deliberate");
     expect(resolved.reducedDeliberation).toBe(false);
+    expect(JSON.parse(resolved.snapshot).policy.fallback.insufficientPlanners).toBe("single_planner");
+
+    expect(JSON.parse(resolveWorkflowPolicy(
+      CODING_WORKFLOW_V2,
+      { mode: "deliberate", yolo: false },
+    ).snapshot).policy.fallback.insufficientPlanners).toBe("block");
   });
 
   it("resolves plan plus YOLO to direct", () => {

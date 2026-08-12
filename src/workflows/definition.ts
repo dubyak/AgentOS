@@ -188,7 +188,7 @@ const deliberateGeneralPolicy = {
     executor: { selectors: [{ capability: "execution" }] },
     synthesizer: { selectors: [{ capability: "synthesis" }] },
   },
-  fallback: { insufficientPlanners: "block" },
+  fallback: { insufficientPlanners: "single_planner" },
 } as const;
 
 const deliberateCodingPolicy = {
@@ -197,6 +197,7 @@ const deliberateCodingPolicy = {
     executor: { selectors: [{ capability: "coding" }] },
     synthesizer: { selectors: [{ capability: "synthesis" }] },
   },
+  fallback: { insufficientPlanners: "block" },
 } as const;
 
 const policyStages = [

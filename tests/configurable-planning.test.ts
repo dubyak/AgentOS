@@ -521,7 +521,7 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
   it("blocks strict deliberate execution before a single-provider adapter starts", async () => {
     const directory = runtime();
     let store = openStore(directory);
-    const itemId = enqueue(store.repository, { mode: "deliberate" });
+    const itemId = enqueue(store.repository, { workflow: "coding", mode: "deliberate" });
 
     const adapter = await tick(store.repository, directory, [planned("# Must not run")]);
 
@@ -529,7 +529,8 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     const run = store.repository.listRuns(itemId)[0]!;
     expect(store.repository.getWorkItem(itemId)?.state).toBe("blocked");
     expect(run).toMatchObject({
-      workflowVersion: "3.0.0",
+      workflowId: "coding",
+      workflowVersion: "2.0.0",
       selectedMode: "deliberate",
       resolvedMode: "deliberate",
       reducedDeliberation: false,

@@ -2,11 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import {
   CODING_WORKFLOW_V1,
+  CODING_WORKFLOW_V2,
   GENERAL_WORKFLOW_V1,
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
+  GENERAL_WORKFLOW_V3,
 } from "../src/workflows/definition.js";
-import { defaultWorkflowDefinition, workflowDefinition } from "../src/workflows/registry.js";
+import {
+  defaultWorkflowDefinition,
+  workflowDefinition,
+  workflowDefinitionForMode,
+} from "../src/workflows/registry.js";
 
 describe("workflow registry", () => {
   it("keeps the current general default while registering the policy workflows", () => {
@@ -18,7 +24,14 @@ describe("workflow registry", () => {
     expect(workflowDefinition("general", "1.0.0")).toBe(GENERAL_WORKFLOW_V1);
     expect(workflowDefinition("general", "1.1.0")).toBe(GENERAL_WORKFLOW_V1_1);
     expect(workflowDefinition("general", "2.0.0")).toBe(GENERAL_WORKFLOW_V2);
+    expect(workflowDefinition("general", "3.0.0")).toBe(GENERAL_WORKFLOW_V3);
     expect(workflowDefinition("coding", "1.0.0")).toBe(CODING_WORKFLOW_V1);
+    expect(workflowDefinition("coding", "2.0.0")).toBe(CODING_WORKFLOW_V2);
+  });
+
+  it("selects the supported fallback and strict deliberate definitions through ordinary intake modes", () => {
+    expect(workflowDefinitionForMode("general", "deliberate")).toBe(GENERAL_WORKFLOW_V3);
+    expect(workflowDefinitionForMode("coding", "deliberate")).toBe(CODING_WORKFLOW_V2);
   });
 
   it("does not resolve unsupported workflow IDs or versions", () => {

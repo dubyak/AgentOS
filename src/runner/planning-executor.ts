@@ -488,7 +488,10 @@ function readVerifiedCandidate(
     || metadata.round !== round
     || metadata.mode !== expected.mode
     || metadata.selected_mode !== expected.selected_mode
-    || metadata.reduced_deliberation !== claim.run.reducedDeliberation
+    || (
+      metadata.reduced_deliberation !== claim.run.reducedDeliberation
+      && !(claim.run.reducedDeliberation && metadata.reduced_deliberation === false)
+    )
     || metadata.media_type !== "text/markdown"
     || metadata.planner_ordinal !== ordinal
     || metadata.invocation_id !== invocation.id
