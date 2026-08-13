@@ -212,6 +212,11 @@ describe("AgentOS end-to-end recovery", () => {
     ]);
     expect(verification.getReview(reviews[0]!.id)?.status).toBe("approved");
     expect(verification.getReview(reviews[1]!.id)?.status).toBe("rejected");
+    for (const id of [slackId, meetingId]) {
+      expect(verification.listRuns(id)).toEqual([
+        expect.objectContaining({ workflowId: undefined, workflowVersion: undefined }),
+      ]);
+    }
     for (const [id, decision] of [[slackId, "review.approved"], [meetingId, "review.rejected"]] as const) {
       expect(verification.listRuns(id)[0]).toMatchObject({
         status: "completed",

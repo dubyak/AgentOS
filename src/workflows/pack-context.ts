@@ -114,6 +114,18 @@ const legacySlackTaskPayloadSchema = z.strictObject({
   channel: z.string().trim().min(1),
   text: z.string(),
 });
+const legacySlackIntakePayloadSchema = z.strictObject({
+  channel_id: z.string().trim().min(1),
+  message_ts: z.string().trim().min(1),
+  sender_user_id: z.string().trim().min(1),
+  text: z.string(),
+});
+const legacyMeetingIntakePayloadSchema = z.strictObject({
+  calendar_event_id: z.string().trim().min(1),
+  notes_document_id: z.string().trim().min(1),
+  notes_document_url: z.string().max(2_048).pipe(z.url()),
+  ended_at: z.iso.datetime(),
+});
 
 export type WorkflowPackPayloadClassification = "pack" | "legacy" | "invalid";
 
@@ -143,7 +155,17 @@ export function classifyWorkflowPackPayload(
       || legacyCodingTextPayloadSchema.safeParse(payload).success
     )
   ) return "legacy";
-  if (workflowId === "slack_task" && legacySlackTaskPayloadSchema.safeParse(payload).success) return "legacy";
+  if (
+    workflowId === "slack_task"
+    && (
+      legacySlackTaskPayloadSchema.safeParse(payload).success
+      || legacySlackIntakePayloadSchema.safeParse(payload).success
+    )
+  ) return "legacy";
+  if (
+    workflowId === "meeting_followup"
+    && legacyMeetingIntakePayloadSchema.safeParse(payload).success
+  ) return "legacy";
   return "invalid";
 }
 

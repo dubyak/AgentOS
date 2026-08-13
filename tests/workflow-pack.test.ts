@@ -86,6 +86,14 @@ const articleFixture = JSON.parse(readFileSync(
   new URL("./fixtures/workflow-packs/article.json", import.meta.url),
   "utf8",
 )) as Record<string, unknown>;
+const legacySlackEnvelope = JSON.parse(readFileSync(
+  new URL("./fixtures/intake/slack.json", import.meta.url),
+  "utf8",
+)) as { payload: Record<string, unknown> };
+const legacyMeetingEnvelope = JSON.parse(readFileSync(
+  new URL("./fixtures/intake/meeting.json", import.meta.url),
+  "utf8",
+)) as { payload: Record<string, unknown> };
 
 function slackWorkItem() {
   return workItemSchema.parse({
@@ -458,6 +466,86 @@ describe("workflow pack payload discrimination", () => {
   it("keeps the exact legacy Slack payload on the legacy path", () => {
     expect(classifyWorkflowPackPayload("slack_task", { channel: "C123", text: "Legacy Slack request" }))
       .toBe("legacy");
+  });
+
+  it.each([
+    ["slack_task", legacySlackEnvelope.payload],
+    ["meeting_followup", legacyMeetingEnvelope.payload],
+  ] as const)("keeps the exact historical %s intake fixture unversioned and rejects extras", (workflow, legacyPayload) => {
+    const directory = mkdtempSync(join(tmpdir(), `agentos-legacy-${workflow}-`));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    const repository = new AgentRepository(database);
+    try {
+      expect(classifyWorkflowPackPayload(workflow, legacyPayload)).toBe("legacy");
+      expect(classifyWorkflowPackPayload(workflow, { ...legacyPayload, unknown_field: true }))
+        .toBe("invalid");
+      const item = repository.ingest({
+        source: "test",
+        source_event_id: `legacy-${workflow}`,
+        title: `Legacy ${workflow} request`,
+        workflow,
+        payload: legacyPayload,
+        requested_engine: "fake",
+      });
+      repository.transition(item.id, "ready");
+      expect(repository.claimNext({ engine: "fake" })?.run).toMatchObject({
+        workflowId: undefined,
+        workflowVersion: undefined,
+      });
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["slack_task", legacySlackEnvelope.payload],
+    ["meeting_followup", legacyMeetingEnvelope.payload],
+  ] as const)("blocks a historical %s payload with an extra field and advances FIFO", (workflow, legacyPayload) => {
+    const directory = mkdtempSync(join(tmpdir(), `agentos-invalid-legacy-${workflow}-`));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    const repository = new AgentRepository(database);
+    try {
+      const invalid = repository.ingest({
+        source: "test",
+        source_event_id: `invalid-legacy-${workflow}`,
+        title: `Invalid legacy ${workflow} request`,
+        workflow,
+        payload: { ...legacyPayload, unknown_field: true },
+        requested_engine: "fake",
+      });
+      repository.transition(invalid.id, "ready");
+      database.prepare("UPDATE work_items SET created_at = ? WHERE id = ?")
+        .run("2026-08-12T00:00:00.000Z", invalid.id);
+      const valid = repository.ingest({
+        source: "test",
+        source_event_id: `valid-after-${workflow}`,
+        title: "Valid item after invalid legacy payload",
+        workflow: "general",
+        mode: "direct",
+        payload: { prompt: "Continue FIFO" },
+        requested_engine: "fake",
+      });
+      repository.transition(valid.id, "ready");
+
+      expect(repository.claimNext({ engine: "fake" })?.workItem.id).toBe(valid.id);
+      expect(repository.getWorkItem(invalid.id)?.state).toBe("blocked");
+      expect(repository.listRuns(invalid.id)).toEqual([]);
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects malformed historical Meeting URL and date fields", () => {
+    expect(classifyWorkflowPackPayload("meeting_followup", {
+      ...legacyMeetingEnvelope.payload,
+      notes_document_url: "not-a-url",
+    })).toBe("invalid");
+    expect(classifyWorkflowPackPayload("meeting_followup", {
+      ...legacyMeetingEnvelope.payload,
+      ended_at: "not-a-date",
+    })).toBe("invalid");
   });
 });
 
