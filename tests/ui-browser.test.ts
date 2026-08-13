@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildServer } from "../src/api/server.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
+import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
 
 async function reservePort(): Promise<number> {
   const reservation = createNetServer();
@@ -280,6 +281,39 @@ describe("operational Kanban browser", () => {
     repository.transitionRunStage(inputRun.run.id, inputRun.run.attemptToken, "prepare", "running");
     repository.transitionRunStage(inputRun.run.id, inputRun.run.attemptToken, "prepare", "passed");
     repository.transitionRunStage(inputRun.run.id, inputRun.run.attemptToken, "execute", "running");
+    const remoteProfile = defaultProfileRegistry.resolve({
+      role: "executor",
+      requiredCapabilities: ["execution", "background"],
+      classification: "internal",
+      requestedEngine: "cursor_cloud_fixture",
+    }, { cursor_cloud_fixture: { status: "ready" } });
+    const remoteInvocation = repository.startAgentInvocation(inputRun.run.id, inputRun.run.attemptToken, {
+      workItemId: inputItem.id,
+      stageKey: "execute",
+      role: "executor",
+      resolvedProfile: remoteProfile,
+    });
+    const remoteJob = repository.createOrGetRemoteJob({
+      invocationId: remoteInvocation.id,
+      idempotencyKey: "browser-remote-input",
+      request: {
+        idempotencyKey: "browser-remote-input",
+        prompt: "Ask for input",
+        cwd: directory,
+        homeDirectory: directory,
+      },
+    });
+    repository.markRemoteDispatch(remoteJob.id, {
+      remoteJobId: "browser-remote-job",
+      cursor: 0,
+      status: "waiting_for_human",
+      result: {
+        status: "needs_input",
+        questions: [{ id: "product-name", prompt: "Which product name should I use?" }],
+        reason: "The product name is ambiguous.",
+        suggestedAssumptions: ["Use the repository name."],
+      },
+    });
     const paused = repository.pauseRunForInput(inputRun.run.id, inputRun.run.attemptToken, {
       reason: "The product name is ambiguous.",
       questions: [{ id: "product-name", prompt: "Which product name should I use?" }],
@@ -387,6 +421,7 @@ describe("operational Kanban browser", () => {
       "Execution",
       "Available actions",
       "Agent invocations",
+      "Attention",
       "Output",
       "Artifacts",
       "Instructions",
@@ -616,6 +651,9 @@ describe("operational Kanban browser", () => {
     await expect(page.getByText("Use the repository name.", { exact: true }).count()).resolves.toBe(1);
     await expect(page.getByRole("button", { name: "Approve agent.output" }).count()).resolves.toBe(0);
     await expect(page.getByRole("button", { name: "Respond and continue" }).count()).resolves.toBe(1);
+    await expect(page.locator("[data-remote-job]").count()).resolves.toBe(1);
+    await expect(page.locator("[data-remote-job]").textContent()).resolves.toContain("Waiting for human");
+    await expect(page.locator("[data-attention-notification]").textContent()).resolves.toContain("Input requested");
 
     const responseField = page.getByLabel("Response");
     const respondButton = page.getByRole("button", { name: "Respond and continue" });

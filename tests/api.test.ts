@@ -450,6 +450,8 @@ describe("local API", () => {
     });
     expect(approved.statusCode).toBe(200);
     expect(approved.json().status).toBe("approved");
+    expect(approved.json()).not.toHaveProperty("binding");
+    expect(approved.json()).not.toHaveProperty("bindingHash");
     expect(repository.getWorkItem(item.id)?.state).toBe("completed");
   });
 
@@ -701,8 +703,12 @@ describe("local API", () => {
         path: "/tmp/launch-draft.md",
         metadata: { label: "Launch draft" },
       }],
+      remoteJobs: [],
+      notifications: [{ kind: "approval_requested", status: "pending" }],
     });
     expect(response.body).not.toContain(claim.run.attemptToken);
+    expect(response.json().reviews[0]).not.toHaveProperty("binding");
+    expect(response.json().reviews[0]).not.toHaveProperty("bindingHash");
   });
 
   it("returns ordered agent invocation provenance and an empty legacy history", async () => {

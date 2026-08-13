@@ -186,6 +186,8 @@ describe("Kanban UI view models", () => {
       reviews: "Reviews",
       artifacts: "Artifacts",
       agentInvocations: "Agent invocations",
+      remoteJobs: "Remote jobs",
+      notifications: "Attention",
     });
     expect(view.runs).toEqual([expect.objectContaining({ id: "run-1", output: "Persisted launch draft" })]);
     expect(view.outputs).toEqual([{ runId: "run-1", attemptNumber: 1, text: "Persisted launch draft" }]);
@@ -258,6 +260,63 @@ describe("Kanban UI view models", () => {
     expect(detailViewModel(detail).empty.agentInvocations).toBe("No agent invocations recorded.");
   });
 
+  it("labels remote lifecycle, stale heartbeat, failure, and durable attention summaries", () => {
+    const view = detailViewModel({
+      ...detail,
+      remoteJobs: [
+        {
+          id: "remote-queued",
+          status: "pending_dispatch",
+          stale: false,
+          retryCount: 0,
+          updatedAt: "2026-08-13T12:00:00.000Z",
+        },
+        {
+          id: "remote-stale",
+          status: "running",
+          stale: true,
+          retryCount: 2,
+          heartbeatAt: "2026-08-13T12:01:00.000Z",
+          updatedAt: "2026-08-13T12:02:00.000Z",
+        },
+        {
+          id: "remote-waiting",
+          status: "waiting_for_human",
+          stale: false,
+          retryCount: 0,
+          updatedAt: "2026-08-13T12:03:00.000Z",
+        },
+        {
+          id: "remote-failed",
+          status: "failed",
+          stale: false,
+          retryCount: 3,
+          failureReason: "Fixture unavailable",
+          terminalAt: "2026-08-13T12:04:00.000Z",
+          updatedAt: "2026-08-13T12:04:00.000Z",
+        },
+      ],
+      notifications: [{
+        id: "notification-1",
+        kind: "approval_requested",
+        status: "pending",
+        attemptCount: 0,
+        createdAt: "2026-08-13T12:03:00.000Z",
+        updatedAt: "2026-08-13T12:03:00.000Z",
+      }],
+    });
+
+    expect(view.sections).toMatchObject({ remoteJobs: "Remote jobs", notifications: "Attention" });
+    expect(view.remoteJobs.map((job: { lifecycleLabel: string }) => job.lifecycleLabel)).toEqual([
+      "Queued for remote dispatch",
+      "Remote heartbeat stale",
+      "Waiting for human",
+      "Remote failed",
+    ]);
+    expect(view.remoteJobs.at(-1)).toMatchObject({ failureReason: "Fixture unavailable", terminal: true });
+    expect(view.notifications).toEqual([expect.objectContaining({ label: "Approval requested" })]);
+  });
+
   it("labels completed article publication activity and Obsidian artifact links", () => {
     const article = {
       ...detail,
@@ -303,6 +362,8 @@ describe("Kanban UI view models", () => {
       reviews: "No reviews requested.",
       artifacts: "No artifacts recorded.",
       agentInvocations: "No agent invocations recorded.",
+      remoteJobs: "No remote jobs recorded.",
+      notifications: "No active attention notifications.",
     });
   });
 

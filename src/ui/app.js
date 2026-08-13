@@ -552,6 +552,38 @@ function renderDetail(detail, events) {
   }
   agentInvocationsSection.append(agentInvocationsList);
 
+  const remoteJobsSection = detailSection(view.sections.remoteJobs);
+  const remoteJobsList = document.createElement("div");
+  remoteJobsList.className = "detail-records";
+  for (const job of view.remoteJobs) {
+    const record = document.createElement("article");
+    record.className = "detail-record";
+    record.dataset.remoteJob = job.id;
+    const heartbeat = job.heartbeatAt ? ` · Heartbeat ${formatTime(job.heartbeatAt)}` : "";
+    record.append(
+      textElement("h4", "", job.lifecycleLabel),
+      textElement("p", "record-meta", `Retries ${job.retryCount}${heartbeat}`),
+    );
+    if (job.failureReason) record.append(textElement("p", "record-error", job.failureReason));
+    remoteJobsList.append(record);
+  }
+  remoteJobsSection.append(remoteJobsList);
+
+  const notificationsSection = detailSection(view.sections.notifications);
+  const notificationsList = document.createElement("div");
+  notificationsList.className = "detail-records";
+  for (const notification of view.notifications) {
+    const record = document.createElement("article");
+    record.className = "detail-record";
+    record.dataset.attentionNotification = notification.id;
+    record.append(
+      textElement("h4", "", notification.label),
+      textElement("p", "record-meta", `${notification.status} · ${formatTime(notification.createdAt)}`),
+    );
+    notificationsList.append(record);
+  }
+  notificationsSection.append(notificationsList);
+
   const outputSection = detailSection(view.sections.outputs);
   for (const output of view.outputs) {
     const record = document.createElement("article");
@@ -624,7 +656,10 @@ function renderDetail(detail, events) {
     plansSection.append(plans);
     detailContent.append(plansSection);
   }
-  detailContent.append(agentInvocationsSection, outputSection, artifactsSection, payloadSection, runsSection, reviewsSection);
+  detailContent.append(agentInvocationsSection);
+  if (view.remoteJobs.length > 0) detailContent.append(remoteJobsSection);
+  if (view.notifications.length > 0) detailContent.append(notificationsSection);
+  detailContent.append(outputSection, artifactsSection, payloadSection, runsSection, reviewsSection);
 
   const timelineSection = detailSection("Event timeline");
   const timeline = document.createElement("ol");

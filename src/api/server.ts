@@ -51,7 +51,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       void reply.code(404).send({ error: error.message });
       return;
     }
-    if (/Invalid transition|no longer pending|Run attempt is no longer active|Run-owned transition|not owned by this worker|payload hash mismatch|request hash mismatch|review decision|trusted dispatcher/i.test(error.message)) {
+    if (/Invalid transition|no longer pending|Run attempt is no longer active|Run-owned transition|not owned by this worker|payload hash mismatch|request hash mismatch|review decision|trusted dispatcher|binding/i.test(error.message)) {
       void reply.code(409).send({ error: error.message });
       return;
     }

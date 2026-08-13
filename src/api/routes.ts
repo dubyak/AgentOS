@@ -6,7 +6,15 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import { workStateSchema } from "../core/schema.js";
-import type { AgentRepository, ArtifactRecord, ReviewRecord, RunRecord } from "../db/repository.js";
+import type {
+  AgentRepository,
+  ArtifactRecord,
+  HumanGateRecord,
+  NotificationRecord,
+  RemoteJobRecord,
+  ReviewRecord,
+  RunRecord,
+} from "../db/repository.js";
 import type { WorkItem } from "../core/schema.js";
 import {
   BrowserSessionRegistry,
@@ -96,6 +104,66 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+function publicReview({ binding: _binding, bindingHash: _bindingHash, ...review }: ReviewRecord) {
+  return review;
+}
+
+function publicHumanGate({ binding: _binding, bindingHash: _bindingHash, ...gate }: HumanGateRecord) {
+  return gate;
+}
+
+function remoteJobHealth(job: RemoteJobRecord, now: number) {
+  const heartbeatAt = job.heartbeatAt === undefined ? undefined : Date.parse(job.heartbeatAt);
+  const stale = ["queued", "running", "waiting_for_human"].includes(job.status)
+    && heartbeatAt !== undefined
+    && Number.isFinite(heartbeatAt)
+    && now - heartbeatAt > 60_000;
+  return {
+    id: job.id,
+    runId: job.runId,
+    invocationId: job.invocationId,
+    status: job.status,
+    stale,
+    retryCount: job.retryCount,
+    nextAttemptAt: job.nextAttemptAt,
+    dispatchedAt: job.dispatchedAt,
+    heartbeatAt: job.heartbeatAt,
+    cancellationRequestedAt: job.cancellationRequestedAt,
+    terminalAt: job.terminalAt,
+    failureReason: job.failureReason,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+  };
+}
+
+function activeNotificationForDetail(
+  notification: NotificationRecord,
+  pendingGateIds: ReadonlySet<string>,
+  pendingReviewIds: ReadonlySet<string>,
+): boolean {
+  const payload = record(notification.payload);
+  if (notification.kind === "input_requested") {
+    return typeof payload?.gate_id === "string" && pendingGateIds.has(payload.gate_id);
+  }
+  if (notification.kind === "approval_requested") {
+    return typeof payload?.review_id === "string" && pendingReviewIds.has(payload.review_id);
+  }
+  return true;
+}
+
+function notificationSummary(notification: NotificationRecord) {
+  return {
+    id: notification.id,
+    runId: notification.runId,
+    remoteJobId: notification.remoteJobId,
+    kind: notification.kind,
+    status: notification.status,
+    attemptCount: notification.attemptCount,
+    createdAt: notification.createdAt,
+    updatedAt: notification.updatedAt,
+  };
 }
 
 function planningDetail(
@@ -317,8 +385,17 @@ export async function registerApiRoutes(
       ...run,
       stages: options.repository.listRunStages(run.id),
     }));
-    const reviews = options.repository.listReviews(item.id);
+    const persistedReviews = options.repository.listReviews(item.id);
+    const reviews = persistedReviews.map(publicReview);
     const artifacts = options.repository.listArtifacts(item.id);
+    const persistedHumanGates = options.repository.listHumanGates(item.id);
+    const humanGates = persistedHumanGates.map(publicHumanGate);
+    const pendingGateIds = new Set(
+      persistedHumanGates.filter(({ status }) => status === "pending").map(({ id }) => id),
+    );
+    const pendingReviewIds = new Set(
+      persistedReviews.filter(({ status }) => status === "pending").map(({ id }) => id),
+    );
     return {
       ...item,
       runs,
@@ -328,8 +405,13 @@ export async function registerApiRoutes(
         profileSnapshot: _profileSnapshot,
         ...invocation
       }) => invocation),
-      humanGates: options.repository.listHumanGates(item.id),
-      planning: planningDetail(item, runs, reviews, artifacts),
+      humanGates,
+      remoteJobs: options.repository.listRemoteJobs(item.id).map((job) => remoteJobHealth(job, options.now())),
+      notifications: options.repository.listActiveNotifications()
+        .filter(({ workItemId }) => workItemId === item.id)
+        .filter((notification) => activeNotificationForDetail(notification, pendingGateIds, pendingReviewIds))
+        .map(notificationSummary),
+      planning: planningDetail(item, runs, persistedReviews, artifacts),
     };
   });
 
@@ -418,54 +500,66 @@ export async function registerApiRoutes(
   server.post<{ Params: { id: string } }>("/api/reviews/:id/approve", async (request) => {
     const body = decisionSchema.parse(request.body ?? {});
     const review = options.repository.getReview(request.params.id);
-    return review?.action === "agent.plan"
-      ? options.repository.approvePlanReview(request.params.id, body.payloadHash, body.decidedBy)
+    const decided = review?.action === "agent.plan"
+      ? options.repository.approvePlanReview(request.params.id, body.payloadHash, body.decidedBy, review.binding)
       : options.repository.approveReview(
         request.params.id,
         body.payloadHash,
         body.decidedBy,
         body.decisionNote,
+        review?.binding,
       );
+    return publicReview(decided);
   });
 
   server.post<{ Params: { id: string } }>("/api/reviews/:id/reject", async (request) => {
     const body = decisionSchema.parse(request.body ?? {});
-    return options.repository.rejectReview(
+    const review = options.repository.getReview(request.params.id);
+    return publicReview(options.repository.rejectReview(
       request.params.id,
       body.payloadHash,
       body.decidedBy,
       body.decisionNote,
-    );
+      review?.binding,
+    ));
   });
 
   server.post<{ Params: { id: string } }>("/api/reviews/:id/request-changes", async (request) => {
     const body = planRevisionSchema.parse(request.body ?? {});
-    return options.repository.requestPlanRevision(
+    const review = options.repository.getReview(request.params.id);
+    return publicReview(options.repository.requestPlanRevision(
       request.params.id,
       body.payloadHash,
       body.revisionNotes,
       body.decidedBy,
-    );
+      review?.binding,
+    ));
   });
 
   server.post<{ Params: { id: string } }>("/api/human-gates/:id/respond", async (request) => {
     const body = inputResponseSchema.parse(request.body ?? {});
+    const storedGate = options.repository.listHumanGates()
+      .find(({ id }) => id === request.params.id);
     const gate = options.repository.respondToInputGate(
       request.params.id,
       body.requestHash,
       body.response,
       body.decidedBy,
+      storedGate?.binding,
     );
-    return { gate, workItem: options.repository.getWorkItem(gate.workItemId) };
+    return { gate: publicHumanGate(gate), workItem: options.repository.getWorkItem(gate.workItemId) };
   });
 
   server.post<{ Params: { id: string } }>("/api/human-gates/:id/cancel", async (request) => {
     const body = inputCancellationSchema.parse(request.body ?? {});
+    const storedGate = options.repository.listHumanGates()
+      .find(({ id }) => id === request.params.id);
     const gate = options.repository.cancelInputGate(
       request.params.id,
       body.requestHash,
       body.decidedBy,
+      storedGate?.binding,
     );
-    return { gate, workItem: options.repository.getWorkItem(gate.workItemId) };
+    return { gate: publicHumanGate(gate), workItem: options.repository.getWorkItem(gate.workItemId) };
   });
 }

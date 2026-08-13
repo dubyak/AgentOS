@@ -45,6 +45,24 @@ const EVENT_LABELS = {
   "obsidian.file_published": "Obsidian file published",
 };
 
+const REMOTE_LIFECYCLE_LABELS = {
+  pending_dispatch: "Queued for remote dispatch",
+  queued: "Remote queued",
+  running: "Remote running",
+  waiting_for_human: "Waiting for human",
+  completed: "Remote completed",
+  failed: "Remote failed",
+  cancelled: "Remote cancelled",
+};
+
+const NOTIFICATION_LABELS = {
+  input_requested: "Input requested",
+  approval_requested: "Approval requested",
+  job_failed: "Remote job failed",
+  job_cancelled: "Remote job cancelled",
+  job_completed: "Remote job completed",
+};
+
 const STATE_ACTIONS = {
   inbox: [
     { kind: "transition", state: "ready", label: "Queue work" },
@@ -206,6 +224,17 @@ export function detailViewModel(detail) {
   const pendingInput = [...humanGates].reverse().find((gate) => gate.status === "pending");
   const runs = Array.isArray(detail.runs) ? detail.runs : [];
   const artifacts = (Array.isArray(detail.artifacts) ? detail.artifacts : []).map(artifactViewModel);
+  const remoteJobs = (Array.isArray(detail.remoteJobs) ? detail.remoteJobs : []).map((job) => ({
+    ...job,
+    lifecycleLabel: job.stale === true
+      ? "Remote heartbeat stale"
+      : REMOTE_LIFECYCLE_LABELS[job.status] ?? String(job.status ?? "Remote status unknown"),
+    terminal: ["completed", "failed", "cancelled"].includes(job.status),
+  }));
+  const notifications = (Array.isArray(detail.notifications) ? detail.notifications : []).map((notification) => ({
+    ...notification,
+    label: NOTIFICATION_LABELS[notification.kind] ?? String(notification.kind ?? "Attention required"),
+  }));
   const agentInvocations = (Array.isArray(detail.agentInvocations) ? detail.agentInvocations : []).map((invocation) => ({
     id: invocation.id,
     role: invocation.role,
@@ -316,12 +345,16 @@ export function detailViewModel(detail) {
       reviews: "Reviews",
       artifacts: "Artifacts",
       agentInvocations: "Agent invocations",
+      remoteJobs: "Remote jobs",
+      notifications: "Attention",
     },
     runs,
     outputs,
     reviews,
     artifacts,
     agentInvocations,
+    remoteJobs,
+    notifications,
     planning,
     pendingPlanAction,
     actions,
@@ -332,6 +365,8 @@ export function detailViewModel(detail) {
       reviews: reviews.length === 0 ? "No reviews requested." : undefined,
       artifacts: artifacts.length === 0 ? "No artifacts recorded." : undefined,
       agentInvocations: agentInvocations.length === 0 ? "No agent invocations recorded." : undefined,
+      remoteJobs: remoteJobs.length === 0 ? "No remote jobs recorded." : undefined,
+      notifications: notifications.length === 0 ? "No active attention notifications." : undefined,
     },
   };
 }
