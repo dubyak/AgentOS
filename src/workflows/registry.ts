@@ -74,6 +74,18 @@ export function assertWorkflowPackDefinitionContract(
   const executorCapabilities = policy.roles.executor.selectors.map(({ capability }) => capability);
   if (!equalValues(pack.executorCapabilities, executorCapabilities)) fail("executor capabilities");
   if (pack.defaultMode !== policy.defaultMode) fail("default mode");
+  if (!equalValues(pack.planning, {
+    count: policy.planning.count,
+    selectorCapabilities: policy.planning.selectors.map(({ capability }) => capability),
+    diversityGroup: policy.planning.diversityGroup ?? null,
+    synthesizerCapabilities: policy.roles.synthesizer?.selectors
+      .map(({ capability }) => capability) ?? [],
+  })) fail("planning topology");
+  if (!equalValues(
+    pack.stages,
+    definition.stages.map(({ key, kind }) => ({ key, kind })),
+  )) fail("ordered stages");
+  if (pack.completionGate !== definition.completionGate) fail("completion gate");
 
   const stageKeys = new Set(definition.stages.map(({ key }) => key));
   if (!stageKeys.has("execute") || !stageKeys.has("review") || definition.completionGate !== "review") {

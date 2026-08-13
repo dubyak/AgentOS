@@ -46,6 +46,56 @@ const packLimitsSchema = z.strictObject({
   contextBytes: z.literal(WORKFLOW_PACK_CONTEXT_LIMIT_BYTES),
   resultBytes: z.literal(WORKFLOW_PACK_RESULT_LIMIT_BYTES),
 });
+const directPlanningSchema = z.strictObject({
+  count: z.literal(1),
+  selectorCapabilities: z.tuple([z.literal("planning")]),
+  diversityGroup: z.null(),
+  synthesizerCapabilities: z.tuple([]),
+});
+const deliberatePlanningSchema = z.strictObject({
+  count: z.literal(2),
+  selectorCapabilities: z.tuple([z.literal("planning")]),
+  diversityGroup: z.literal("provider_family"),
+  synthesizerCapabilities: z.tuple([z.literal("synthesis")]),
+});
+const directStagesSchema = z.tuple([
+  z.strictObject({ key: z.literal("prepare"), kind: z.literal("deterministic") }),
+  z.strictObject({ key: z.literal("execute"), kind: z.literal("agent") }),
+  z.strictObject({ key: z.literal("review"), kind: z.literal("human_gate") }),
+]);
+const deliberateStagesSchema = z.tuple([
+  z.strictObject({ key: z.literal("prepare"), kind: z.literal("deterministic") }),
+  z.strictObject({ key: z.literal("plan"), kind: z.literal("agent") }),
+  z.strictObject({ key: z.literal("synthesis"), kind: z.literal("agent") }),
+  z.strictObject({ key: z.literal("plan_review"), kind: z.literal("human_gate") }),
+  z.strictObject({ key: z.literal("execute"), kind: z.literal("agent") }),
+  z.strictObject({ key: z.literal("review"), kind: z.literal("human_gate") }),
+]);
+const DIRECT_PACK_STAGES = [
+  { key: "prepare", kind: "deterministic" },
+  { key: "execute", kind: "agent" },
+  { key: "review", kind: "human_gate" },
+] as const;
+const DELIBERATE_PACK_STAGES = [
+  { key: "prepare", kind: "deterministic" },
+  { key: "plan", kind: "agent" },
+  { key: "synthesis", kind: "agent" },
+  { key: "plan_review", kind: "human_gate" },
+  { key: "execute", kind: "agent" },
+  { key: "review", kind: "human_gate" },
+] as const;
+const DIRECT_PACK_PLANNING = {
+  count: 1,
+  selectorCapabilities: ["planning"],
+  diversityGroup: null,
+  synthesizerCapabilities: [],
+} as const;
+const DELIBERATE_PACK_PLANNING = {
+  count: 2,
+  selectorCapabilities: ["planning"],
+  diversityGroup: "provider_family",
+  synthesizerCapabilities: ["synthesis"],
+} as const;
 
 export const CODING_RESULT_SHAPE = '{"summary":"...","changes":[{"path":"...","purpose":"..."}],"verification":["..."]}';
 export const SLACK_TASK_RESULT_SHAPE = '{"draft":"...","channel":"...","thread_ts":null|"...","curation":{"decision":"post|hold|discard","reason":"..."}}';
@@ -123,6 +173,17 @@ const workflowPackBaseSchema = z.strictObject({
   outputReview: z.literal("required"),
   resultArtifactKind: z.string().trim().min(1),
   defaultMode: z.enum(["direct", "plan", "deliberate"]),
+  planning: z.strictObject({
+    count: z.number().int().min(1),
+    selectorCapabilities: z.array(z.string().trim().min(1)).min(1),
+    diversityGroup: z.literal("provider_family").nullable(),
+    synthesizerCapabilities: z.array(z.string().trim().min(1)),
+  }),
+  stages: z.array(z.strictObject({
+    key: z.string().trim().min(1),
+    kind: z.enum(["deterministic", "agent", "human_gate"]),
+  })).min(1),
+  completionGate: z.string().trim().min(1),
   resultContractVersion: z.string().trim().min(1),
   rolePrompts: rolePromptSchema,
   gates: packGatesSchema,
@@ -138,6 +199,9 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     protectedActions: z.tuple([]),
     resultArtifactKind: z.literal("coding.result"),
     defaultMode: z.literal("plan"),
+    planning: deliberatePlanningSchema,
+    stages: deliberateStagesSchema,
+    completionGate: z.literal("review"),
     resultContractVersion: z.literal("coding-result@1"),
     gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
@@ -149,6 +213,9 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     protectedActions: z.tuple([z.literal("slack.post")]),
     resultArtifactKind: z.literal("slack.draft"),
     defaultMode: z.literal("direct"),
+    planning: directPlanningSchema,
+    stages: directStagesSchema,
+    completionGate: z.literal("review"),
     resultContractVersion: z.literal("slack-task-result@1"),
     gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
@@ -164,6 +231,9 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     ]),
     resultArtifactKind: z.literal("meeting.follow_up"),
     defaultMode: z.literal("direct"),
+    planning: directPlanningSchema,
+    stages: directStagesSchema,
+    completionGate: z.literal("review"),
     resultContractVersion: z.literal("meeting-followup-result@2"),
     gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
@@ -175,6 +245,9 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     protectedActions: z.tuple([]),
     resultArtifactKind: z.literal("presentation.deck_spec"),
     defaultMode: z.literal("deliberate"),
+    planning: deliberatePlanningSchema,
+    stages: deliberateStagesSchema,
+    completionGate: z.literal("review"),
     resultContractVersion: z.literal("presentation-result@1"),
     gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
@@ -188,6 +261,9 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     protectedActions: z.tuple([]),
     resultArtifactKind: z.literal("strategy.memo"),
     defaultMode: z.literal("deliberate"),
+    planning: deliberatePlanningSchema,
+    stages: deliberateStagesSchema,
+    completionGate: z.literal("review"),
     resultContractVersion: z.literal("strategy-result@1"),
     gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
@@ -201,6 +277,9 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     protectedActions: z.tuple([z.literal("obsidian.publish")]),
     resultArtifactKind: z.literal("article.publication_manifest"),
     defaultMode: z.literal("direct"),
+    planning: directPlanningSchema,
+    stages: directStagesSchema,
+    completionGate: z.literal("review"),
     resultContractVersion: z.literal(ARTICLE_RESULT_CONTRACT_VERSION),
     gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
@@ -215,6 +294,17 @@ export interface WorkflowPack {
   readonly outputReview: "required";
   readonly resultArtifactKind: string;
   readonly defaultMode: "direct" | "plan" | "deliberate";
+  readonly planning: {
+    readonly count: number;
+    readonly selectorCapabilities: readonly string[];
+    readonly diversityGroup: "provider_family" | null;
+    readonly synthesizerCapabilities: readonly string[];
+  };
+  readonly stages: readonly {
+    readonly key: string;
+    readonly kind: "deterministic" | "agent" | "human_gate";
+  }[];
+  readonly completionGate: string;
   readonly resultContractVersion: string;
   readonly resultContractFingerprint: string;
   readonly rolePrompts: Readonly<z.infer<typeof rolePromptSchema>>;
@@ -332,6 +422,9 @@ const codingPackContract = workflowPackSchema.parse({
   outputReview: "required",
   resultArtifactKind: "coding.result",
   defaultMode: "plan",
+  planning: DELIBERATE_PACK_PLANNING,
+  stages: DELIBERATE_PACK_STAGES,
+  completionGate: "review",
   resultContractVersion: CODING_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: `Plan only within the approved repository boundary. The implementation completion must use ${CODING_RESULT_SHAPE}.`,
@@ -363,6 +456,9 @@ const slackTaskPackContract = workflowPackSchema.parse({
   outputReview: "required",
   resultArtifactKind: "slack.draft",
   defaultMode: "direct",
+  planning: DIRECT_PACK_PLANNING,
+  stages: DIRECT_PACK_STAGES,
+  completionGate: "review",
   resultContractVersion: SLACK_TASK_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: `Draft only a reviewable Slack candidate. The completed output must use exactly ${SLACK_TASK_RESULT_SHAPE}.`,
@@ -394,6 +490,9 @@ const meetingFollowupPackContract = workflowPackSchema.parse({
   outputReview: "required",
   resultArtifactKind: "meeting.follow_up",
   defaultMode: "direct",
+  planning: DIRECT_PACK_PLANNING,
+  stages: DIRECT_PACK_STAGES,
+  completionGate: "review",
   resultContractVersion: MEETING_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: `Prepare a reviewable meeting follow-up only. Do not send, schedule, create, or post anything externally. The completed output must use exactly ${MEETING_FOLLOWUP_RESULT_SHAPE}.`,
@@ -425,6 +524,9 @@ const presentationPackContract = workflowPackSchema.parse({
   outputReview: "required",
   resultArtifactKind: "presentation.deck_spec",
   defaultMode: "deliberate",
+  planning: DELIBERATE_PACK_PLANNING,
+  stages: DELIBERATE_PACK_STAGES,
+  completionGate: "review",
   resultContractVersion: PRESENTATION_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: "Plan a structured presentation deck specification in the markdown plan. Use the required planning result envelope. Do not create slides or invoke Figma, Google Slides, PowerPoint, browser, or network capabilities.",
@@ -456,6 +558,9 @@ const strategyPackContract = workflowPackSchema.parse({
   outputReview: "required",
   resultArtifactKind: "strategy.memo",
   defaultMode: "deliberate",
+  planning: DELIBERATE_PACK_PLANNING,
+  stages: DELIBERATE_PACK_STAGES,
+  completionGate: "review",
   resultContractVersion: STRATEGY_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: "Prepare a reviewable strategy plan only. Do not take, request, or dispatch any external action. Use the required planning result envelope.",
@@ -487,6 +592,9 @@ const articlePackContract = workflowPackSchema.parse({
   outputReview: "required",
   resultArtifactKind: "article.publication_manifest",
   defaultMode: "direct",
+  planning: DIRECT_PACK_PLANNING,
+  stages: DIRECT_PACK_STAGES,
+  completionGate: "review",
   resultContractVersion: ARTICLE_RESULT_CONTRACT_VERSION,
   rolePrompts: {
     planner: "Prepare an Article publication proposal only. Preserve the immutable article context and do not publish.",

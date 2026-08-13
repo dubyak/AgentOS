@@ -29,6 +29,7 @@ import {
   PRESENTATION_RESULT_SHAPE,
   resultContractFingerprint,
   SLACK_TASK_WORKFLOW_PACK,
+  STRATEGY_WORKFLOW_PACK,
   STRATEGY_RESULT_SHAPE,
   workflowPack,
   workflowPackContractHash,
@@ -43,6 +44,7 @@ import {
   MEETING_FOLLOWUP_WORKFLOW_V1,
   PRESENTATION_WORKFLOW_V1,
   SLACK_TASK_WORKFLOW_V1,
+  STRATEGY_WORKFLOW_V1,
   type WorkflowDefinition,
 } from "../src/workflows/definition.js";
 import { assertWorkflowPackDefinitionContract } from "../src/workflows/registry.js";
@@ -323,6 +325,90 @@ describe("workflow pack contract hashing", () => {
       definition as WorkflowDefinition,
     )).toThrow(/workflow pack declaration/i);
   });
+
+  it.each([
+    [PRESENTATION_WORKFLOW_PACK, PRESENTATION_WORKFLOW_V1],
+    [STRATEGY_WORKFLOW_PACK, STRATEGY_WORKFLOW_V1],
+  ] as const)("rejects $workflowId planning and ordered stage topology drift", (pack, definition) => {
+    const policy = definition.policy!;
+    const mutations: WorkflowDefinition[] = [
+      {
+        ...definition,
+        policy: {
+          ...policy,
+          planning: { ...policy.planning, selectors: [{ capability: "changed-planning" }] },
+        },
+      },
+      {
+        ...definition,
+        policy: { ...policy, planning: { ...policy.planning, count: 1 } },
+      },
+      {
+        ...definition,
+        policy: {
+          ...policy,
+          planning: { count: policy.planning.count, selectors: policy.planning.selectors },
+        },
+      },
+      {
+        ...definition,
+        policy: {
+          ...policy,
+          roles: {
+            ...policy.roles,
+            synthesizer: { selectors: [{ capability: "changed-synthesis" }] },
+          },
+        },
+      },
+      {
+        ...definition,
+        policy: { ...policy, roles: { executor: policy.roles.executor } },
+      },
+      {
+        ...definition,
+        stages: [definition.stages[1]!, definition.stages[0]!, ...definition.stages.slice(2)],
+      },
+      {
+        ...definition,
+        stages: definition.stages.map((stage) => (
+          stage.key === "execute" ? { ...stage, kind: "deterministic" as const } : stage
+        )),
+      },
+    ];
+
+    for (const mutation of mutations) {
+      expect(() => assertWorkflowPackDefinitionContract(pack, mutation))
+        .toThrow(/workflow pack declaration/i);
+    }
+
+    expect(pack).toMatchObject({
+      planning: {
+        count: 2,
+        selectorCapabilities: ["planning"],
+        diversityGroup: "provider_family",
+        synthesizerCapabilities: ["synthesis"],
+      },
+      stages: [
+        { key: "prepare", kind: "deterministic" },
+        { key: "plan", kind: "agent" },
+        { key: "synthesis", kind: "agent" },
+        { key: "plan_review", kind: "human_gate" },
+        { key: "execute", kind: "agent" },
+        { key: "review", kind: "human_gate" },
+      ],
+      completionGate: "review",
+    });
+    const {
+      contractHash: _contractHash,
+      resultSchema: _resultSchema,
+      resultContractFingerprint: semanticFingerprint,
+      ...declaration
+    } = pack;
+    expect(workflowPackContractHash({
+      ...declaration,
+      planning: { ...declaration.planning, count: 1 },
+    }, semanticFingerprint)).not.toBe(pack.contractHash);
+  });
 });
 
 describe("workflow pack payload discrimination", () => {
@@ -338,11 +424,40 @@ describe("workflow pack payload discrimination", () => {
       .toBe("invalid");
   });
 
-  it.each([
-    ["coding", { instructions: "Legacy coding request" }],
-    ["slack_task", { channel: "C123", text: "Legacy Slack request" }],
-  ] as const)("keeps an exact legacy %s payload on the legacy path", (workflow, legacyPayload) => {
-    expect(classifyWorkflowPackPayload(workflow, legacyPayload)).toBe("legacy");
+  it.each(["instructions", "prompt", "text"] as const)(
+    "keeps an exact Coding %s payload unversioned and rejects an extra field",
+    (key) => {
+      const directory = mkdtempSync(join(tmpdir(), "agentos-legacy-coding-"));
+      const database = openDatabase(join(directory, "agentos.sqlite"));
+      const repository = new AgentRepository(database);
+      const legacyPayload = { [key]: "Legacy coding request" };
+      try {
+        expect(classifyWorkflowPackPayload("coding", legacyPayload)).toBe("legacy");
+        expect(classifyWorkflowPackPayload("coding", { ...legacyPayload, unknown_field: true }))
+          .toBe("invalid");
+        const item = repository.ingest({
+          source: "test",
+          source_event_id: `legacy-coding-${key}`,
+          title: "Legacy Coding request",
+          workflow: "coding",
+          payload: legacyPayload,
+          requested_engine: "fake",
+        });
+        repository.transition(item.id, "ready");
+        expect(repository.claimNext({ engine: "fake" })?.run).toMatchObject({
+          workflowId: undefined,
+          workflowVersion: undefined,
+        });
+      } finally {
+        database.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("keeps the exact legacy Slack payload on the legacy path", () => {
+    expect(classifyWorkflowPackPayload("slack_task", { channel: "C123", text: "Legacy Slack request" }))
+      .toBe("legacy");
   });
 });
 

@@ -1932,6 +1932,41 @@ describe("Worker", () => {
     expect(adapter.calls).toBe(1);
   });
 
+  it.each(["instructions", "prompt", "text"] as const)(
+    "blocks a Coding %s legacy shape with an extra field without poisoning FIFO",
+    async (key) => {
+      const { repo, database, directory } = createStore();
+      const invalid = repo.ingest({
+        source: "test",
+        source_event_id: crypto.randomUUID(),
+        title: "Invalid Coding legacy payload",
+        workflow: "coding",
+        payload: { [key]: "Legacy Coding request", unknown_field: "must not downgrade" },
+        requested_engine: "fake",
+      });
+      repo.transition(invalid.id, "ready");
+      database.prepare("UPDATE work_items SET created_at = ? WHERE id = ?")
+        .run("2026-08-12T00:00:00.000Z", invalid.id);
+      const valid = enqueue(repo);
+      const adapter = new StubAdapter([{ status: "completed", artifacts: [], output: "valid result" }]);
+
+      await expect(new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick())
+        .resolves.toBe(true);
+
+      expect(repo.getWorkItem(invalid.id)?.state).toBe("blocked");
+      expect(repo.listRuns(invalid.id)).toEqual([]);
+      expect(repo.listAgentInvocations(invalid.id)).toEqual([]);
+      expect(repo.events(invalid.id)).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          type: "work.rejected",
+          data: { reason: "Coding workflow pack payload is invalid" },
+        }),
+      ]));
+      expect(repo.getWorkItem(valid.id)?.state).toBe("needs_review");
+      expect(adapter.calls).toBe(1);
+    },
+  );
+
   it("recovers a completed Slack post candidate checkpoint without relaunching or posting", async () => {
     const { repo, database, directory } = createStore();
     const item = repo.ingest({

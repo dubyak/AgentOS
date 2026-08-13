@@ -108,6 +108,8 @@ const workflowPackPayloadSchema = z.union([
 type WorkflowPackPayload = z.infer<typeof workflowPackPayloadSchema>;
 
 const legacyCodingPayloadSchema = z.strictObject({ instructions: z.string() });
+const legacyCodingPromptPayloadSchema = z.strictObject({ prompt: z.string() });
+const legacyCodingTextPayloadSchema = z.strictObject({ text: z.string() });
 const legacySlackTaskPayloadSchema = z.strictObject({
   channel: z.string().trim().min(1),
   text: z.string(),
@@ -133,7 +135,14 @@ export function classifyWorkflowPackPayload(
               ? strategyPayloadSchema.safeParse(payload).success
               : false;
   if (packPayload) return "pack";
-  if (workflowId === "coding" && legacyCodingPayloadSchema.safeParse(payload).success) return "legacy";
+  if (
+    workflowId === "coding"
+    && (
+      legacyCodingPayloadSchema.safeParse(payload).success
+      || legacyCodingPromptPayloadSchema.safeParse(payload).success
+      || legacyCodingTextPayloadSchema.safeParse(payload).success
+    )
+  ) return "legacy";
   if (workflowId === "slack_task" && legacySlackTaskPayloadSchema.safeParse(payload).success) return "legacy";
   return "invalid";
 }
