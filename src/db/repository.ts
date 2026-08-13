@@ -4512,10 +4512,12 @@ export class AgentRepository {
       }
       const run = this.requireRun(job.runId);
       const item = this.requireWorkItem(job.workItemId);
+      const recoveringExpiredClaim = run.leaseExpiresAt !== undefined
+        && run.leaseExpiresAt <= timestamp;
       if (
         run.workItemId !== item.id
         || run.status !== "running"
-        || run.leaseExpiresAt !== undefined
+        || (run.leaseExpiresAt !== undefined && !recoveringExpiredClaim)
         || !["running", "needs_input", "needs_review"].includes(item.state)
       ) {
         throw new RunAttemptNotActiveError();
@@ -4525,34 +4527,41 @@ export class AgentRepository {
       `).get(run.id, invocation.stageKey);
       if (!stageRow) throw new Error(`Run stage not found: ${invocation.stageKey}`);
       const stage = mapRunStage(stageRow);
-      if (stage.kind !== "agent" || (stage.status !== "running" && stage.status !== "waiting_for_human")) {
+      if (
+        stage.kind !== "agent"
+        || !["running", "waiting_for_human", "retrying"].includes(stage.status)
+        || (recoveringExpiredClaim && stage.status !== "retrying")
+      ) {
         throw new Error("Remote invocation stage is not waiting for reconciliation");
       }
 
-      this.database.prepare(`
-        UPDATE human_gates
-        SET status = 'cancelled', resolved_at = ?, resolved_by = 'remote_reconciliation'
-        WHERE run_id = ? AND status = 'pending'
-      `).run(timestamp, run.id);
-      this.database.prepare(`
-        UPDATE reviews
-        SET status = 'rejected', decided_at = ?, decided_by = 'remote_reconciliation',
-            decision_note = 'Remote execution reconciled'
-        WHERE run_id = ? AND status = 'pending'
-      `).run(timestamp, run.id);
-      this.database.prepare(`
-        UPDATE run_stages
-        SET status = 'retrying', started_at = NULL,
-            attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END
-        WHERE id = ? AND status IN ('running','waiting_for_human')
-      `).run(stage.id);
+      if (!recoveringExpiredClaim) {
+        this.database.prepare(`
+          UPDATE human_gates
+          SET status = 'cancelled', resolved_at = ?, resolved_by = 'remote_reconciliation'
+          WHERE run_id = ? AND status = 'pending'
+        `).run(timestamp, run.id);
+        this.database.prepare(`
+          UPDATE reviews
+          SET status = 'rejected', decided_at = ?, decided_by = 'remote_reconciliation',
+              decision_note = 'Remote execution reconciled'
+          WHERE run_id = ? AND status = 'pending'
+        `).run(timestamp, run.id);
+        this.database.prepare(`
+          UPDATE run_stages
+          SET status = 'retrying', started_at = NULL,
+              attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END
+          WHERE id = ? AND status IN ('running','waiting_for_human')
+        `).run(stage.id);
+      }
       const attemptToken = randomUUID();
       const leaseExpiresAt = new Date(Date.parse(timestamp) + leaseMs).toISOString();
       const updatedRun = this.database.prepare(`
         UPDATE runs
         SET attempt_token = ?, lease_expires_at = ?, updated_at = ?
-        WHERE id = ? AND attempt_token = ? AND status = 'running' AND lease_expires_at IS NULL
-      `).run(attemptToken, leaseExpiresAt, timestamp, run.id, run.attemptToken);
+        WHERE id = ? AND attempt_token = ? AND status = 'running'
+          AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+      `).run(attemptToken, leaseExpiresAt, timestamp, run.id, run.attemptToken, timestamp);
       if (updatedRun.changes !== 1) throw new RunAttemptNotActiveError();
       const updatedWork = this.database.prepare(`
         UPDATE work_items SET state = 'running', updated_at = ?
@@ -4675,7 +4684,10 @@ export class AgentRepository {
       const timestamp = now.toISOString();
       const row = this.database.prepare(`
         SELECT * FROM remote_jobs
-        WHERE status IN ('pending_dispatch','queued','running','waiting_for_human')
+        WHERE (
+            status IN ('pending_dispatch','queued','running')
+            OR (status = 'waiting_for_human' AND cancellation_requested_at IS NOT NULL)
+          )
           AND next_attempt_at <= ?
           AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
         ORDER BY next_attempt_at, created_at, id LIMIT 1

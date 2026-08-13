@@ -39,7 +39,9 @@ import {
   type AgentAdapter,
   type AgentRequest,
   type AgentResult,
+  type AdapterAvailability,
   type ProcessIdentity,
+  type RemoteAgentAdapter,
   type RemoteExecutionObservation,
 } from "./adapter.js";
 import { AdapterRegistry, defaultAdapterRegistry } from "./adapter-registry.js";
@@ -838,7 +840,13 @@ export class Worker {
         return true;
       }
     }
-    const claim = this.repository.claimRemoteJobContinuation(job.id, { leaseMs: this.leaseMs });
+    let claim: ClaimedRun;
+    try {
+      claim = this.repository.claimRemoteJobContinuation(job.id, { leaseMs: this.leaseMs });
+    } catch (error) {
+      if (error instanceof RunAttemptNotActiveError) return false;
+      throw error;
+    }
     const settledInvocation = this.repository.finishAgentInvocation(
       invocation.id,
       claim.run.id,
@@ -885,8 +893,19 @@ export class Worker {
         : this.repository.recordRemoteObservation(claimed.id, failed);
       return this.applyRemoteObservation(recorded);
     }
-    const adapter = this.adapterRegistry.resolveRemote(invocation.profileSnapshot);
-    const availability = await adapter.availability(invocation.profileSnapshot);
+    let adapter: RemoteAgentAdapter;
+    let availability: AdapterAvailability;
+    try {
+      adapter = this.adapterRegistry.resolveRemote(invocation.profileSnapshot);
+      availability = await adapter.availability(invocation.profileSnapshot);
+    } catch (error) {
+      this.persistWorkerFailure("remote_adapter_unavailable", error, {
+        workItemId: claimed.workItemId,
+        runId: claimed.runId,
+      });
+      const failed = this.repository.recordRemoteAttemptFailure(claimed.id, error, now);
+      return failed.terminalAt === undefined ? true : this.applyRemoteObservation(failed);
+    }
     if (availability.status !== "ready") {
       this.persistWorkerFailure("remote_adapter_unavailable", availability.reason, {
         workItemId: claimed.workItemId,

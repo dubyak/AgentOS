@@ -2838,7 +2838,7 @@ describe("Worker", () => {
     expect(repo.listReviews(item.id)).toEqual([]);
   });
 
-  it("rebuilds answered context when recovering a stale continued stage", async () => {
+  it("fails closed when a legacy fixture mutates run provenance after binding an input gate", async () => {
     const { repo, database, directory } = createStore();
     const item = enqueue(repo);
     const firstWorker = new Worker(repo, {
@@ -2853,34 +2853,10 @@ describe("Worker", () => {
     await firstWorker.tick();
     useLegacyGeneralWorkflow(database, repo.listRuns(item.id)[0]!.id);
     const gate = repo.listHumanGates(item.id)[0]!;
-    repo.respondToInputGate(gate.id, gate.requestHash, "all projects");
-    const stale = repo.claimInputContinuation({
-      leaseMs: 1,
-      now: new Date("2026-01-01T00:00:00.000Z"),
-    })!;
-    repo.continueRunStageAfterInput(
-      stale.run.id,
-      stale.run.attemptToken,
-      "execute",
-      gate.id,
-      new Date("2026-01-01T00:00:00.000Z"),
-    );
-    const adapter = new RecordingFakeAdapter([
-      { status: "completed", artifacts: [], output: "recovered continuation", exitCode: 0 },
-    ]);
-    const worker = new Worker(repo, {
-      adapters: [adapter],
-      runtimeDirectory: directory,
-      recoverProcess: async () => "not_running",
-    });
-
-    expect(await worker.tick()).toBe(true);
-
-    expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
-    expect(repo.listRuns(item.id)).toHaveLength(1);
-    expect(repo.listRuns(item.id)[0]).toMatchObject({ id: stale.run.id, attemptNumber: 1 });
-    expect(adapter.prompts[0]).toContain("Response: all projects");
-    expect(adapter.prompts[0]).toContain("Continue the interrupted execution stage.");
+    expect(() => repo.respondToInputGate(gate.id, gate.requestHash, "all projects"))
+      .toThrow(/binding no longer matches/i);
+    expect(repo.getWorkItem(item.id)?.state).toBe("needs_input");
+    expect(repo.listHumanGates(item.id)[0]?.status).toBe("pending");
   });
 
   it("recovers a stale claimed Research continuation in the same run with its response", async () => {
