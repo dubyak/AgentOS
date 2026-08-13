@@ -65,6 +65,15 @@ function fixture() {
       suggestedAssumptions: [],
     },
   }, { now: new Date("2026-08-13T12:00:01.000Z"), nextAttemptAt: "2026-08-13T12:01:01.000Z" });
+  repository.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+    status: "needs_input",
+    result: {
+      status: "needs_input",
+      questions: [{ id: "provider-only", prompt: "provider-result-body" }],
+      reason: "provider-result-body",
+      suggestedAssumptions: [],
+    },
+  });
   const paused = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, {
     questions: [{ id: "scope", prompt: "Which scope?" }],
     reason: "Scope is ambiguous",
@@ -84,7 +93,7 @@ function fixture() {
     database.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  return { item, paused, repository, server };
+  return { database, item, paused, repository, server };
 }
 
 const readHeaders = {
@@ -93,8 +102,10 @@ const readHeaders = {
 };
 
 describe("background health API", () => {
-  it("returns stale remote lifecycle and one sanitized active attention summary", async () => {
-    const { item, server } = fixture();
+  it("returns a non-stale human wait and pending attention after outbox delivery", async () => {
+    const { item, repository, server } = fixture();
+    const delivered = repository.claimNotificationDelivery(new Date("2026-08-13T12:00:02.000Z"))!;
+    repository.settleNotificationDelivery(delivered.id, { delivered: true }, new Date("2026-08-13T12:00:03.000Z"));
 
     const response = await server.inject({
       method: "GET",
@@ -105,7 +116,7 @@ describe("background health API", () => {
     expect(response.statusCode).toBe(200);
     expect(response.json().remoteJobs).toEqual([expect.objectContaining({
       status: "waiting_for_human",
-      stale: true,
+      stale: false,
       heartbeatAt: "2026-08-13T12:00:01.000Z",
     })]);
     expect(response.json().notifications).toEqual([expect.objectContaining({
@@ -120,9 +131,23 @@ describe("background health API", () => {
       "profileSnapshot",
       "\"binding\"",
       "bindingHash",
+      "provider-result-body",
     ]) {
       expect(serialized).not.toContain(forbidden);
     }
+  });
+
+  it("still marks a queued or running job stale after a missed heartbeat", async () => {
+    const { database, item, server } = fixture();
+    database.prepare("UPDATE remote_jobs SET status = 'running' WHERE work_item_id = ?").run(item.id);
+
+    const response = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${item.id}`,
+      headers: readHeaders,
+    });
+
+    expect(response.json().remoteJobs[0]).toMatchObject({ status: "running", stale: true });
   });
 
   it("removes only the matching consumed gate notification from the projection", async () => {

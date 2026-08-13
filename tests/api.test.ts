@@ -652,6 +652,8 @@ describe("local API", () => {
       },
     });
     const review = repository.listReviews(item.id)[0]!;
+    const approvalNotification = repository.claimNotificationDelivery(new Date())!;
+    repository.settleNotificationDelivery(approvalNotification.id, { delivered: true }, new Date());
     database.prepare(`
       INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -813,6 +815,10 @@ describe("local API", () => {
       }),
     ]);
     expect(response.json().agentInvocations[1]).not.toHaveProperty("profileSnapshot");
+    expect(response.json().agentInvocations[0]).not.toHaveProperty("result");
+    expect(response.json().agentInvocations[1]).not.toHaveProperty("result");
+    expect(response.body).not.toContain("Planned");
+    expect(response.body).not.toContain("Executed");
     expect(legacyResponse.statusCode).toBe(200);
     expect(legacyResponse.json().agentInvocations).toEqual([]);
   });
@@ -986,6 +992,12 @@ describe("local API", () => {
       gate: expect.objectContaining({ id: paused.gate.id, status: "cancelled" }),
       workItem: expect.objectContaining({ id: item.id, state: "cancelled" }),
     });
+    const detail = await server.inject({
+      method: "GET",
+      url: `/api/work-items/${item.id}`,
+      headers: readHeaders,
+    });
+    expect(detail.json().notifications).toEqual([]);
   });
 
   it("serves only persisted artifacts contained by their private run directory", async () => {

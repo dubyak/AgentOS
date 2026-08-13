@@ -8,6 +8,7 @@ import { z } from "zod";
 import { workStateSchema } from "../core/schema.js";
 import type {
   AgentRepository,
+  AgentInvocationRecord,
   ArtifactRecord,
   HumanGateRecord,
   NotificationRecord,
@@ -114,9 +115,31 @@ function publicHumanGate({ binding: _binding, bindingHash: _bindingHash, ...gate
   return gate;
 }
 
+function publicAgentInvocation(invocation: AgentInvocationRecord) {
+  return {
+    id: invocation.id,
+    workItemId: invocation.workItemId,
+    runId: invocation.runId,
+    stageKey: invocation.stageKey,
+    role: invocation.role,
+    sequence: invocation.sequence,
+    profileId: invocation.profileId,
+    profileVersion: invocation.profileVersion,
+    profileHash: invocation.profileHash,
+    adapter: invocation.adapter,
+    providerFamily: invocation.providerFamily,
+    modelId: invocation.modelId,
+    executionLocation: invocation.executionLocation,
+    status: invocation.status,
+    startedAt: invocation.startedAt,
+    endedAt: invocation.endedAt,
+    resultStatus: invocation.resultStatus,
+  };
+}
+
 function remoteJobHealth(job: RemoteJobRecord, now: number) {
   const heartbeatAt = job.heartbeatAt === undefined ? undefined : Date.parse(job.heartbeatAt);
-  const stale = ["queued", "running", "waiting_for_human"].includes(job.status)
+  const stale = ["queued", "running"].includes(job.status)
     && heartbeatAt !== undefined
     && Number.isFinite(heartbeatAt)
     && now - heartbeatAt > 60_000;
@@ -138,21 +161,6 @@ function remoteJobHealth(job: RemoteJobRecord, now: number) {
   };
 }
 
-function activeNotificationForDetail(
-  notification: NotificationRecord,
-  pendingGateIds: ReadonlySet<string>,
-  pendingReviewIds: ReadonlySet<string>,
-): boolean {
-  const payload = record(notification.payload);
-  if (notification.kind === "input_requested") {
-    return typeof payload?.gate_id === "string" && pendingGateIds.has(payload.gate_id);
-  }
-  if (notification.kind === "approval_requested") {
-    return typeof payload?.review_id === "string" && pendingReviewIds.has(payload.review_id);
-  }
-  return true;
-}
-
 function notificationSummary(notification: NotificationRecord) {
   return {
     id: notification.id,
@@ -163,6 +171,30 @@ function notificationSummary(notification: NotificationRecord) {
     attemptCount: notification.attemptCount,
     createdAt: notification.createdAt,
     updatedAt: notification.updatedAt,
+  };
+}
+
+function pendingGateAttention(gate: HumanGateRecord) {
+  return {
+    id: gate.id,
+    runId: gate.runId,
+    kind: "input_requested",
+    status: "pending",
+    attemptCount: 0,
+    createdAt: gate.requestedAt,
+    updatedAt: gate.requestedAt,
+  };
+}
+
+function pendingReviewAttention(review: ReviewRecord) {
+  return {
+    id: review.id,
+    runId: review.runId,
+    kind: "approval_requested",
+    status: "pending",
+    attemptCount: 0,
+    createdAt: review.requestedAt,
+    updatedAt: review.requestedAt,
   };
 }
 
@@ -390,27 +422,22 @@ export async function registerApiRoutes(
     const artifacts = options.repository.listArtifacts(item.id);
     const persistedHumanGates = options.repository.listHumanGates(item.id);
     const humanGates = persistedHumanGates.map(publicHumanGate);
-    const pendingGateIds = new Set(
-      persistedHumanGates.filter(({ status }) => status === "pending").map(({ id }) => id),
-    );
-    const pendingReviewIds = new Set(
-      persistedReviews.filter(({ status }) => status === "pending").map(({ id }) => id),
-    );
+    const notifications = [
+      ...persistedHumanGates.filter(({ status }) => status === "pending").map(pendingGateAttention),
+      ...persistedReviews.filter(({ status }) => status === "pending").map(pendingReviewAttention),
+      ...options.repository.listActiveNotifications()
+        .filter(({ workItemId, kind }) => workItemId === item.id && kind.startsWith("job_"))
+        .map(notificationSummary),
+    ].sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
     return {
       ...item,
       runs,
       reviews,
       artifacts,
-      agentInvocations: options.repository.listAgentInvocations(item.id).map(({
-        profileSnapshot: _profileSnapshot,
-        ...invocation
-      }) => invocation),
+      agentInvocations: options.repository.listAgentInvocations(item.id).map(publicAgentInvocation),
       humanGates,
       remoteJobs: options.repository.listRemoteJobs(item.id).map((job) => remoteJobHealth(job, options.now())),
-      notifications: options.repository.listActiveNotifications()
-        .filter(({ workItemId }) => workItemId === item.id)
-        .filter((notification) => activeNotificationForDetail(notification, pendingGateIds, pendingReviewIds))
-        .map(notificationSummary),
+      notifications,
       planning: planningDetail(item, runs, persistedReviews, artifacts),
     };
   });
