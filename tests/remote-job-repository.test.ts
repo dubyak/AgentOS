@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../src/db/database.js";
+import { migrate } from "../src/db/migrations.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
 
@@ -119,6 +121,53 @@ describe("remote job repository", () => {
     expect(reconciled[0]).toMatchObject({ retryCount: 1, nextAttemptAt: "2026-08-13T12:01:08.000Z" });
   });
 
+  it("preserves claim leases, reconciles only due work, and retries expired initial dispatches at 1s, 2s, and 4s", () => {
+    const { repository, invocation } = createRemoteFixture();
+    const input = {
+      invocationId: invocation.id,
+      idempotencyKey: "dispatch-lease",
+      request: { idempotencyKey: "dispatch-lease", prompt: "Run", cwd: "/workspace", homeDirectory: "/home/fixture" },
+    };
+    const job = repository.createOrGetRemoteJob(input, new Date("2026-08-13T12:00:00.000Z"));
+    const firstClaim = repository.claimDueRemoteJob(new Date("2026-08-13T12:00:00.000Z"), 10_000)!;
+    expect(firstClaim).toMatchObject({
+      nextAttemptAt: "2026-08-13T12:00:00.000Z",
+      leaseExpiresAt: "2026-08-13T12:00:10.000Z",
+    });
+    expect(repository.reconcileRemoteJobs(new Date("2026-08-13T12:00:09.000Z"))).toEqual([]);
+
+    const firstRetry = repository.reconcileRemoteJobs(new Date("2026-08-13T12:00:11.000Z"));
+    expect(firstRetry[0]).toMatchObject({ retryCount: 1, nextAttemptAt: "2026-08-13T12:00:12.000Z", leaseExpiresAt: undefined });
+    expect(repository.claimDueRemoteJob(new Date("2026-08-13T12:00:11.000Z"))).toBeUndefined();
+    expect(repository.claimDueRemoteJob(new Date("2026-08-13T12:00:12.000Z"), 10_000)?.id).toBe(job.id);
+    const secondRetry = repository.reconcileRemoteJobs(new Date("2026-08-13T12:00:23.000Z"));
+    expect(secondRetry[0]).toMatchObject({ retryCount: 2, nextAttemptAt: "2026-08-13T12:00:25.000Z" });
+    repository.claimDueRemoteJob(new Date("2026-08-13T12:00:25.000Z"), 10_000);
+    const thirdRetry = repository.reconcileRemoteJobs(new Date("2026-08-13T12:00:36.000Z"));
+    expect(thirdRetry[0]).toMatchObject({ retryCount: 3, nextAttemptAt: "2026-08-13T12:00:40.000Z" });
+    repository.claimDueRemoteJob(new Date("2026-08-13T12:00:40.000Z"), 10_000);
+    expect(repository.reconcileRemoteJobs(new Date("2026-08-13T12:00:51.000Z"))[0]).toMatchObject({
+      status: "failed",
+      retryCount: 3,
+      failureReason: "Remote dispatch retry limit exhausted",
+    });
+  });
+
+  it("does not reconcile stale remote work before its next attempt is due", () => {
+    const { repository, invocation } = createRemoteFixture();
+    const job = repository.createOrGetRemoteJob({
+      invocationId: invocation.id,
+      idempotencyKey: "dispatch-not-due",
+      request: { idempotencyKey: "dispatch-not-due", prompt: "Run", cwd: "/workspace", homeDirectory: "/home/fixture" },
+    });
+    repository.markRemoteDispatch(job.id, {
+      remoteJobId: "provider-not-due", cursor: 0, status: "running",
+    }, { now: new Date("2026-08-13T12:00:00.000Z"), nextAttemptAt: "2026-08-13T12:10:00.000Z" });
+
+    expect(repository.reconcileRemoteJobs(new Date("2026-08-13T12:02:00.000Z"))).toEqual([]);
+    expect(repository.reconcileRemoteJobs(new Date("2026-08-13T12:10:00.000Z"))[0]).toMatchObject({ retryCount: 1 });
+  });
+
   it("settles a terminal job once and enqueues one redacted completion notification", () => {
     const { database, repository, invocation } = createRemoteFixture(["secret-value"]);
     const job = repository.createOrGetRemoteJob({
@@ -146,6 +195,146 @@ describe("remote job repository", () => {
       result: { status: "completed", output: "again", artifacts: [] },
     })).toThrow(/terminal|transition|observation/i);
     expect(repository.listActiveNotifications()).toHaveLength(1);
+  });
+
+  it("hash-binds terminal results and cross-checks them against their terminal observation", () => {
+    const { database, repository, invocation } = createRemoteFixture();
+    const input = {
+      invocationId: invocation.id,
+      idempotencyKey: "dispatch-result-hash",
+      request: { idempotencyKey: "dispatch-result-hash", prompt: "Run", cwd: "/workspace", homeDirectory: "/home/fixture" },
+    };
+    const job = repository.createOrGetRemoteJob(input);
+    repository.markRemoteDispatch(job.id, {
+      remoteJobId: "provider-result-hash", cursor: 0, status: "running",
+    });
+    repository.recordRemoteObservation(job.id, {
+      remoteJobId: "provider-result-hash",
+      cursor: 1,
+      status: "completed",
+      result: { status: "completed", output: "bound", artifacts: [] },
+    });
+    const row = database.prepare("SELECT result_json, result_hash FROM remote_jobs WHERE id = ?").get(job.id)!;
+    expect(row.result_hash).toBe(`sha256:${createHash("sha256").update(String(row.result_json)).digest("hex")}`);
+    expect(() => database.prepare("UPDATE remote_jobs SET result_json = ? WHERE id = ?").run(
+      JSON.stringify({ status: "completed", output: "tampered", artifacts: [] }),
+      job.id,
+    )).toThrow(/immutable/i);
+
+    const tamperedObservation = {
+      remoteJobId: "provider-result-hash",
+      cursor: 1,
+      status: "completed",
+      result: { status: "completed", output: "different", artifacts: [] },
+    };
+    const tamperedJson = JSON.stringify(tamperedObservation);
+    database.prepare(`
+      UPDATE remote_job_observations SET observation_json = ?, observation_hash = ?
+      WHERE remote_job_id = ? AND observation_cursor = 1
+    `).run(
+      tamperedJson,
+      `sha256:${createHash("sha256").update(tamperedJson).digest("hex")}`,
+      job.id,
+    );
+    expect(() => repository.createOrGetRemoteJob(input)).toThrow(/terminal observation|result/i);
+  });
+
+  it("keeps duplicate cancellation requests as exact no-ops", () => {
+    const { database, repository, invocation } = createRemoteFixture();
+    const job = repository.createOrGetRemoteJob({
+      invocationId: invocation.id,
+      idempotencyKey: "dispatch-cancel-noop",
+      request: { idempotencyKey: "dispatch-cancel-noop", prompt: "Run", cwd: "/workspace", homeDirectory: "/home/fixture" },
+    });
+    const first = repository.requestRemoteCancellation(job.id, new Date("2026-08-13T12:00:00.000Z"));
+    const persistedFirst = database.prepare("SELECT * FROM remote_jobs WHERE id = ?").get(job.id);
+    const duplicate = repository.requestRemoteCancellation(job.id, new Date("2026-08-13T12:05:00.000Z"));
+    const persistedDuplicate = database.prepare("SELECT * FROM remote_jobs WHERE id = ?").get(job.id);
+
+    expect(duplicate).toEqual(first);
+    expect(persistedDuplicate).toEqual(persistedFirst);
+  });
+
+  it("accepts monotonic queued observations that do not change status", () => {
+    const { repository, invocation } = createRemoteFixture();
+    const job = repository.createOrGetRemoteJob({
+      invocationId: invocation.id,
+      idempotencyKey: "dispatch-queued-twice",
+      request: { idempotencyKey: "dispatch-queued-twice", prompt: "Run", cwd: "/workspace", homeDirectory: "/home/fixture" },
+    });
+    repository.markRemoteDispatch(job.id, {
+      remoteJobId: "provider-queued-twice", cursor: 0, status: "queued",
+    });
+
+    expect(repository.recordRemoteObservation(job.id, {
+      remoteJobId: "provider-queued-twice", cursor: 1, status: "queued",
+    })).toMatchObject({ status: "queued", observationCursor: 1 });
+  });
+
+  it("upgrades populated migration-12 remote results and notifications without data loss", () => {
+    const { database, repository, invocation, item } = createRemoteFixture();
+    const job = repository.createOrGetRemoteJob({
+      invocationId: invocation.id,
+      idempotencyKey: "dispatch-v12-upgrade",
+      request: { idempotencyKey: "dispatch-v12-upgrade", prompt: "Run", cwd: "/workspace", homeDirectory: "/home/fixture" },
+    });
+    repository.markRemoteDispatch(job.id, {
+      remoteJobId: "provider-v12-upgrade", cursor: 0, status: "running",
+    });
+    repository.recordRemoteObservation(job.id, {
+      remoteJobId: "provider-v12-upgrade",
+      cursor: 1,
+      status: "completed",
+      result: { status: "completed", output: "preserved", artifacts: [] },
+    });
+    const notification = repository.enqueueNotification({
+      kind: "approval_requested",
+      workItemId: item.id,
+      runId: job.runId,
+      dedupeKey: "v12-notification",
+      payload: { preserved: true },
+    });
+
+    database.exec("PRAGMA foreign_keys=OFF");
+    database.exec(`
+      DROP TRIGGER remote_jobs_terminal_result_immutable;
+      DROP TRIGGER remote_jobs_terminal_result_pair;
+      ALTER TABLE remote_jobs DROP COLUMN result_hash;
+      ALTER TABLE remote_jobs DROP COLUMN lease_expires_at;
+      DROP INDEX notification_outbox_due;
+      ALTER TABLE notification_outbox RENAME TO notification_outbox_v13;
+      CREATE TABLE notification_outbox (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
+        remote_job_id TEXT REFERENCES remote_jobs(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        payload_json TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT NOT NULL,
+        lease_expires_at TEXT,
+        last_error TEXT,
+        settled_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO notification_outbox SELECT * FROM notification_outbox_v13;
+      DROP TABLE notification_outbox_v13;
+      CREATE INDEX notification_outbox_due ON notification_outbox(next_attempt_at, created_at, id);
+      DELETE FROM schema_migrations WHERE version = 13;
+    `);
+    database.exec("PRAGMA foreign_keys=ON");
+
+    migrate(database);
+
+    const upgraded = database.prepare("SELECT result_json, result_hash FROM remote_jobs WHERE id = ?").get(job.id)!;
+    expect(upgraded.result_hash).toBe(`sha256:${createHash("sha256").update(String(upgraded.result_json)).digest("hex")}`);
+    expect(database.prepare("SELECT id FROM notification_outbox WHERE id = ?").get(notification.id)).toEqual({ id: notification.id });
+    expect(database.prepare("SELECT version FROM schema_migrations WHERE version = 13").get()).toEqual({ version: 13 });
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
   it("uses 1s, 2s, and 4s backoff before failing a stale job and notifying once", () => {

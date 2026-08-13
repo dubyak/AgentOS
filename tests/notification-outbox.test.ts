@@ -69,4 +69,27 @@ describe("notification outbox", () => {
     expect(repository.pruneNotifications(new Date("2026-08-01T00:00:02.000Z"))).toBe(1);
     expect(repository.listActiveNotifications()).toHaveLength(1);
   });
+
+  it("preserves pending and recent notifications when their parent work is deleted", () => {
+    const { database, repository, item } = fixture();
+    const pending = repository.enqueueNotification({
+      kind: "job_failed", workItemId: item.id, dedupeKey: "parent-pending", payload: { work_item_id: item.id },
+    }, new Date("2026-08-01T00:00:00.000Z"));
+    const recent = repository.enqueueNotification({
+      kind: "job_completed", workItemId: item.id, dedupeKey: "parent-recent", payload: { work_item_id: item.id },
+    }, new Date("2026-08-01T00:00:01.000Z"));
+    repository.claimNotificationDelivery(new Date("2026-08-01T00:00:00.000Z"));
+    repository.claimNotificationDelivery(new Date("2026-08-01T00:00:01.000Z"));
+    repository.settleNotificationDelivery(recent.id, { delivered: true }, new Date("2026-08-01T00:00:02.000Z"));
+
+    database.prepare("DELETE FROM work_items WHERE id = ?").run(item.id);
+
+    expect(database.prepare("SELECT id FROM notification_outbox ORDER BY created_at").all()).toEqual([
+      { id: pending.id }, { id: recent.id },
+    ]);
+    expect(repository.listActiveNotifications()).toEqual([
+      expect.objectContaining({ id: pending.id, workItemId: undefined }),
+    ]);
+    expect(repository.pruneNotifications(new Date("2026-08-15T00:00:00.000Z"))).toBe(0);
+  });
 });

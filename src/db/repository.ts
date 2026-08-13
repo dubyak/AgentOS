@@ -673,9 +673,11 @@ export interface RemoteJobRecord {
   requestHash: string;
   observationCursor?: number;
   result?: AgentResult;
+  resultHash?: string;
   failureReason?: string;
   retryCount: number;
   nextAttemptAt: string;
+  leaseExpiresAt?: string;
   dispatchedAt?: string;
   heartbeatAt?: string;
   cancellationRequestedAt?: string;
@@ -699,7 +701,7 @@ export type NotificationKind =
 
 export interface NotificationRecord {
   id: string;
-  workItemId: string;
+  workItemId?: string;
   runId?: string;
   remoteJobId?: string;
   kind: NotificationKind;
@@ -1032,6 +1034,14 @@ function mapRemoteJob(row: Row): RemoteJobRecord {
     throw new Error("Remote request hash mismatch");
   }
   const resultJson = optionalString(row, "result_json");
+  const resultHash = optionalString(row, "result_hash");
+  if (
+    (resultJson === undefined) !== (resultHash === undefined)
+    || (resultJson !== undefined
+      && `sha256:${createHash("sha256").update(resultJson).digest("hex")}` !== resultHash)
+  ) {
+    throw new Error("Remote terminal result hash mismatch");
+  }
   return {
     id: value(row, "id"),
     workItemId: value(row, "work_item_id"),
@@ -1044,9 +1054,11 @@ function mapRemoteJob(row: Row): RemoteJobRecord {
     requestHash,
     observationCursor: optionalNumber(row, "observation_cursor"),
     result: resultJson === undefined ? undefined : parseAgentResult(JSON.parse(resultJson)),
+    resultHash,
     failureReason: optionalString(row, "failure_reason"),
     retryCount: numberValue(row, "retry_count"),
     nextAttemptAt: value(row, "next_attempt_at"),
+    leaseExpiresAt: optionalString(row, "lease_expires_at"),
     dispatchedAt: optionalString(row, "dispatched_at"),
     heartbeatAt: optionalString(row, "heartbeat_at"),
     cancellationRequestedAt: optionalString(row, "cancellation_requested_at"),
@@ -1064,7 +1076,7 @@ function mapNotification(row: Row): NotificationRecord {
   }
   return {
     id: value(row, "id"),
-    workItemId: value(row, "work_item_id"),
+    workItemId: optionalString(row, "work_item_id"),
     runId: optionalString(row, "run_id"),
     remoteJobId: optionalString(row, "remote_job_id"),
     kind: value(row, "kind") as NotificationKind,
@@ -3321,7 +3333,7 @@ export class AgentRepository {
   ): HumanGateRecord {
     return transaction(this.database, () => {
       const gate = this.requirePendingInputGate(id, expectedRequestHash);
-      if (expectedBinding !== undefined) this.assertBinding(gate.binding!, gate.bindingHash!, expectedBinding);
+      this.assertGateConsumptionBinding(gate, expectedBinding);
       const item = this.requireWorkItem(gate.workItemId);
       const run = this.requireRun(gate.runId);
       if (item.state !== "needs_input" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
@@ -3362,9 +3374,11 @@ export class AgentRepository {
     id: string,
     expectedRequestHash: string,
     decidedBy?: string,
+    expectedBinding?: ExecutionBinding,
   ): HumanGateRecord {
     return transaction(this.database, () => {
       const gate = this.requirePendingInputGate(id, expectedRequestHash);
+      this.assertGateConsumptionBinding(gate, expectedBinding);
       const item = this.requireWorkItem(gate.workItemId);
       const run = this.requireRun(gate.runId);
       if (item.state !== "needs_input" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
@@ -3822,11 +3836,13 @@ export class AgentRepository {
     id: string,
     expectedPayloadHash: string,
     decidedBy?: string,
+    expectedBinding?: ExecutionBinding,
   ): ReviewRecord {
     return transaction(this.database, () => {
       const row = this.database.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
       if (!row) throw new Error(`Review not found: ${id}`);
       const review = mapReview(row);
+      this.assertReviewConsumptionBinding(review, expectedBinding);
       if (review.status !== "pending") throw new Error("Review is no longer pending");
       if (review.action !== "agent.plan") throw new Error("Review is not a plan review");
       if (review.runId === undefined) throw new Error("Plan review is not bound to a run");
@@ -3937,12 +3953,14 @@ export class AgentRepository {
     expectedPayloadHash: string,
     notes: string,
     decidedBy?: string,
+    expectedBinding?: ExecutionBinding,
   ): ReviewRecord {
     if (notes.trim().length === 0) throw new Error("Plan revision notes are required");
     return transaction(this.database, () => {
       const row = this.database.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
       if (!row) throw new Error(`Review not found: ${id}`);
       const review = mapReview(row);
+      this.assertReviewConsumptionBinding(review, expectedBinding);
       if (review.status !== "pending") throw new Error("Review is no longer pending");
       if (review.action !== "agent.plan") throw new Error("Review is not a plan review");
       if (review.runId === undefined) throw new Error("Plan review is not bound to a run");
@@ -4104,11 +4122,13 @@ export class AgentRepository {
     id: string,
     expectedPayloadHash: string,
     decidedBy?: string,
+    expectedBinding?: ExecutionBinding,
   ): ReviewRecord {
     return transaction(this.database, () => {
       const row = this.database.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
       if (!row) throw new Error(`Review not found: ${id}`);
       const review = mapReview(row);
+      this.assertReviewConsumptionBinding(review, expectedBinding);
       if (review.status !== "pending") throw new Error("Review is no longer pending");
       if (review.runId === undefined) throw new Error("Review is not bound to a run");
       if (review.action !== "agent.plan" && review.action !== "agent.output") {
@@ -4198,7 +4218,7 @@ export class AgentRepository {
   ): ReviewRecord {
     return transaction(this.database, () => {
       const review = this.requireReview(id);
-      if (expectedBinding !== undefined) this.assertBinding(review.binding!, review.bindingHash!, expectedBinding);
+      this.assertReviewConsumptionBinding(review, expectedBinding);
       if (review.status !== "pending") throw new Error("Review is no longer pending");
       if (review.action === "agent.plan") {
         throw new Error("Plan reviews require a specialized decision");
@@ -4366,8 +4386,9 @@ export class AgentRepository {
     expectedPayloadHash: string,
     decidedBy?: string,
     decisionNote?: string,
+    expectedBinding?: ExecutionBinding,
   ): ReviewRecord {
-    return this.resolveReview(id, "approved", expectedPayloadHash, decidedBy, decisionNote);
+    return this.resolveReview(id, "approved", expectedPayloadHash, decidedBy, decisionNote, expectedBinding);
   }
 
   rejectReview(
@@ -4375,8 +4396,9 @@ export class AgentRepository {
     expectedPayloadHash: string,
     decidedBy?: string,
     decisionNote?: string,
+    expectedBinding?: ExecutionBinding,
   ): ReviewRecord {
-    return this.resolveReview(id, "rejected", expectedPayloadHash, decidedBy, decisionNote);
+    return this.resolveReview(id, "rejected", expectedPayloadHash, decidedBy, decisionNote, expectedBinding);
   }
 
   createOrGetRemoteJob(input: CreateRemoteJobInput, now = new Date()): RemoteJobRecord {
@@ -4405,7 +4427,7 @@ export class AgentRepository {
         if (job.invocationId !== invocation.id || job.idempotencyKey !== idempotencyKey || job.requestHash !== requestHash) {
           throw new Error("Remote job idempotency collision");
         }
-        return job;
+        return this.requireRemoteJob(job.id);
       }
       const timestamp = now.toISOString();
       const id = randomUUID();
@@ -4465,7 +4487,7 @@ export class AgentRepository {
       }
       const allowed: Record<PersistedRemoteJobStatus, readonly RemoteJobStatus[]> = {
         pending_dispatch: ["queued", "running", "waiting_for_human", "completed", "failed", "cancelled"],
-        queued: ["running", "waiting_for_human", "completed", "failed", "cancelled"],
+        queued: ["queued", "running", "waiting_for_human", "completed", "failed", "cancelled"],
         running: ["running", "waiting_for_human", "completed", "failed", "cancelled"],
         waiting_for_human: ["running", "waiting_for_human", "completed", "failed", "cancelled"],
         completed: [], failed: [], cancelled: [],
@@ -4480,6 +4502,7 @@ export class AgentRepository {
         || observation.status === "failed"
         || observation.status === "cancelled";
       const resultJson = observation.result === undefined ? null : JSON.stringify(observation.result);
+      const resultHash = resultJson === null ? null : this.hashPayload(resultJson);
       const failureReason = observation.status === "failed" && observation.result?.status === "failed"
         ? String(this.redact(observation.result.error))
         : null;
@@ -4491,15 +4514,16 @@ export class AgentRepository {
       `).run(id, observation.cursor, observation.remoteJobId, observation.status, observationJson, observationHash, timestamp);
       const updated = this.database.prepare(`
         UPDATE remote_jobs
-        SET provider_job_id = ?, status = ?, observation_cursor = ?, result_json = ?,
+        SET provider_job_id = ?, status = ?, observation_cursor = ?, result_json = ?, result_hash = ?,
             failure_reason = ?, next_attempt_at = ?, dispatched_at = COALESCE(dispatched_at, ?),
-            heartbeat_at = ?, terminal_at = ?, updated_at = ?
+            heartbeat_at = ?, lease_expires_at = NULL, terminal_at = ?, updated_at = ?
         WHERE id = ? AND observation_cursor IS ? AND status = ?
       `).run(
         observation.remoteJobId,
         observation.status,
         observation.cursor,
         resultJson,
+        resultHash,
         failureReason,
         terminal ? timestamp : options.nextAttemptAt ?? timestamp,
         timestamp,
@@ -4538,15 +4562,16 @@ export class AgentRepository {
         SELECT * FROM remote_jobs
         WHERE status IN ('pending_dispatch','queued','running','waiting_for_human')
           AND next_attempt_at <= ?
+          AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
         ORDER BY next_attempt_at, created_at, id LIMIT 1
-      `).get(timestamp);
+      `).get(timestamp, timestamp);
       if (!row) return undefined;
       const job = mapRemoteJob(row);
       const leasedUntil = new Date(now.getTime() + leaseMs).toISOString();
       const updated = this.database.prepare(`
-        UPDATE remote_jobs SET next_attempt_at = ?, updated_at = ?
-        WHERE id = ? AND next_attempt_at = ? AND status = ?
-      `).run(leasedUntil, timestamp, job.id, job.nextAttemptAt, job.status);
+        UPDATE remote_jobs SET lease_expires_at = ?, updated_at = ?
+        WHERE id = ? AND next_attempt_at = ? AND status = ? AND lease_expires_at IS ?
+      `).run(leasedUntil, timestamp, job.id, job.nextAttemptAt, job.status, job.leaseExpiresAt ?? null);
       return updated.changes === 1 ? this.requireRemoteJob(job.id) : undefined;
     });
   }
@@ -4560,7 +4585,8 @@ export class AgentRepository {
       if (job.terminalAt !== undefined) throw new Error("Remote job is terminal");
       const timestamp = (options.now ?? new Date()).toISOString();
       this.database.prepare(`
-        UPDATE remote_jobs SET heartbeat_at = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?
+        UPDATE remote_jobs SET heartbeat_at = ?, next_attempt_at = ?, lease_expires_at = NULL,
+          updated_at = ? WHERE id = ?
       `).run(timestamp, options.nextAttemptAt ?? timestamp, timestamp, id);
       return this.requireRemoteJob(id);
     });
@@ -4570,6 +4596,7 @@ export class AgentRepository {
     return transaction(this.database, () => {
       const job = this.requireRemoteJob(id);
       if (job.terminalAt !== undefined) return job;
+      if (job.cancellationRequestedAt !== undefined) return job;
       const timestamp = now.toISOString();
       this.database.prepare(`
         UPDATE remote_jobs
@@ -4586,19 +4613,27 @@ export class AgentRepository {
       const staleBefore = new Date(now.getTime() - 60_000).toISOString();
       const rows = this.database.prepare(`
         SELECT * FROM remote_jobs
-        WHERE status IN ('queued','running','waiting_for_human')
-          AND heartbeat_at IS NOT NULL AND heartbeat_at < ?
+        WHERE next_attempt_at <= ? AND (
+          (status = 'pending_dispatch' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+          OR (
+            status IN ('queued','running','waiting_for_human')
+            AND heartbeat_at IS NOT NULL AND heartbeat_at < ?
+            AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+          )
+        )
         ORDER BY heartbeat_at, id
-      `).all(staleBefore);
+      `).all(timestamp, timestamp, staleBefore, timestamp);
       const reconciled: RemoteJobRecord[] = [];
       for (const row of rows) {
         const job = mapRemoteJob(row);
         if (job.retryCount === 3) {
-          const failureReason = "Remote heartbeat retry limit exhausted";
+          const failureReason = job.status === "pending_dispatch"
+            ? "Remote dispatch retry limit exhausted"
+            : "Remote heartbeat retry limit exhausted";
           this.database.prepare(`
             UPDATE remote_jobs
-            SET status = 'failed', retry_count = ?, next_attempt_at = ?, failure_reason = ?,
-                terminal_at = ?, updated_at = ? WHERE id = ?
+            SET status = 'failed', retry_count = ?, next_attempt_at = ?, lease_expires_at = NULL,
+                failure_reason = ?, terminal_at = ?, updated_at = ? WHERE id = ?
           `).run(job.retryCount, timestamp, failureReason, timestamp, timestamp, job.id);
           this.insertNotification({
             kind: "job_failed",
@@ -4613,7 +4648,8 @@ export class AgentRepository {
           const nextAttemptAt = new Date(now.getTime() + (2 ** (retryCount - 1)) * 1_000).toISOString();
           this.database.prepare(`
             UPDATE remote_jobs
-            SET retry_count = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?
+            SET retry_count = ?, next_attempt_at = ?, lease_expires_at = NULL,
+              updated_at = ? WHERE id = ?
           `).run(retryCount, nextAttemptAt, timestamp, job.id);
         }
         reconciled.push(this.requireRemoteJob(job.id));
@@ -5399,10 +5435,111 @@ export class AgentRepository {
     }
   }
 
+  private assertConsumptionBinding(
+    stored: ExecutionBinding,
+    storedHash: string,
+    expected?: ExecutionBinding,
+  ): void {
+    if (this.hashPayload(JSON.stringify(stored)) !== storedHash) {
+      throw new Error("Execution binding hash mismatch");
+    }
+    let remote = false;
+    if (stored.runId !== null) {
+      const run = this.requireRun(stored.runId);
+      if (
+        run.workItemId !== stored.workItemId
+        || (run.workflowId ?? null) !== stored.workflowId
+        || (run.workflowVersion ?? null) !== stored.workflowVersion
+        || (run.policySnapshotHash ?? null) !== stored.policySnapshotHash
+      ) {
+        throw new Error("Execution binding no longer matches its run");
+      }
+      if (stored.invocationProfileHash !== null) {
+        const invocation = this.database.prepare(`
+          SELECT execution_location FROM agent_invocations
+          WHERE run_id = ? AND profile_hash = ?
+          ORDER BY sequence DESC, started_at DESC LIMIT 1
+        `).get(stored.runId, stored.invocationProfileHash);
+        if (!invocation) throw new Error("Execution binding invocation is missing");
+      }
+      remote = this.database.prepare(`
+        SELECT 1 AS present FROM agent_invocations
+        WHERE run_id = ? AND execution_location = 'remote' LIMIT 1
+      `).get(stored.runId) !== undefined;
+    } else if (this.requireWorkItem(stored.workItemId).id !== stored.workItemId) {
+      throw new Error("Execution binding work item mismatch");
+    }
+    if (expected === undefined) {
+      if (remote) throw new Error("Remote execution binding is required");
+      return;
+    }
+    this.assertBinding(stored, storedHash, expected);
+  }
+
+  private assertGateConsumptionBinding(
+    gate: HumanGateRecord,
+    expected?: ExecutionBinding,
+  ): void {
+    const binding = gate.binding!;
+    if (
+      binding.workItemId !== gate.workItemId
+      || binding.runId !== gate.runId
+      || binding.stageKey !== (gate.stageKey ?? null)
+      || binding.requestHash !== gate.requestHash
+      || binding.payloadHash !== null
+    ) {
+      throw new Error("Input gate execution binding mismatch");
+    }
+    this.assertConsumptionBinding(binding, gate.bindingHash!, expected);
+  }
+
+  private assertReviewConsumptionBinding(
+    review: ReviewRecord,
+    expected?: ExecutionBinding,
+  ): void {
+    const binding = review.binding!;
+    const stageKey = review.action === "agent.plan"
+      ? "plan_review"
+      : review.action === "agent.output"
+        ? "review"
+        : null;
+    if (
+      binding.workItemId !== review.workItemId
+      || binding.runId !== (review.runId ?? null)
+      || binding.stageKey !== stageKey
+      || binding.requestHash !== null
+      || binding.payloadHash !== review.payloadHash
+    ) {
+      throw new Error("Review execution binding mismatch");
+    }
+    this.assertConsumptionBinding(binding, review.bindingHash!, expected);
+  }
+
   private requireRemoteJob(id: string): RemoteJobRecord {
     const row = this.database.prepare("SELECT * FROM remote_jobs WHERE id = ?").get(id);
     if (!row) throw new Error(`Remote job not found: ${id}`);
-    return mapRemoteJob(row);
+    const job = mapRemoteJob(row);
+    if (job.terminalAt !== undefined && job.result !== undefined) {
+      const observationRow = this.database.prepare(`
+        SELECT * FROM remote_job_observations
+        WHERE remote_job_id = ? AND observation_cursor = ?
+      `).get(job.id, job.observationCursor ?? -1);
+      if (!observationRow) throw new Error("Remote terminal observation is missing");
+      const observationJson = value(observationRow, "observation_json");
+      if (this.hashPayload(observationJson) !== value(observationRow, "observation_hash")) {
+        throw new Error("Remote terminal observation hash mismatch");
+      }
+      const observation = parseRemoteExecutionObservation(JSON.parse(observationJson));
+      if (
+        observation.remoteJobId !== job.providerJobId
+        || observation.cursor !== job.observationCursor
+        || observation.status !== job.status
+        || JSON.stringify(observation.result) !== JSON.stringify(job.result)
+      ) {
+        throw new Error("Remote terminal observation result mismatch");
+      }
+    }
+    return job;
   }
 
   private requireNotification(id: string): NotificationRecord {

@@ -56,6 +56,15 @@ const resolvedFakeProfile = defaultProfileRegistry.resolve({
   requestedEngine: "fake",
 }, { fake: { status: "ready" } });
 
+function resolvedRemoteProfile(role: string, requiredCapabilities: string[]) {
+  return defaultProfileRegistry.resolve({
+    role,
+    requiredCapabilities: [...requiredCapabilities, "background"],
+    classification: "internal",
+    requestedEngine: "cursor_cloud_fixture",
+  }, { cursor_cloud_fixture: { status: "ready" } });
+}
+
 function invocationInput(workItemId: string, stageKey = "execute") {
   return {
     workItemId,
@@ -358,6 +367,7 @@ describe("AgentRepository", () => {
       { version: 10 },
       { version: 11 },
       { version: 12 },
+      { version: 13 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -441,7 +451,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 12 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 13 }, (_, index) => ({ version: index + 1 })));
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
     expect(repository.getArtifact(artifact.id)).toEqual(artifact);
@@ -545,7 +555,7 @@ describe("AgentRepository", () => {
     });
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 12 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 13 }, (_, index) => ({ version: index + 1 })));
     const repository = new AgentRepository(database);
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
@@ -876,6 +886,7 @@ describe("AgentRepository", () => {
       { version: 10 },
       { version: 11 },
       { version: 12 },
+      { version: 13 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -946,7 +957,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 12 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 13 }, (_, index) => ({ version: index + 1 })));
     expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
       expect.objectContaining({
         id: "legacy-v7-invocation",
@@ -1050,6 +1061,7 @@ describe("AgentRepository", () => {
       { version: 10 },
       { version: 11 },
       { version: 12 },
+      { version: 13 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -1159,6 +1171,7 @@ describe("AgentRepository", () => {
       { version: 10 },
       { version: 11 },
       { version: 12 },
+      { version: 13 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);
@@ -4801,6 +4814,120 @@ describe("AgentRepository", () => {
       "user",
       paused.gate.binding!,
     ).status).toBe("responded");
+  });
+
+  it("requires the exact binding when consuming a remotely bound input gate", () => {
+    const repository = createRepository();
+    const { item, claim } = claimExecutingGeneralRun(repository, "remote-bound-input-gate");
+    repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+      workItemId: item.id,
+      stageKey: "execute",
+      role: "executor",
+      resolvedProfile: resolvedRemoteProfile("executor", ["execution"]),
+    });
+    const paused = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, inputGateRequest);
+    if (paused.kind !== "waiting") throw new Error("Expected input gate");
+
+    expect(() => repository.respondToInputGate(
+      paused.gate.id, paused.gate.requestHash, "answer", "user",
+    )).toThrow(/remote.*binding|binding.*required/i);
+    expect(() => repository.respondToInputGate(
+      paused.gate.id,
+      paused.gate.requestHash,
+      "answer",
+      "user",
+      { ...paused.gate.binding!, invocationProfileHash: "0".repeat(64) },
+    )).toThrow(/binding/i);
+    expect(repository.respondToInputGate(
+      paused.gate.id, paused.gate.requestHash, "answer", "user", paused.gate.binding!,
+    ).status).toBe("responded");
+  });
+
+  it("requires the exact binding for remote plan approval and revision", () => {
+    for (const decision of ["approve", "revise"] as const) {
+      const repository = createRepository();
+      const { item, claim } = claimPlanningRun(repository, `remote-plan-${decision}`);
+      const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+        workItemId: item.id,
+        stageKey: "plan",
+        role: "planner",
+        resolvedProfile: resolvedRemoteProfile("planner", ["planning"]),
+      });
+      repository.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+        status: "completed",
+        result: { status: "completed", output: "# Plan", artifacts: [] },
+      });
+      const recorded = recordPlanArtifact(repository, claim.run.id, claim.run.attemptToken, 1);
+      const review = repository.pauseRunForPlanReview(
+        claim.run.id,
+        claim.run.attemptToken,
+        { artifactId: recorded.artifact.id, artifactHash: recorded.artifactHash },
+      ).review;
+
+      if (decision === "approve") {
+        expect(() => repository.approvePlanReview(review.id, review.payloadHash, "user"))
+          .toThrow(/remote.*binding|binding.*required/i);
+        expect(() => repository.approvePlanReview(
+          review.id,
+          review.payloadHash,
+          "user",
+          { ...review.binding!, runId: "wrong-run" },
+        )).toThrow(/binding/i);
+        expect(repository.approvePlanReview(
+          review.id, review.payloadHash, "user", review.binding!,
+        ).status).toBe("approved");
+      } else {
+        expect(() => repository.requestPlanRevision(
+          review.id, review.payloadHash, "Revise", "user",
+        )).toThrow(/remote.*binding|binding.*required/i);
+        expect(() => repository.requestPlanRevision(
+          review.id,
+          review.payloadHash,
+          "Revise",
+          "user",
+          { ...review.binding!, runId: "wrong-run" },
+        )).toThrow(/binding/i);
+        expect(repository.requestPlanRevision(
+          review.id, review.payloadHash, "Revise", "user", review.binding!,
+        ).status).toBe("rejected");
+      }
+    }
+  });
+
+  it("requires the exact binding for remote output and protected-action decisions", () => {
+    for (const action of ["agent.output", "jira.create_issue"] as const) {
+      const repository = createRepository();
+      const { item, claim } = claimExecutingGeneralRun(repository, `remote-review-${action}`);
+      const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+        workItemId: item.id,
+        stageKey: "execute",
+        role: "executor",
+        resolvedProfile: resolvedRemoteProfile("executor", ["execution"]),
+      });
+      repository.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+        status: "completed",
+        result: { status: "completed", output: "draft", artifacts: [] },
+      });
+      const payload = { output: "draft" };
+      repository.finishRun(claim.run.id, claim.run.attemptToken, {
+        state: "needs_review",
+        output: "draft",
+        review: {
+          action,
+          payload,
+          payloadHash: repository.reviewPayloadHash(payload),
+        },
+      });
+      const review = repository.listReviews(item.id)[0]!;
+
+      expect(() => repository.approveReview(review.id, review.payloadHash, "user"))
+        .toThrow(/remote.*binding|binding.*required/i);
+      expect(() => repository.rejectReview(review.id, review.payloadHash, "user"))
+        .toThrow(/remote.*binding|binding.*required/i);
+      expect(repository.rejectReview(
+        review.id, review.payloadHash, "user", undefined, review.binding!,
+      ).status).toBe("rejected");
+    }
   });
 
   it("redacts intake, review, decision, and event data at the database boundary", () => {

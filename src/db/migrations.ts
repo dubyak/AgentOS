@@ -579,6 +579,84 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 13,
+    requiresForeignKeysOff: true,
+    applies: (database) => database.prepare(`
+      SELECT 1 AS present FROM sqlite_schema
+      WHERE type = 'table' AND name = 'remote_jobs'
+    `).get() !== undefined,
+    sql: `
+      ALTER TABLE remote_jobs ADD COLUMN result_hash TEXT CHECK (
+        result_hash IS NULL OR result_hash GLOB 'sha256:*'
+      );
+      ALTER TABLE remote_jobs ADD COLUMN lease_expires_at TEXT;
+
+      DROP INDEX IF EXISTS notification_outbox_due;
+      ALTER TABLE notification_outbox RENAME TO notification_outbox_old;
+      CREATE TABLE notification_outbox (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT REFERENCES work_items(id) ON DELETE SET NULL,
+        run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+        remote_job_id TEXT REFERENCES remote_jobs(id) ON DELETE SET NULL,
+        kind TEXT NOT NULL CHECK (kind IN (
+          'input_requested','approval_requested','job_failed','job_cancelled','job_completed'
+        )),
+        dedupe_key TEXT NOT NULL UNIQUE,
+        payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+        payload_hash TEXT NOT NULL CHECK (payload_hash GLOB 'sha256:*'),
+        status TEXT NOT NULL CHECK (status IN ('pending','delivering','settled')),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        next_attempt_at TEXT NOT NULL,
+        lease_expires_at TEXT,
+        last_error TEXT,
+        settled_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO notification_outbox (
+        id, work_item_id, run_id, remote_job_id, kind, dedupe_key, payload_json,
+        payload_hash, status, attempt_count, next_attempt_at, lease_expires_at,
+        last_error, settled_at, created_at, updated_at
+      )
+      SELECT
+        id, work_item_id, run_id, remote_job_id, kind, dedupe_key, payload_json,
+        payload_hash, status, attempt_count, next_attempt_at, lease_expires_at,
+        last_error, settled_at, created_at, updated_at
+      FROM notification_outbox_old;
+      DROP TABLE notification_outbox_old;
+      CREATE INDEX notification_outbox_due
+      ON notification_outbox(next_attempt_at, created_at, id)
+      WHERE status IN ('pending','delivering');
+
+      CREATE TRIGGER remote_jobs_terminal_result_pair
+      BEFORE UPDATE ON remote_jobs
+      WHEN NEW.terminal_at IS NOT NULL
+        AND ((NEW.result_json IS NULL) != (NEW.result_hash IS NULL))
+      BEGIN
+        SELECT RAISE(ABORT, 'remote terminal result hash is required');
+      END;
+    `,
+    after(database) {
+      const rows = database.prepare(`
+        SELECT id, result_json FROM remote_jobs
+        WHERE result_json IS NOT NULL AND result_hash IS NULL
+      `).all() as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const resultJson = String(row.result_json);
+        database.prepare("UPDATE remote_jobs SET result_hash = ? WHERE id = ?")
+          .run(sha256(resultJson), row.id as string);
+      }
+      database.exec(`
+        CREATE TRIGGER remote_jobs_terminal_result_immutable
+        BEFORE UPDATE OF result_json, result_hash ON remote_jobs
+        WHEN OLD.terminal_at IS NOT NULL
+        BEGIN
+          SELECT RAISE(ABORT, 'remote terminal result is immutable');
+        END;
+      `);
+    },
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

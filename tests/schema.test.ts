@@ -106,7 +106,7 @@ describe("remote persistence schema", () => {
     const database = openDatabase(join(directory, "agentos.sqlite"));
     try {
       expect(database.prepare("PRAGMA table_info(remote_jobs)").all().map((row) => row.name)).toEqual(
-        expect.arrayContaining(["invocation_id", "provider_job_id", "request_json", "request_hash", "observation_cursor", "retry_count", "next_attempt_at", "heartbeat_at"]),
+        expect.arrayContaining(["invocation_id", "provider_job_id", "request_json", "request_hash", "observation_cursor", "result_hash", "retry_count", "next_attempt_at", "lease_expires_at", "heartbeat_at"]),
       );
       expect(database.prepare("PRAGMA foreign_key_list(remote_job_observations)").all()).toEqual(expect.arrayContaining([
         expect.objectContaining({ table: "remote_jobs", from: "remote_job_id", to: "id", on_delete: "CASCADE" }),
@@ -114,6 +114,11 @@ describe("remote persistence schema", () => {
       expect(database.prepare("PRAGMA table_info(notification_outbox)").all().map((row) => row.name)).toEqual(
         expect.arrayContaining(["dedupe_key", "payload_json", "payload_hash", "attempt_count", "next_attempt_at", "settled_at"]),
       );
+      expect(database.prepare("PRAGMA foreign_key_list(notification_outbox)").all()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ table: "work_items", from: "work_item_id", on_delete: "SET NULL" }),
+        expect.objectContaining({ table: "runs", from: "run_id", on_delete: "SET NULL" }),
+        expect.objectContaining({ table: "remote_jobs", from: "remote_job_id", on_delete: "SET NULL" }),
+      ]));
       expect(database.prepare("PRAGMA table_info(human_gates)").all().map((row) => row.name)).toEqual(
         expect.arrayContaining(["binding_json", "binding_hash"]),
       );
