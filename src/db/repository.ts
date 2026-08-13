@@ -23,7 +23,15 @@ import {
   workItemSchema,
 } from "../core/schema.js";
 import { assertTransition } from "../core/transitions.js";
-import type { AgentQuestion, AgentResult } from "../runner/adapter.js";
+import {
+  parseRemoteExecutionObservation,
+  parseRemoteExecutionRequest,
+  type AgentQuestion,
+  type AgentResult,
+  type RemoteExecutionObservation,
+  type RemoteExecutionRequest,
+  type RemoteJobStatus,
+} from "../runner/adapter.js";
 import {
   defaultProfileRegistry,
   type ProfileRegistry,
@@ -82,6 +90,18 @@ const inputGateRequestSchema = z.strictObject({
   }),
   reason: z.string().max(4_000).refine((reason) => reason.trim().length > 0),
   suggestedAssumptions: z.array(z.string().max(2_000)).max(10),
+});
+
+const executionBindingSchema = z.strictObject({
+  workItemId: z.string(),
+  runId: z.string().nullable(),
+  stageKey: z.string().nullable(),
+  requestHash: z.string().nullable(),
+  payloadHash: z.string().nullable(),
+  workflowId: z.string().nullable(),
+  workflowVersion: z.string().nullable(),
+  policySnapshotHash: z.string().nullable(),
+  invocationProfileHash: z.string().nullable(),
 });
 
 const agentInvocationResultStatusSchema = z.enum([
@@ -555,6 +575,18 @@ export interface InputGateRequest {
   suggestedAssumptions: readonly string[];
 }
 
+export interface ExecutionBinding {
+  workItemId: string;
+  runId: string | null;
+  stageKey: string | null;
+  requestHash: string | null;
+  payloadHash: string | null;
+  workflowId: string | null;
+  workflowVersion: string | null;
+  policySnapshotHash: string | null;
+  invocationProfileHash: string | null;
+}
+
 export interface HumanGateRecord {
   id: string;
   workItemId: string;
@@ -566,6 +598,8 @@ export interface HumanGateRecord {
   limitSnapshot: number;
   requestHash: string;
   request: InputGateRequest;
+  binding?: ExecutionBinding;
+  bindingHash?: string;
   response?: { response: string };
   requestedAt: string;
   resolvedAt?: string;
@@ -616,11 +650,79 @@ export interface ReviewRecord {
   action: string;
   payloadHash: string;
   payload: JsonValue;
+  binding?: ExecutionBinding;
+  bindingHash?: string;
   status: ReviewStatus;
   requestedAt: string;
   decidedAt?: string;
   decidedBy?: string;
   decisionNote?: string;
+}
+
+export type PersistedRemoteJobStatus = "pending_dispatch" | RemoteJobStatus;
+
+export interface RemoteJobRecord {
+  id: string;
+  workItemId: string;
+  runId: string;
+  invocationId: string;
+  idempotencyKey: string;
+  providerJobId?: string;
+  status: PersistedRemoteJobStatus;
+  request: RemoteExecutionRequest;
+  requestHash: string;
+  observationCursor?: number;
+  result?: AgentResult;
+  failureReason?: string;
+  retryCount: number;
+  nextAttemptAt: string;
+  dispatchedAt?: string;
+  heartbeatAt?: string;
+  cancellationRequestedAt?: string;
+  terminalAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateRemoteJobInput {
+  invocationId: string;
+  idempotencyKey: string;
+  request: RemoteExecutionRequest;
+}
+
+export type NotificationKind =
+  | "input_requested"
+  | "approval_requested"
+  | "job_failed"
+  | "job_cancelled"
+  | "job_completed";
+
+export interface NotificationRecord {
+  id: string;
+  workItemId: string;
+  runId?: string;
+  remoteJobId?: string;
+  kind: NotificationKind;
+  dedupeKey: string;
+  payload: JsonValue;
+  payloadHash: string;
+  status: "pending" | "delivering" | "settled";
+  attemptCount: number;
+  nextAttemptAt: string;
+  leaseExpiresAt?: string;
+  lastError?: string;
+  settledAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EnqueueNotificationInput {
+  kind: NotificationKind;
+  workItemId: string;
+  runId?: string;
+  remoteJobId?: string;
+  dedupeKey: string;
+  payload: unknown;
 }
 
 export interface PausePlanReviewResult {
@@ -701,6 +803,17 @@ function booleanValue(row: Row, key: string): boolean {
 
 function parseJson(text: string): JsonValue {
   return z.json().parse(JSON.parse(text));
+}
+
+function parseExecutionBinding(row: Row): { binding: ExecutionBinding; bindingHash: string } {
+  const bindingJson = value(row, "binding_json");
+  const bindingHash = value(row, "binding_hash");
+  if (`sha256:${createHash("sha256").update(bindingJson).digest("hex")}` !== bindingHash) {
+    throw new Error("Persisted binding hash mismatch");
+  }
+  const binding = executionBindingSchema.parse(JSON.parse(bindingJson)) as ExecutionBinding;
+  if (JSON.stringify(binding) !== bindingJson) throw new Error("Persisted binding is not canonical");
+  return { binding, bindingHash };
 }
 
 function mapWorkItem(row: Row): WorkItem {
@@ -829,6 +942,7 @@ function mapAgentInvocation(row: Row): AgentInvocationRecord {
 }
 
 function mapReview(row: Row): ReviewRecord {
+  const { binding, bindingHash } = parseExecutionBinding(row);
   return {
     id: value(row, "id"),
     workItemId: value(row, "work_item_id"),
@@ -836,6 +950,8 @@ function mapReview(row: Row): ReviewRecord {
     action: value(row, "action"),
     payloadHash: value(row, "payload_hash"),
     payload: parseJson(value(row, "payload_json")),
+    binding,
+    bindingHash,
     status: value(row, "status") as ReviewStatus,
     requestedAt: value(row, "requested_at"),
     decidedAt: optionalString(row, "decided_at"),
@@ -886,6 +1002,7 @@ function mapDeliberationSynthesis(
 
 function mapHumanGate(row: Row): HumanGateRecord {
   const responseJson = optionalString(row, "response_json");
+  const { binding, bindingHash } = parseExecutionBinding(row);
   return {
     id: value(row, "id"),
     workItemId: value(row, "work_item_id"),
@@ -897,12 +1014,71 @@ function mapHumanGate(row: Row): HumanGateRecord {
     limitSnapshot: numberValue(row, "limit_snapshot"),
     requestHash: value(row, "request_hash"),
     request: inputGateRequestSchema.parse(JSON.parse(value(row, "request_json"))),
+    binding,
+    bindingHash,
     response: responseJson === undefined
       ? undefined
       : inputGateResponseSchema.parse(JSON.parse(responseJson)),
     requestedAt: value(row, "requested_at"),
     resolvedAt: optionalString(row, "resolved_at"),
     resolvedBy: optionalString(row, "resolved_by"),
+  };
+}
+
+function mapRemoteJob(row: Row): RemoteJobRecord {
+  const requestJson = value(row, "request_json");
+  const requestHash = value(row, "request_hash");
+  if (`sha256:${createHash("sha256").update(requestJson).digest("hex")}` !== requestHash) {
+    throw new Error("Remote request hash mismatch");
+  }
+  const resultJson = optionalString(row, "result_json");
+  return {
+    id: value(row, "id"),
+    workItemId: value(row, "work_item_id"),
+    runId: value(row, "run_id"),
+    invocationId: value(row, "invocation_id"),
+    idempotencyKey: value(row, "idempotency_key"),
+    providerJobId: optionalString(row, "provider_job_id"),
+    status: value(row, "status") as PersistedRemoteJobStatus,
+    request: parseRemoteExecutionRequest(JSON.parse(requestJson)),
+    requestHash,
+    observationCursor: optionalNumber(row, "observation_cursor"),
+    result: resultJson === undefined ? undefined : parseAgentResult(JSON.parse(resultJson)),
+    failureReason: optionalString(row, "failure_reason"),
+    retryCount: numberValue(row, "retry_count"),
+    nextAttemptAt: value(row, "next_attempt_at"),
+    dispatchedAt: optionalString(row, "dispatched_at"),
+    heartbeatAt: optionalString(row, "heartbeat_at"),
+    cancellationRequestedAt: optionalString(row, "cancellation_requested_at"),
+    terminalAt: optionalString(row, "terminal_at"),
+    createdAt: value(row, "created_at"),
+    updatedAt: value(row, "updated_at"),
+  };
+}
+
+function mapNotification(row: Row): NotificationRecord {
+  const payloadJson = value(row, "payload_json");
+  const payloadHash = value(row, "payload_hash");
+  if (`sha256:${createHash("sha256").update(payloadJson).digest("hex")}` !== payloadHash) {
+    throw new Error("Notification payload hash mismatch");
+  }
+  return {
+    id: value(row, "id"),
+    workItemId: value(row, "work_item_id"),
+    runId: optionalString(row, "run_id"),
+    remoteJobId: optionalString(row, "remote_job_id"),
+    kind: value(row, "kind") as NotificationKind,
+    dedupeKey: value(row, "dedupe_key"),
+    payload: parseJson(payloadJson),
+    payloadHash,
+    status: value(row, "status") as NotificationRecord["status"],
+    attemptCount: numberValue(row, "attempt_count"),
+    nextAttemptAt: value(row, "next_attempt_at"),
+    leaseExpiresAt: optionalString(row, "lease_expires_at"),
+    lastError: optionalString(row, "last_error"),
+    settledAt: optionalString(row, "settled_at"),
+    createdAt: value(row, "created_at"),
+    updatedAt: value(row, "updated_at"),
   };
 }
 
@@ -993,6 +1169,7 @@ export class AgentRepository {
         ...(options.sensitiveValues ?? []),
       ]),
     ];
+    this.backfillLegacyBindings();
   }
 
   ingest(input: unknown): WorkItem {
@@ -1588,11 +1765,18 @@ export class AgentRepository {
       }
 
       const gateId = randomUUID();
+      const { bindingJson, bindingHash } = this.createExecutionBinding({
+        workItemId: item.id,
+        runId: run.id,
+        stageKey: executeStage?.stageKey ?? null,
+        requestHash,
+        payloadHash: null,
+      });
       this.database.prepare(`
         INSERT INTO human_gates (
           id, work_item_id, run_id, stage_key, kind, status, round, limit_snapshot,
-          request_hash, request_json, requested_at
-        ) VALUES (?, ?, ?, ?, 'input', 'pending', ?, ?, ?, ?, ?)
+          request_hash, request_json, binding_json, binding_hash, requested_at
+        ) VALUES (?, ?, ?, ?, 'input', 'pending', ?, ?, ?, ?, ?, ?, ?)
       `).run(
         gateId,
         item.id,
@@ -1602,6 +1786,8 @@ export class AgentRepository {
         limitSnapshot,
         requestHash,
         requestJson,
+        bindingJson,
+        bindingHash,
         timestamp,
       );
       this.database.prepare(`
@@ -1620,6 +1806,13 @@ export class AgentRepository {
         round,
         limit: limitSnapshot,
         request_hash: requestHash,
+      }, timestamp);
+      this.insertNotification({
+        kind: "input_requested",
+        workItemId: item.id,
+        runId: run.id,
+        dedupeKey: `input_requested:${gateId}`,
+        payload: { gate_id: gateId, binding_hash: bindingHash },
       }, timestamp);
       this.appendEvent(item.id, run.id, "work.transitioned", {
         from: item.state,
@@ -3124,9 +3317,11 @@ export class AgentRepository {
     expectedRequestHash: string,
     response: string,
     decidedBy?: string,
+    expectedBinding?: ExecutionBinding,
   ): HumanGateRecord {
     return transaction(this.database, () => {
       const gate = this.requirePendingInputGate(id, expectedRequestHash);
+      if (expectedBinding !== undefined) this.assertBinding(gate.binding!, gate.bindingHash!, expectedBinding);
       const item = this.requireWorkItem(gate.workItemId);
       const run = this.requireRun(gate.runId);
       if (item.state !== "needs_input" || run.status !== "running" || run.leaseExpiresAt !== undefined) {
@@ -3253,11 +3448,25 @@ export class AgentRepository {
       throw new Error("Review payload hash mismatch");
     }
     const id = randomUUID();
+    const run = input.runId === undefined ? undefined : this.requireRun(input.runId);
+    const stageKey = action === "agent.plan"
+      ? "plan_review"
+      : action === "agent.output"
+        ? "review"
+        : null;
+    const { bindingJson, bindingHash } = this.createExecutionBinding({
+      workItemId,
+      runId: input.runId ?? null,
+      stageKey,
+      requestHash: null,
+      payloadHash,
+    }, run);
     this.database
       .prepare(`
         INSERT INTO reviews (
-          id, work_item_id, run_id, action, payload_hash, payload_json, status, requested_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+          id, work_item_id, run_id, action, payload_hash, payload_json,
+          binding_json, binding_hash, status, requested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
       `)
       .run(
         id,
@@ -3266,6 +3475,8 @@ export class AgentRepository {
         action,
         payloadHash,
         payloadJson,
+        bindingJson,
+        bindingHash,
         requestedAt,
       );
     this.appendEvent(
@@ -3275,6 +3486,13 @@ export class AgentRepository {
       { review_id: id, action, payload_hash: payloadHash },
       requestedAt,
     );
+    this.insertNotification({
+      kind: "approval_requested",
+      workItemId,
+      runId: input.runId,
+      dedupeKey: `approval_requested:${id}`,
+      payload: { review_id: id, binding_hash: bindingHash },
+    }, requestedAt);
     return this.requireReview(id);
   }
 
@@ -3976,9 +4194,11 @@ export class AgentRepository {
     expectedPayloadHash: string,
     decidedBy?: string,
     decisionNote?: string,
+    expectedBinding?: ExecutionBinding,
   ): ReviewRecord {
     return transaction(this.database, () => {
       const review = this.requireReview(id);
+      if (expectedBinding !== undefined) this.assertBinding(review.binding!, review.bindingHash!, expectedBinding);
       if (review.status !== "pending") throw new Error("Review is no longer pending");
       if (review.action === "agent.plan") {
         throw new Error("Plan reviews require a specialized decision");
@@ -4157,6 +4377,316 @@ export class AgentRepository {
     decisionNote?: string,
   ): ReviewRecord {
     return this.resolveReview(id, "rejected", expectedPayloadHash, decidedBy, decisionNote);
+  }
+
+  createOrGetRemoteJob(input: CreateRemoteJobInput, now = new Date()): RemoteJobRecord {
+    return transaction(this.database, () => {
+      const invocationRow = this.database
+        .prepare("SELECT * FROM agent_invocations WHERE id = ?")
+        .get(input.invocationId);
+      if (!invocationRow) throw new Error(`Agent invocation not found: ${input.invocationId}`);
+      const invocation = mapAgentInvocation(invocationRow);
+      if (invocation.status !== "running" || invocation.executionLocation !== "remote") {
+        throw new Error("Remote job requires a running remote invocation");
+      }
+      const idempotencyKey = this.controlValue(input.idempotencyKey, "remote idempotency key");
+      const supplied = parseRemoteExecutionRequest(input.request);
+      if (supplied.idempotencyKey !== idempotencyKey) {
+        throw new Error("Remote request idempotency key mismatch");
+      }
+      const request = parseRemoteExecutionRequest(this.redact(supplied));
+      const requestJson = JSON.stringify(request);
+      const requestHash = this.hashPayload(requestJson);
+      const existing = this.database
+        .prepare("SELECT * FROM remote_jobs WHERE invocation_id = ? OR idempotency_key = ?")
+        .get(invocation.id, idempotencyKey);
+      if (existing) {
+        const job = mapRemoteJob(existing);
+        if (job.invocationId !== invocation.id || job.idempotencyKey !== idempotencyKey || job.requestHash !== requestHash) {
+          throw new Error("Remote job idempotency collision");
+        }
+        return job;
+      }
+      const timestamp = now.toISOString();
+      const id = randomUUID();
+      this.database.prepare(`
+        INSERT INTO remote_jobs (
+          id, work_item_id, run_id, invocation_id, idempotency_key, status,
+          request_json, request_hash, next_attempt_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'pending_dispatch', ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        invocation.workItemId,
+        invocation.runId,
+        invocation.id,
+        idempotencyKey,
+        requestJson,
+        requestHash,
+        timestamp,
+        timestamp,
+        timestamp,
+      );
+      return this.requireRemoteJob(id);
+    });
+  }
+
+  markRemoteDispatch(
+    id: string,
+    observation: RemoteExecutionObservation,
+    options: { now?: Date; nextAttemptAt?: string } = {},
+  ): RemoteJobRecord {
+    return this.recordRemoteObservation(id, observation, options, true);
+  }
+
+  recordRemoteObservation(
+    id: string,
+    input: RemoteExecutionObservation,
+    options: { now?: Date; nextAttemptAt?: string } = {},
+    dispatch = false,
+  ): RemoteJobRecord {
+    return transaction(this.database, () => {
+      const observation = parseRemoteExecutionObservation(this.redact(input));
+      const job = this.requireRemoteJob(id);
+      if (job.terminalAt !== undefined) throw new Error("Remote job is terminal; observation rejected");
+      if (dispatch !== (job.status === "pending_dispatch")) {
+        throw new Error(dispatch ? "Remote dispatch already recorded" : "Remote job has not been dispatched");
+      }
+      if (job.providerJobId !== undefined && observation.remoteJobId !== job.providerJobId) {
+        throw new Error("Remote observation provider job mismatch");
+      }
+      if (job.observationCursor !== undefined && observation.cursor <= job.observationCursor) {
+        throw new Error("Remote observation cursor is not monotonic");
+      }
+      if (job.observationCursor !== undefined && observation.cursor !== job.observationCursor + 1) {
+        throw new Error("Remote observation cursor is not contiguous");
+      }
+      if (job.observationCursor === undefined && observation.cursor !== 0) {
+        throw new Error("Initial remote observation cursor must be zero");
+      }
+      const allowed: Record<PersistedRemoteJobStatus, readonly RemoteJobStatus[]> = {
+        pending_dispatch: ["queued", "running", "waiting_for_human", "completed", "failed", "cancelled"],
+        queued: ["running", "waiting_for_human", "completed", "failed", "cancelled"],
+        running: ["running", "waiting_for_human", "completed", "failed", "cancelled"],
+        waiting_for_human: ["running", "waiting_for_human", "completed", "failed", "cancelled"],
+        completed: [], failed: [], cancelled: [],
+      };
+      if (!allowed[job.status].includes(observation.status)) {
+        throw new Error(`Invalid remote observation transition: ${job.status} -> ${observation.status}`);
+      }
+      const timestamp = (options.now ?? new Date()).toISOString();
+      const observationJson = JSON.stringify(observation);
+      const observationHash = this.hashPayload(observationJson);
+      const terminal = observation.status === "completed"
+        || observation.status === "failed"
+        || observation.status === "cancelled";
+      const resultJson = observation.result === undefined ? null : JSON.stringify(observation.result);
+      const failureReason = observation.status === "failed" && observation.result?.status === "failed"
+        ? String(this.redact(observation.result.error))
+        : null;
+      this.database.prepare(`
+        INSERT INTO remote_job_observations (
+          remote_job_id, observation_cursor, provider_job_id, status,
+          observation_json, observation_hash, observed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(id, observation.cursor, observation.remoteJobId, observation.status, observationJson, observationHash, timestamp);
+      const updated = this.database.prepare(`
+        UPDATE remote_jobs
+        SET provider_job_id = ?, status = ?, observation_cursor = ?, result_json = ?,
+            failure_reason = ?, next_attempt_at = ?, dispatched_at = COALESCE(dispatched_at, ?),
+            heartbeat_at = ?, terminal_at = ?, updated_at = ?
+        WHERE id = ? AND observation_cursor IS ? AND status = ?
+      `).run(
+        observation.remoteJobId,
+        observation.status,
+        observation.cursor,
+        resultJson,
+        failureReason,
+        terminal ? timestamp : options.nextAttemptAt ?? timestamp,
+        timestamp,
+        timestamp,
+        terminal ? timestamp : null,
+        timestamp,
+        id,
+        job.observationCursor ?? null,
+        job.status,
+      );
+      if (updated.changes !== 1) throw new Error("Remote observation lost an update race");
+      if (terminal) {
+        const kind: NotificationKind = observation.status === "completed"
+          ? "job_completed"
+          : observation.status === "failed"
+            ? "job_failed"
+            : "job_cancelled";
+        this.insertNotification({
+          kind,
+          workItemId: job.workItemId,
+          runId: job.runId,
+          remoteJobId: job.id,
+          dedupeKey: `${kind}:${job.id}`,
+          payload: { remote_job_id: job.id, status: observation.status, result: observation.result ?? null },
+        }, timestamp);
+      }
+      return this.requireRemoteJob(id);
+    });
+  }
+
+  claimDueRemoteJob(now = new Date(), leaseMs = 30_000): RemoteJobRecord | undefined {
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error("Remote lease must be positive");
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const row = this.database.prepare(`
+        SELECT * FROM remote_jobs
+        WHERE status IN ('pending_dispatch','queued','running','waiting_for_human')
+          AND next_attempt_at <= ?
+        ORDER BY next_attempt_at, created_at, id LIMIT 1
+      `).get(timestamp);
+      if (!row) return undefined;
+      const job = mapRemoteJob(row);
+      const leasedUntil = new Date(now.getTime() + leaseMs).toISOString();
+      const updated = this.database.prepare(`
+        UPDATE remote_jobs SET next_attempt_at = ?, updated_at = ?
+        WHERE id = ? AND next_attempt_at = ? AND status = ?
+      `).run(leasedUntil, timestamp, job.id, job.nextAttemptAt, job.status);
+      return updated.changes === 1 ? this.requireRemoteJob(job.id) : undefined;
+    });
+  }
+
+  markRemoteHeartbeat(
+    id: string,
+    options: { now?: Date; nextAttemptAt?: string } = {},
+  ): RemoteJobRecord {
+    return transaction(this.database, () => {
+      const job = this.requireRemoteJob(id);
+      if (job.terminalAt !== undefined) throw new Error("Remote job is terminal");
+      const timestamp = (options.now ?? new Date()).toISOString();
+      this.database.prepare(`
+        UPDATE remote_jobs SET heartbeat_at = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?
+      `).run(timestamp, options.nextAttemptAt ?? timestamp, timestamp, id);
+      return this.requireRemoteJob(id);
+    });
+  }
+
+  requestRemoteCancellation(id: string, now = new Date()): RemoteJobRecord {
+    return transaction(this.database, () => {
+      const job = this.requireRemoteJob(id);
+      if (job.terminalAt !== undefined) return job;
+      const timestamp = now.toISOString();
+      this.database.prepare(`
+        UPDATE remote_jobs
+        SET cancellation_requested_at = COALESCE(cancellation_requested_at, ?),
+            next_attempt_at = ?, updated_at = ? WHERE id = ?
+      `).run(timestamp, timestamp, timestamp, id);
+      return this.requireRemoteJob(id);
+    });
+  }
+
+  reconcileRemoteJobs(now = new Date()): RemoteJobRecord[] {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const staleBefore = new Date(now.getTime() - 60_000).toISOString();
+      const rows = this.database.prepare(`
+        SELECT * FROM remote_jobs
+        WHERE status IN ('queued','running','waiting_for_human')
+          AND heartbeat_at IS NOT NULL AND heartbeat_at < ?
+        ORDER BY heartbeat_at, id
+      `).all(staleBefore);
+      const reconciled: RemoteJobRecord[] = [];
+      for (const row of rows) {
+        const job = mapRemoteJob(row);
+        if (job.retryCount === 3) {
+          const failureReason = "Remote heartbeat retry limit exhausted";
+          this.database.prepare(`
+            UPDATE remote_jobs
+            SET status = 'failed', retry_count = ?, next_attempt_at = ?, failure_reason = ?,
+                terminal_at = ?, updated_at = ? WHERE id = ?
+          `).run(job.retryCount, timestamp, failureReason, timestamp, timestamp, job.id);
+          this.insertNotification({
+            kind: "job_failed",
+            workItemId: job.workItemId,
+            runId: job.runId,
+            remoteJobId: job.id,
+            dedupeKey: `job_failed:${job.id}`,
+            payload: { remote_job_id: job.id, status: "failed", reason: failureReason },
+          }, timestamp);
+        } else {
+          const retryCount = job.retryCount + 1;
+          const nextAttemptAt = new Date(now.getTime() + (2 ** (retryCount - 1)) * 1_000).toISOString();
+          this.database.prepare(`
+            UPDATE remote_jobs
+            SET retry_count = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?
+          `).run(retryCount, nextAttemptAt, timestamp, job.id);
+        }
+        reconciled.push(this.requireRemoteJob(job.id));
+      }
+      return reconciled;
+    });
+  }
+
+  enqueueNotification(input: EnqueueNotificationInput, now = new Date()): NotificationRecord {
+    return transaction(this.database, () => this.insertNotification(input, now.toISOString()));
+  }
+
+  claimNotificationDelivery(now = new Date(), leaseMs = 30_000): NotificationRecord | undefined {
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error("Notification lease must be positive");
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const row = this.database.prepare(`
+        SELECT * FROM notification_outbox
+        WHERE (status = 'pending' OR (status = 'delivering' AND lease_expires_at <= ?))
+          AND next_attempt_at <= ?
+        ORDER BY next_attempt_at, created_at, id LIMIT 1
+      `).get(timestamp, timestamp);
+      if (!row) return undefined;
+      const notification = mapNotification(row);
+      const leaseExpiresAt = new Date(now.getTime() + leaseMs).toISOString();
+      const updated = this.database.prepare(`
+        UPDATE notification_outbox
+        SET status = 'delivering', attempt_count = attempt_count + 1,
+            lease_expires_at = ?, updated_at = ?
+        WHERE id = ? AND status = ? AND attempt_count = ?
+      `).run(leaseExpiresAt, timestamp, notification.id, notification.status, notification.attemptCount);
+      return updated.changes === 1 ? this.requireNotification(notification.id) : undefined;
+    });
+  }
+
+  settleNotificationDelivery(
+    id: string,
+    outcome: { delivered: true } | { delivered: false; error: string; nextAttemptAt: string },
+    now = new Date(),
+  ): NotificationRecord {
+    return transaction(this.database, () => {
+      const notification = this.requireNotification(id);
+      if (notification.status !== "delivering") throw new Error("Notification is not claimed for delivery");
+      const timestamp = now.toISOString();
+      if (outcome.delivered) {
+        this.database.prepare(`
+          UPDATE notification_outbox SET status = 'settled', lease_expires_at = NULL,
+            settled_at = ?, updated_at = ? WHERE id = ? AND status = 'delivering'
+        `).run(timestamp, timestamp, id);
+      } else {
+        const error = String(this.redact(outcome.error));
+        this.database.prepare(`
+          UPDATE notification_outbox SET status = 'pending', lease_expires_at = NULL,
+            last_error = ?, next_attempt_at = ?, updated_at = ?
+          WHERE id = ? AND status = 'delivering'
+        `).run(error, outcome.nextAttemptAt, timestamp, id);
+      }
+      return this.requireNotification(id);
+    });
+  }
+
+  listActiveNotifications(): NotificationRecord[] {
+    return this.database.prepare(`
+      SELECT * FROM notification_outbox WHERE status != 'settled'
+      ORDER BY created_at, id
+    `).all().map(mapNotification);
+  }
+
+  pruneNotifications(now = new Date()): number {
+    const cutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1_000).toISOString();
+    return Number(this.database.prepare(`
+      DELETE FROM notification_outbox WHERE status = 'settled' AND settled_at < ?
+    `).run(cutoff).changes);
   }
 
   private findBySource(envelope: IntakeEnvelope): { id: string } | undefined {
@@ -4787,6 +5317,151 @@ export class AgentRepository {
     const review = this.getReview(id);
     if (!review) throw new Error(`Review not found: ${id}`);
     return review;
+  }
+
+  private createExecutionBinding(
+    input: Pick<ExecutionBinding, "workItemId" | "runId" | "stageKey" | "requestHash" | "payloadHash">,
+    knownRun?: RunRecord,
+  ): { binding: ExecutionBinding; bindingJson: string; bindingHash: string } {
+    const run = knownRun ?? (input.runId === null ? undefined : this.requireRun(input.runId));
+    const invocationRow = input.runId === null
+      ? undefined
+      : this.database.prepare(`
+          SELECT profile_hash FROM agent_invocations
+          WHERE run_id = ?
+          ORDER BY CASE WHEN stage_key = ? THEN 0 ELSE 1 END,
+            sequence DESC, started_at DESC LIMIT 1
+        `).get(input.runId, input.stageKey);
+    const binding: ExecutionBinding = executionBindingSchema.parse({
+      ...input,
+      workflowId: run?.workflowId ?? null,
+      workflowVersion: run?.workflowVersion ?? null,
+      policySnapshotHash: run?.policySnapshotHash ?? null,
+      invocationProfileHash: invocationRow === undefined ? null : value(invocationRow, "profile_hash"),
+    });
+    const bindingJson = JSON.stringify(binding);
+    return { binding, bindingJson, bindingHash: this.hashPayload(bindingJson) };
+  }
+
+  private backfillLegacyBindings(): void {
+    const tables = this.database.prepare(`
+      SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('human_gates','reviews')
+    `).all().map((row) => value(row, "name"));
+    if (!tables.includes("reviews")) return;
+    const reviewColumns = this.database.prepare("PRAGMA table_info(reviews)").all()
+      .map((row) => value(row, "name"));
+    if (!reviewColumns.includes("binding_json")) return;
+    transaction(this.database, () => {
+      const reviews = this.database.prepare("SELECT * FROM reviews WHERE binding_json IS NULL").all();
+      for (const row of reviews) {
+        const runId = optionalString(row, "run_id") ?? null;
+        const action = value(row, "action");
+        const { bindingJson, bindingHash } = this.createExecutionBinding({
+          workItemId: value(row, "work_item_id"),
+          runId,
+          stageKey: action === "agent.plan" ? "plan_review" : action === "agent.output" ? "review" : null,
+          requestHash: null,
+          payloadHash: value(row, "payload_hash"),
+        });
+        this.database.prepare("UPDATE reviews SET binding_json = ?, binding_hash = ? WHERE id = ?")
+          .run(bindingJson, bindingHash, value(row, "id"));
+      }
+      if (tables.includes("human_gates")) {
+        const gateColumns = this.database.prepare("PRAGMA table_info(human_gates)").all()
+          .map((row) => value(row, "name"));
+        if (gateColumns.includes("binding_json")) {
+          const gates = this.database.prepare("SELECT * FROM human_gates WHERE binding_json IS NULL").all();
+          for (const row of gates) {
+            const { bindingJson, bindingHash } = this.createExecutionBinding({
+              workItemId: value(row, "work_item_id"),
+              runId: value(row, "run_id"),
+              stageKey: optionalString(row, "stage_key") ?? null,
+              requestHash: value(row, "request_hash"),
+              payloadHash: null,
+            });
+            this.database.prepare("UPDATE human_gates SET binding_json = ?, binding_hash = ? WHERE id = ?")
+              .run(bindingJson, bindingHash, value(row, "id"));
+          }
+        }
+      }
+    });
+  }
+
+  private assertBinding(
+    stored: ExecutionBinding,
+    storedHash: string,
+    expected: ExecutionBinding,
+  ): void {
+    const expectedBinding = executionBindingSchema.parse(expected) as ExecutionBinding;
+    const expectedJson = JSON.stringify(expectedBinding);
+    if (expectedJson !== JSON.stringify(stored) || this.hashPayload(expectedJson) !== storedHash) {
+      throw new Error("Execution binding mismatch");
+    }
+  }
+
+  private requireRemoteJob(id: string): RemoteJobRecord {
+    const row = this.database.prepare("SELECT * FROM remote_jobs WHERE id = ?").get(id);
+    if (!row) throw new Error(`Remote job not found: ${id}`);
+    return mapRemoteJob(row);
+  }
+
+  private requireNotification(id: string): NotificationRecord {
+    const row = this.database.prepare("SELECT * FROM notification_outbox WHERE id = ?").get(id);
+    if (!row) throw new Error(`Notification not found: ${id}`);
+    return mapNotification(row);
+  }
+
+  private insertNotification(input: EnqueueNotificationInput, createdAt: string): NotificationRecord {
+    this.requireWorkItem(input.workItemId);
+    if (input.runId !== undefined && this.requireRun(input.runId).workItemId !== input.workItemId) {
+      throw new Error("Notification run does not belong to work item");
+    }
+    if (input.remoteJobId !== undefined) {
+      const remoteJob = this.requireRemoteJob(input.remoteJobId);
+      if (remoteJob.workItemId !== input.workItemId || remoteJob.runId !== input.runId) {
+        throw new Error("Notification remote job binding mismatch");
+      }
+    }
+    const dedupeKey = this.controlValue(input.dedupeKey, "notification dedupe key");
+    const payload = z.json().parse(this.redact(input.payload));
+    const payloadJson = JSON.stringify(payload);
+    const payloadHash = this.hashPayload(payloadJson);
+    const existing = this.database
+      .prepare("SELECT * FROM notification_outbox WHERE dedupe_key = ?")
+      .get(dedupeKey);
+    if (existing) {
+      const notification = mapNotification(existing);
+      if (
+        notification.kind !== input.kind
+        || notification.workItemId !== input.workItemId
+        || notification.runId !== input.runId
+        || notification.remoteJobId !== input.remoteJobId
+        || notification.payloadHash !== payloadHash
+      ) {
+        throw new Error("Notification dedupe collision");
+      }
+      return notification;
+    }
+    const id = randomUUID();
+    this.database.prepare(`
+      INSERT INTO notification_outbox (
+        id, work_item_id, run_id, remote_job_id, kind, dedupe_key,
+        payload_json, payload_hash, status, next_attempt_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+    `).run(
+      id,
+      input.workItemId,
+      input.runId ?? null,
+      input.remoteJobId ?? null,
+      input.kind,
+      dedupeKey,
+      payloadJson,
+      payloadHash,
+      createdAt,
+      createdAt,
+      createdAt,
+    );
+    return this.requireNotification(id);
   }
 
   private insertArtifact(

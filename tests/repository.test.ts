@@ -334,6 +334,9 @@ describe("AgentRepository", () => {
       "deliberation_synthesis_candidates",
       "events",
       "human_gates",
+      "notification_outbox",
+      "remote_job_observations",
+      "remote_jobs",
       "reviews",
       "run_stages",
       "runs",
@@ -354,6 +357,7 @@ describe("AgentRepository", () => {
       { version: 9 },
       { version: 10 },
       { version: 11 },
+      { version: 12 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -393,6 +397,8 @@ describe("AgentRepository", () => {
       "requested_at",
       "resolved_at",
       "resolved_by",
+      "binding_json",
+      "binding_hash",
     ]);
     expect(database.prepare("PRAGMA foreign_key_list(human_gates)").all()).toEqual(
       expect.arrayContaining([
@@ -435,7 +441,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 11 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 12 }, (_, index) => ({ version: index + 1 })));
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
     expect(repository.getArtifact(artifact.id)).toEqual(artifact);
@@ -539,7 +545,7 @@ describe("AgentRepository", () => {
     });
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 11 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 12 }, (_, index) => ({ version: index + 1 })));
     const repository = new AgentRepository(database);
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
@@ -869,6 +875,7 @@ describe("AgentRepository", () => {
       { version: 9 },
       { version: 10 },
       { version: 11 },
+      { version: 12 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -939,7 +946,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 11 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 12 }, (_, index) => ({ version: index + 1 })));
     expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
       expect.objectContaining({
         id: "legacy-v7-invocation",
@@ -1042,6 +1049,7 @@ describe("AgentRepository", () => {
       { version: 9 },
       { version: 10 },
       { version: 11 },
+      { version: 12 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -1150,6 +1158,7 @@ describe("AgentRepository", () => {
       { version: 9 },
       { version: 10 },
       { version: 11 },
+      { version: 12 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);
@@ -4725,12 +4734,73 @@ describe("AgentRepository", () => {
     });
 
     expect(repo.listReviews(item.id)).toEqual([review]);
-    const approved = repo.resolveReview(review.id, "approved", review.payloadHash, "will");
+    expect(review.binding).toMatchObject({
+      workItemId: item.id,
+      runId: claim.run.id,
+      payloadHash: review.payloadHash,
+    });
+    expect(review.bindingHash).toMatch(/^sha256:/);
+    expect(() => repo.resolveReview(
+      review.id,
+      "approved",
+      review.payloadHash,
+      "will",
+      undefined,
+      { ...review.binding!, runId: "another-run" },
+    )).toThrow(/binding/i);
+    const approved = repo.resolveReview(
+      review.id,
+      "approved",
+      review.payloadHash,
+      "will",
+      undefined,
+      review.binding!,
+    );
     expect(approved.status).toBe("approved");
     expect(approved.decidedBy).toBe("will");
     expect(() => repo.resolveReview(review.id, "rejected", review.payloadHash, "will")).toThrow(
       "Review is no longer pending",
     );
+  });
+
+  it("binds input-gate responses to the originating run, stage, policy, and invocation profile", () => {
+    const { database, repository } = createRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "bound-input-gate");
+    const invocation = repository.startAgentInvocation(
+      claim.run.id,
+      claim.run.attemptToken,
+      invocationInput(item.id),
+    );
+    const paused = repository.pauseRunForInput(claim.run.id, claim.run.attemptToken, inputGateRequest);
+    if (paused.kind !== "waiting") throw new Error("Expected input gate");
+    expect(paused.gate.binding).toMatchObject({
+      workItemId: item.id,
+      runId: claim.run.id,
+      stageKey: "execute",
+      requestHash: paused.gate.requestHash,
+      workflowId: claim.run.workflowId,
+      workflowVersion: claim.run.workflowVersion,
+      policySnapshotHash: claim.run.policySnapshotHash,
+      invocationProfileHash: invocation.profileHash,
+    });
+    expect(() => database.prepare("UPDATE human_gates SET binding_json = ? WHERE id = ?").run(
+      JSON.stringify({ ...paused.gate.binding, runId: "another-run" }),
+      paused.gate.id,
+    )).toThrow(/immutable/i);
+    expect(() => repository.respondToInputGate(
+      paused.gate.id,
+      paused.gate.requestHash,
+      "answer",
+      "user",
+      { ...paused.gate.binding!, runId: "another-run" },
+    )).toThrow(/binding/i);
+    expect(repository.respondToInputGate(
+      paused.gate.id,
+      paused.gate.requestHash,
+      "answer",
+      "user",
+      paused.gate.binding!,
+    ).status).toBe("responded");
   });
 
   it("redacts intake, review, decision, and event data at the database boundary", () => {

@@ -99,3 +99,30 @@ describe("agent invocation schema", () => {
     }
   });
 });
+
+describe("remote persistence schema", () => {
+  it("creates durable remote, observation, notification, and immutable binding storage", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-remote-schema-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    try {
+      expect(database.prepare("PRAGMA table_info(remote_jobs)").all().map((row) => row.name)).toEqual(
+        expect.arrayContaining(["invocation_id", "provider_job_id", "request_json", "request_hash", "observation_cursor", "retry_count", "next_attempt_at", "heartbeat_at"]),
+      );
+      expect(database.prepare("PRAGMA foreign_key_list(remote_job_observations)").all()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ table: "remote_jobs", from: "remote_job_id", to: "id", on_delete: "CASCADE" }),
+      ]));
+      expect(database.prepare("PRAGMA table_info(notification_outbox)").all().map((row) => row.name)).toEqual(
+        expect.arrayContaining(["dedupe_key", "payload_json", "payload_hash", "attempt_count", "next_attempt_at", "settled_at"]),
+      );
+      expect(database.prepare("PRAGMA table_info(human_gates)").all().map((row) => row.name)).toEqual(
+        expect.arrayContaining(["binding_json", "binding_hash"]),
+      );
+      expect(database.prepare("PRAGMA table_info(reviews)").all().map((row) => row.name)).toEqual(
+        expect.arrayContaining(["binding_json", "binding_hash"]),
+      );
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});

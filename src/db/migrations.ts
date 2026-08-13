@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 interface Migration {
@@ -5,6 +6,31 @@ interface Migration {
   sql: string;
   requiresForeignKeysOff?: boolean;
   applies?(database: DatabaseSync): boolean;
+  after?(database: DatabaseSync): void;
+}
+
+function bindingJson(row: Record<string, unknown>, kind: "gate" | "review"): string {
+  return JSON.stringify({
+    workItemId: row.work_item_id,
+    runId: row.run_id ?? null,
+    stageKey: kind === "gate"
+      ? row.stage_key ?? null
+      : row.action === "agent.plan"
+        ? "plan_review"
+        : row.action === "agent.output"
+          ? "review"
+          : row.invocation_stage_key ?? null,
+    requestHash: kind === "gate" ? row.request_hash : null,
+    payloadHash: kind === "review" ? row.payload_hash : null,
+    workflowId: row.workflow_id ?? null,
+    workflowVersion: row.workflow_version ?? null,
+    policySnapshotHash: row.policy_snapshot_hash ?? null,
+    invocationProfileHash: row.profile_hash ?? null,
+  });
+}
+
+function sha256(value: string): string {
+  return `sha256:${createHash("sha256").update(value).digest("hex")}`;
 }
 
 const MIGRATIONS: readonly Migration[] = [
@@ -416,6 +442,143 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 12,
+    applies: (database) => database.prepare(`
+      SELECT 1 AS present FROM sqlite_schema
+      WHERE type = 'table' AND name = 'reviews'
+    `).get() !== undefined,
+    sql: `
+      ALTER TABLE human_gates ADD COLUMN binding_json TEXT CHECK (
+        binding_json IS NULL OR json_valid(binding_json)
+      );
+      ALTER TABLE human_gates ADD COLUMN binding_hash TEXT CHECK (
+        binding_hash IS NULL OR binding_hash GLOB 'sha256:*'
+      );
+      ALTER TABLE reviews ADD COLUMN binding_json TEXT CHECK (
+        binding_json IS NULL OR json_valid(binding_json)
+      );
+      ALTER TABLE reviews ADD COLUMN binding_hash TEXT CHECK (
+        binding_hash IS NULL OR binding_hash GLOB 'sha256:*'
+      );
+
+      CREATE TABLE remote_jobs (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        invocation_id TEXT NOT NULL UNIQUE REFERENCES agent_invocations(id) ON DELETE CASCADE,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        provider_job_id TEXT UNIQUE,
+        status TEXT NOT NULL CHECK (status IN (
+          'pending_dispatch','queued','running','waiting_for_human','completed','failed','cancelled'
+        )),
+        request_json TEXT NOT NULL CHECK (json_valid(request_json)),
+        request_hash TEXT NOT NULL CHECK (request_hash GLOB 'sha256:*'),
+        observation_cursor INTEGER CHECK (observation_cursor IS NULL OR observation_cursor >= 0),
+        result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+        failure_reason TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count BETWEEN 0 AND 3),
+        next_attempt_at TEXT NOT NULL,
+        dispatched_at TEXT,
+        heartbeat_at TEXT,
+        cancellation_requested_at TEXT,
+        terminal_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX remote_jobs_due
+      ON remote_jobs(next_attempt_at, created_at, id)
+      WHERE status IN ('pending_dispatch','queued','running','waiting_for_human');
+
+      CREATE TABLE remote_job_observations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        remote_job_id TEXT NOT NULL REFERENCES remote_jobs(id) ON DELETE CASCADE,
+        observation_cursor INTEGER NOT NULL CHECK (observation_cursor >= 0),
+        provider_job_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN (
+          'queued','running','waiting_for_human','completed','failed','cancelled'
+        )),
+        observation_json TEXT NOT NULL CHECK (json_valid(observation_json)),
+        observation_hash TEXT NOT NULL CHECK (observation_hash GLOB 'sha256:*'),
+        observed_at TEXT NOT NULL,
+        UNIQUE(remote_job_id, observation_cursor)
+      );
+
+      CREATE TABLE notification_outbox (
+        id TEXT PRIMARY KEY,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
+        remote_job_id TEXT REFERENCES remote_jobs(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN (
+          'input_requested','approval_requested','job_failed','job_cancelled','job_completed'
+        )),
+        dedupe_key TEXT NOT NULL UNIQUE,
+        payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+        payload_hash TEXT NOT NULL CHECK (payload_hash GLOB 'sha256:*'),
+        status TEXT NOT NULL CHECK (status IN ('pending','delivering','settled')),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        next_attempt_at TEXT NOT NULL,
+        lease_expires_at TEXT,
+        last_error TEXT,
+        settled_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX notification_outbox_due
+      ON notification_outbox(next_attempt_at, created_at, id)
+      WHERE status IN ('pending','delivering');
+
+      CREATE TRIGGER human_gates_binding_immutable
+      BEFORE UPDATE OF binding_json, binding_hash ON human_gates
+      WHEN OLD.binding_json IS NOT NULL
+        AND (NEW.binding_json IS NOT OLD.binding_json OR NEW.binding_hash IS NOT OLD.binding_hash)
+      BEGIN
+        SELECT RAISE(ABORT, 'human gate binding is immutable');
+      END;
+
+      CREATE TRIGGER reviews_binding_immutable
+      BEFORE UPDATE OF binding_json, binding_hash ON reviews
+      WHEN OLD.binding_json IS NOT NULL
+        AND (NEW.binding_json IS NOT OLD.binding_json OR NEW.binding_hash IS NOT OLD.binding_hash)
+      BEGIN
+        SELECT RAISE(ABORT, 'review binding is immutable');
+      END;
+    `,
+    after(database) {
+      const gateRows = database.prepare(`
+        SELECT human_gates.*, runs.workflow_id, runs.workflow_version, runs.policy_snapshot_hash,
+          (SELECT profile_hash FROM agent_invocations
+           WHERE agent_invocations.run_id = human_gates.run_id
+             AND (human_gates.stage_key IS NULL OR agent_invocations.stage_key = human_gates.stage_key)
+           ORDER BY sequence DESC, started_at DESC LIMIT 1) AS profile_hash
+        FROM human_gates JOIN runs ON runs.id = human_gates.run_id
+        WHERE human_gates.binding_json IS NULL
+      `).all() as Array<Record<string, unknown>>;
+      for (const row of gateRows) {
+        const json = bindingJson(row, "gate");
+        database.prepare("UPDATE human_gates SET binding_json = ?, binding_hash = ? WHERE id = ?")
+          .run(json, sha256(json), row.id as string);
+      }
+      const reviewRows = database.prepare(`
+        SELECT reviews.*, runs.workflow_id, runs.workflow_version, runs.policy_snapshot_hash,
+          (SELECT profile_hash FROM agent_invocations
+           WHERE agent_invocations.run_id = reviews.run_id
+           ORDER BY sequence DESC, started_at DESC LIMIT 1) AS profile_hash,
+          (SELECT stage_key FROM agent_invocations
+           WHERE agent_invocations.run_id = reviews.run_id
+           ORDER BY sequence DESC, started_at DESC LIMIT 1) AS invocation_stage_key
+        FROM reviews LEFT JOIN runs ON runs.id = reviews.run_id
+        WHERE reviews.binding_json IS NULL
+      `).all() as Array<Record<string, unknown>>;
+      for (const row of reviewRows) {
+        const json = bindingJson(row, "review");
+        database.prepare("UPDATE reviews SET binding_json = ?, binding_hash = ? WHERE id = ?")
+          .run(json, sha256(json), row.id as string);
+      }
+    },
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {
@@ -443,6 +606,7 @@ export function migrate(database: DatabaseSync): void {
       if (!applied) {
         const applies = migration.applies?.(database) !== false;
         if (applies) database.exec(migration.sql);
+        if (applies) migration.after?.(database);
         if (applies && migration.requiresForeignKeysOff) {
           const violations = database.prepare("PRAGMA foreign_key_check").all();
           if (violations.length > 0) throw new Error("Migration produced foreign key violations");

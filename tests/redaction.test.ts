@@ -28,4 +28,14 @@ describe("redactForPersistence", () => {
       count: 2,
     });
   });
+
+  it("redacts remote request and result-shaped values recursively", () => {
+    expect(redactForPersistence({
+      request: { prompt: "Bearer ghp_secret", cwd: "/workspace" },
+      observation: { result: { output: "xoxb-secret" } },
+    })).toEqual({
+      request: { prompt: "[REDACTED]", cwd: "/workspace" },
+      observation: { result: { output: "[REDACTED]" } },
+    });
+  });
 });
