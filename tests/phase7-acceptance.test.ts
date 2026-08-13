@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -40,6 +40,7 @@ const fixtureMatrix = [
     name: "legacy local profile and workflow compatibility",
     files: ["tests/provider-neutral-orchestration.test.ts"],
     testNamePattern: "runs one persisted Direct General definition unchanged across five profiles and legacy aliases",
+    guardNodeEgress: false,
   },
   {
     name: "legacy direct worker compatibility",
@@ -53,43 +54,89 @@ function networkGuard(): string {
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, "guard.mjs");
   writeFileSync(path, `
+import childProcess from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 
-const deny = () => {
-  throw new Error("Phase 7 fixture acceptance attempted a production network call");
+const sentinel = process.env.AGENTOS_PHASE7_EGRESS_SENTINEL;
+const deny = (kind) => () => {
+  if (sentinel) appendFileSync(sentinel, JSON.stringify({ kind }) + "\\n", "utf8");
+  throw new Error("Phase 7 fixture acceptance attempted guarded Node egress: " + kind);
 };
 
-globalThis.fetch = deny;
-net.Socket.prototype.connect = deny;
+globalThis.fetch = deny("fetch");
+net.Socket.prototype.connect = deny("net");
+for (const method of ["exec", "execFile", "execFileSync", "execSync", "fork", "spawn", "spawnSync"]) {
+  childProcess[method] = deny("child_process");
+}
+syncBuiltinESMExports();
 `, "utf8");
   return path;
+}
+
+function egressSentinel(): string {
+  const directory = mkdtempSync(join(tmpdir(), "agentos-phase7-egress-sentinel-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  return join(directory, "attempts.jsonl");
+}
+
+function caughtEgressProbe(kind: "fetch" | "net" | "child_process") {
+  const guard = networkGuard();
+  const directory = mkdtempSync(join(tmpdir(), "agentos-phase7-egress-probe-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  const sentinel = join(directory, "attempts.jsonl");
+  const probes = {
+    fetch: `try { await fetch("http://127.0.0.1:9/"); } catch {}`,
+    net: `
+      const net = await import("node:net");
+      try { net.createConnection({ host: "127.0.0.1", port: 9 }); } catch {}
+    `,
+    child_process: `
+      const { spawnSync } = await import("node:child_process");
+      try { spawnSync(process.execPath, ["--version"]); } catch {}
+    `,
+  };
+  const result = spawnSync(process.execPath, ["--input-type=module", "--import", guard, "--eval", probes[kind]], {
+    encoding: "utf8",
+    env: { ...process.env, AGENTOS_PHASE7_EGRESS_SENTINEL: sentinel },
+  });
+  return { result, sentinel };
 }
 
 function phase7FixtureMatrix() {
   const guard = networkGuard();
   const vitest = join(process.cwd(), "node_modules", "vitest", "vitest.mjs");
   const results = fixtureMatrix.map(({ name, files, ...selection }) => {
+    const guarded = !("guardNodeEgress" in selection) || selection.guardNodeEgress !== false;
+    const sentinel = egressSentinel();
     const args = [vitest, "run", ...files, "--no-file-parallelism"];
     if ("testNamePattern" in selection) args.push("--testNamePattern", selection.testNamePattern);
+    if (guarded) args.push("--pool=threads");
     const result = spawnSync(process.execPath, args, {
       cwd: process.cwd(),
       encoding: "utf8",
       env: {
         ...process.env,
-        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${guard}`.trim(),
+        ...(guarded ? {
+          AGENTOS_PHASE7_EGRESS_SENTINEL: sentinel,
+          NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${guard}`.trim(),
+        } : {}),
       },
       maxBuffer: 20 * 1024 * 1024,
     });
     return {
       name,
+      guarded,
       status: result.status,
       output: `${result.stdout}${result.stderr}`,
+      guardedEgressAttempts: existsSync(sentinel) ? readFileSync(sentinel, "utf8").trim().split("\n") : [],
     };
   });
   return {
     results,
-    noProductionNetworkCalls: results.every(({ output }) => (
-      !output.includes("attempted a production network call")
+    noGuardedNodeEgressAttempts: results.every(({ guarded, guardedEgressAttempts }) => (
+      !guarded || guardedEgressAttempts.length === 0
     )),
   };
 }
@@ -204,13 +251,27 @@ function createRemotePause(
 }
 
 describe("Phase 7 acceptance", () => {
+  it.each(["fetch", "net", "child_process"] as const)(
+    "records a caught %s attempt outside the guarded process",
+    (kind) => {
+      const { result, sentinel } = caughtEgressProbe(kind);
+      expect(result.status, result.stderr).toBe(0);
+      expect(existsSync(sentinel)).toBe(true);
+      expect(readFileSync(sentinel, "utf8")).toContain(kind);
+    },
+  );
+
   it("keeps legacy local profiles and all fixture remote acceptance cases deterministic", () => {
-    const { results, noProductionNetworkCalls } = phase7FixtureMatrix();
+    const { results, noGuardedNodeEgressAttempts } = phase7FixtureMatrix();
 
     for (const result of results) {
-      expect(result.status, `${result.name}\n${result.output}`).toBe(0);
+      expect(
+        result.status,
+        `${result.name}\nGuarded attempts: ${result.guardedEgressAttempts.join(", ")}\n${result.output}`,
+      ).toBe(0);
+      if (result.guarded) expect(result.guardedEgressAttempts, result.name).toEqual([]);
     }
-    expect(noProductionNetworkCalls).toBe(true);
+    expect(noGuardedNodeEgressAttempts).toBe(true);
   }, 120_000);
 
   it.each(["input", "plan", "output", "protected_action"] as const)(
