@@ -4776,7 +4776,10 @@ export class AgentRepository {
         WHERE next_attempt_at <= ? AND (
           (status = 'pending_dispatch' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
           OR (
-            status IN ('queued','running','waiting_for_human')
+            (
+              status IN ('queued','running')
+              OR (status = 'waiting_for_human' AND cancellation_requested_at IS NOT NULL)
+            )
             AND heartbeat_at IS NOT NULL AND heartbeat_at < ?
             AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
           )

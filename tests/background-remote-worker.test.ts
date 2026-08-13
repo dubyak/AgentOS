@@ -335,6 +335,54 @@ describe("background remote worker", () => {
     expect(repository.getWorkItem(local.id)?.state).toBe("needs_review");
   });
 
+  it("does not stale-reconcile an unanswered remote input wait or starve local work", async () => {
+    const localProfile = AGENT_PROFILES.find(({ id }) => id === "fake")!;
+    const { adapter, database, item, profiles, repository, runtimeDirectory } = fixture([{
+      status: "waiting_for_human",
+      result: {
+        status: "needs_input",
+        questions: [{ id: "scope", prompt: "Which scope?" }],
+        reason: "Scope is required",
+        suggestedAssumptions: [],
+      },
+    }], undefined, false, false, [localProfile]);
+    const worker = new Worker(repository, {
+      adapterRegistry: new AdapterRegistry([
+        adapter,
+        new FakeAdapter([{ status: "completed", output: "local after old wait", artifacts: [] }]),
+      ]),
+      profileRegistry: profiles,
+      runtimeDirectory,
+      pollMs: 1,
+    });
+    await worker.tick();
+    database.prepare(`
+      UPDATE remote_jobs
+      SET heartbeat_at = ?, next_attempt_at = ?, lease_expires_at = NULL
+    `).run("2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
+    const local = repository.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Local work after old remote wait",
+      workflow: "general",
+      mode: "direct",
+      classification: "internal",
+      payload: { prompt: "Local work after old remote wait" },
+      requested_engine: "fake",
+    });
+    repository.transition(local.id, "ready");
+
+    await worker.tick();
+
+    expect(database.prepare("SELECT status, retry_count FROM remote_jobs").get()).toEqual({
+      status: "waiting_for_human",
+      retry_count: 0,
+    });
+    expect(repository.listActiveNotifications().filter(({ kind }) => kind === "job_failed")).toEqual([]);
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_input");
+    expect(repository.getWorkItem(local.id)?.state).toBe("needs_review");
+  });
+
   it("resumes answered remote input once after database, repository, and adapter restart", async () => {
     const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-remote-input-restart-"));
     const databasePath = join(runtimeDirectory, "agentos.sqlite");
