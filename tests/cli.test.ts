@@ -724,6 +724,18 @@ fi
         fixtureOnly: true,
       },
       {
+        id: "cursor_cloud_fixture",
+        version: "1.0.0",
+        readiness: "unavailable",
+        reason: "Adapter cursor_fixture is not registered",
+        capabilities: ["planning", "coding", "execution", "background", "remote"],
+        providerFamily: "cursor",
+        executionLocation: "remote",
+        adapter: "cursor_fixture",
+        authMode: "fixture",
+        fixtureOnly: true,
+      },
+      {
         id: "openrouter_fixture",
         version: "1.0.0",
         readiness: "unavailable",

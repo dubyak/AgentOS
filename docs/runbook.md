@@ -17,6 +17,12 @@ AgentOS stores its database and install secret in `~/Library/Application Support
 export AGENTOS_DATA_DIR="/absolute/path/to/agentos-data"
 ```
 
+## Local-only security boundary
+
+AgentOS is supported only on `127.0.0.1:4310`. Do not expose it with a public bind, port forward, tunnel, reverse proxy, container port publication, or remote browser session. Phase 7 remote execution is a deterministic fixture rail for testing durable background work; it does not provide remote UI access, callbacks, webhooks, live providers, or production external notification delivery.
+
+Treat the runtime directory, database, backups, and `install-secret` as private to the local OS account. The local pairing URL contains a short-lived one-time token, not the installation secret. Do not copy either value into messages, tickets, logs, or URLs. A future non-local deployment requires the separately reviewed identity, authorization, TLS, replay protection, rate-limit, audit, revocation, and deployment controls in the [remote-access threat model](superpowers/specs/2026-08-13-remote-access-threat-model-design.md).
+
 ## Check the installation
 
 `doctor` is read-only. Before the first start it reports the missing database and secret; after start it checks the database, secret permissions, port, and required adapters. An occupied port passes only when the process responds as the authenticated AgentOS instance for this installation. Codex is required by default; set a comma-separated adapter list when the installation has different requirements:
