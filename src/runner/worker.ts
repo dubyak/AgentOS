@@ -32,8 +32,16 @@ import {
   type AgentInvocationRecord,
   type FinishRunInput,
   type ProcessRecoveryOutcome,
+  type RemoteJobRecord,
 } from "../db/repository.js";
-import type { AgentAdapter, AgentRequest, AgentResult, ProcessIdentity } from "./adapter.js";
+import {
+  parseRemoteExecutionObservation,
+  type AgentAdapter,
+  type AgentRequest,
+  type AgentResult,
+  type ProcessIdentity,
+  type RemoteExecutionObservation,
+} from "./adapter.js";
 import { AdapterRegistry, defaultAdapterRegistry } from "./adapter-registry.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
@@ -101,6 +109,7 @@ const DEFAULT_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 
 class UnsupportedAdapterError extends Error {}
+class RemoteExecutionDeferredError extends Error {}
 
 export function getAdapter(name: string): AgentAdapter {
   switch (name) {
@@ -589,9 +598,14 @@ export class Worker {
   ): Promise<{ profile: ResolvedAgentProfile; invocation: AgentInvocationRecord }> {
     const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
     try {
+      const requestedProfile = this.profiles.find(({ id }) => id === claim.workItem.requested_engine);
+      const requiredCapabilities = requestedProfile?.executionLocation === "remote"
+        && !spec.requiredCapabilities.includes("background")
+        ? [...spec.requiredCapabilities, "background"]
+        : spec.requiredCapabilities;
       const profile = spec.resolvedProfile ?? this.profileRegistry.resolve({
         role: spec.role,
-        requiredCapabilities: spec.requiredCapabilities,
+        requiredCapabilities,
         classification: claim.workItem.classification ?? "internal",
         requestedEngine: claim.workItem.requested_engine,
       }, availability);
@@ -648,6 +662,26 @@ export class Worker {
     const pendingInput = this.repository.listHumanGates(workItemId)
       .filter((gate) => gate.status === "pending")
       .at(-1);
+    const remoteJobs = this.repository.listRemoteJobs(workItemId)
+      .filter(({ terminalAt }) => terminalAt === undefined);
+    if (remoteJobs.length > 0) {
+      for (const job of remoteJobs) this.repository.requestRemoteCancellation(job.id);
+      if (pendingInput !== undefined) {
+        this.repository.cancelInputGate(
+          pendingInput.id,
+          pendingInput.requestHash,
+          "remote_cancellation",
+          pendingInput.binding,
+        );
+      }
+      const operation = this.activeTick;
+      if (operation && this.activeWorkItemId === workItemId) {
+        await operation;
+      } else {
+        await this.runTick();
+      }
+      return true;
+    }
     if (pendingInput !== undefined) {
       this.repository.cancelInputGate(pendingInput.id, pendingInput.requestHash);
       return true;
@@ -747,7 +781,187 @@ export class Worker {
     }
   }
 
+  private remoteFailureObservation(
+    job: RemoteJobRecord,
+    error: unknown,
+  ): RemoteExecutionObservation {
+    const errorSummary = redactedText(
+      this.repository,
+      error instanceof Error ? error.message : String(error),
+      MAX_AGENT_ERROR_LENGTH,
+    ) ?? "Remote execution protocol error";
+    return {
+      remoteJobId: job.providerJobId ?? `invalid-${job.id}`,
+      cursor: (job.observationCursor ?? -1) + 1,
+      status: "failed",
+      result: {
+        status: "failed",
+        output: "",
+        error: "Remote execution protocol error",
+        transient: false,
+        diagnostics: [errorSummary],
+      },
+    };
+  }
+
+  private async applyRemoteObservation(job: RemoteJobRecord): Promise<boolean> {
+    const invocation = this.repository.listAgentInvocations(job.workItemId, job.runId)
+      .find(({ id }) => id === job.invocationId);
+    if (invocation?.status !== "running") return true;
+    const result = job.result ?? (job.status === "failed"
+      ? failedAgentResult(job.failureReason ?? "Remote execution failed", false)
+      : undefined);
+    if (result === undefined) return true;
+    if (result.status === "cancelled") {
+      const pendingInput = this.repository.listHumanGates(job.workItemId)
+        .filter((gate) => gate.runId === job.runId && gate.status === "pending")
+        .at(-1);
+      if (pendingInput !== undefined) {
+        this.repository.cancelInputGate(
+          pendingInput.id,
+          pendingInput.requestHash,
+          "remote_cancellation",
+          pendingInput.binding,
+        );
+        return true;
+      }
+      const pendingReview = this.repository.listReviews(job.workItemId)
+        .filter((review) => review.runId === job.runId && review.status === "pending")
+        .at(-1);
+      if (pendingReview !== undefined) {
+        this.repository.cancelPendingReview(
+          pendingReview.id,
+          pendingReview.payloadHash,
+          "remote_cancellation",
+          pendingReview.binding,
+        );
+        return true;
+      }
+    }
+    const claim = this.repository.claimRemoteJobContinuation(job.id, { leaseMs: this.leaseMs });
+    const settledInvocation = this.repository.finishAgentInvocation(
+      invocation.id,
+      claim.run.id,
+      claim.run.attemptToken,
+      {
+        status: result.status,
+        errorSummary: invocationErrorSummary(result),
+        result,
+      },
+    );
+    return this.processClaim(claim, {
+      reuseDirectory: true,
+      recovered: true,
+      recoverArticleOutput: false,
+      recoveredInvocation: settledInvocation,
+    });
+  }
+
+  private async processRemoteJob(): Promise<boolean> {
+    const now = new Date();
+    const reconciled = this.repository.reconcileRemoteJobs(now);
+    const reconciledTerminal = reconciled.find(({ terminalAt, invocationId, workItemId, runId }) => (
+      terminalAt !== undefined
+      && this.repository.listAgentInvocations(workItemId, runId)
+        .some(({ id, status }) => id === invocationId && status === "running")
+    ));
+    if (reconciledTerminal !== undefined) return this.applyRemoteObservation(reconciledTerminal);
+
+    const persistedTerminal = this.repository.listRemoteJobs().find(({ terminalAt, invocationId, workItemId, runId }) => (
+      terminalAt !== undefined
+      && this.repository.listAgentInvocations(workItemId, runId)
+        .some(({ id, status }) => id === invocationId && status === "running")
+    ));
+    if (persistedTerminal !== undefined) return this.applyRemoteObservation(persistedTerminal);
+
+    const claimed = this.repository.claimDueRemoteJob(now, this.leaseMs);
+    if (claimed === undefined) return reconciled.length > 0;
+    const invocation = this.repository.listAgentInvocations(claimed.workItemId, claimed.runId)
+      .find(({ id }) => id === claimed.invocationId);
+    if (invocation?.profileSnapshot === undefined) {
+      const failed = this.remoteFailureObservation(claimed, "Remote invocation provenance is unavailable");
+      const recorded = claimed.status === "pending_dispatch"
+        ? this.repository.markRemoteDispatch(claimed.id, failed)
+        : this.repository.recordRemoteObservation(claimed.id, failed);
+      return this.applyRemoteObservation(recorded);
+    }
+    const adapter = this.adapterRegistry.resolveRemote(invocation.profileSnapshot);
+    const availability = await adapter.availability(invocation.profileSnapshot);
+    if (availability.status !== "ready") {
+      this.persistWorkerFailure("remote_adapter_unavailable", availability.reason, {
+        workItemId: claimed.workItemId,
+        runId: claimed.runId,
+      });
+      const failed = this.repository.recordRemoteAttemptFailure(claimed.id, availability.reason, now);
+      return failed.terminalAt === undefined ? true : this.applyRemoteObservation(failed);
+    }
+
+    if (claimed.status === "waiting_for_human" && claimed.cancellationRequestedAt === undefined) {
+      this.repository.markRemoteHeartbeat(claimed.id, {
+        now,
+        nextAttemptAt: new Date(now.getTime() + this.pollMs).toISOString(),
+      });
+      return true;
+    }
+
+    let rawObservation: unknown;
+    try {
+      rawObservation = claimed.status === "pending_dispatch"
+        ? await adapter.submitRemote(claimed.request)
+        : claimed.cancellationRequestedAt !== undefined
+          ? await adapter.cancelRemote({
+              remoteJobId: claimed.providerJobId!,
+              idempotencyKey: `${claimed.idempotencyKey}:cancel`,
+            })
+          : await adapter.pollRemote({
+              remoteJobId: claimed.providerJobId!,
+              cursor: claimed.observationCursor! + 1,
+            });
+    } catch (error) {
+      this.persistWorkerFailure("remote_adapter", error, {
+        workItemId: claimed.workItemId,
+        runId: claimed.runId,
+      });
+      const failed = this.repository.recordRemoteAttemptFailure(claimed.id, error, now);
+      return failed.terminalAt === undefined ? true : this.applyRemoteObservation(failed);
+    }
+
+    let observation: RemoteExecutionObservation;
+    try {
+      observation = parseRemoteExecutionObservation(rawObservation);
+    } catch (error) {
+      const failed = this.remoteFailureObservation(claimed, error);
+      const recorded = claimed.status === "pending_dispatch"
+        ? this.repository.markRemoteDispatch(claimed.id, failed, { now })
+        : this.repository.recordRemoteObservation(claimed.id, failed, { now });
+      return this.applyRemoteObservation(recorded);
+    }
+
+    let recorded: RemoteJobRecord;
+    try {
+      const options = {
+        now,
+        nextAttemptAt: now.toISOString(),
+      };
+      recorded = claimed.status === "pending_dispatch"
+        ? this.repository.markRemoteDispatch(claimed.id, observation, options)
+        : this.repository.recordRemoteObservation(claimed.id, observation, options);
+    } catch (error) {
+      const failed = this.remoteFailureObservation(claimed, error);
+      recorded = claimed.status === "pending_dispatch"
+        ? this.repository.markRemoteDispatch(claimed.id, failed, { now })
+        : this.repository.recordRemoteObservation(claimed.id, failed, { now });
+    }
+    if (
+      recorded.status === "queued"
+      || recorded.status === "running"
+      || recorded.status === "pending_dispatch"
+    ) return true;
+    return this.applyRemoteObservation(recorded);
+  }
+
   private async processNext(): Promise<boolean> {
+    if (await this.processRemoteJob()) return true;
     let resumedClaim: ClaimedRun | undefined;
     let recoveredInvocation: AgentInvocationRecord | undefined;
     let recoveredArticleOutput = false;
@@ -1102,6 +1316,7 @@ export class Worker {
     let workflowContextPack: WorkflowPackContext | undefined;
     let articleResult: CompletedArticleWorkflow | undefined;
     let preparationInput: FinishRunInput | undefined;
+    let remoteDeferred = false;
     let recoveredInvocation = options.recoveredInvocation;
     let researchExecutionInvocationId: string | undefined;
     let workflowPackExecutionInvocationId: string | undefined;
@@ -1336,13 +1551,128 @@ export class Worker {
                   invocationResult = { status: "cancelled", output: "" };
                 } else {
                   const adapter = this.adapterRegistry.resolve(profile.profile);
-                  invocationResult = normalizedAgentResult(await adapter.start(
-                    request,
-                    controller.signal,
-                    profile,
-                  ));
+                  if (profile.profile.executionLocation === "remote") {
+                    const remoteAdapter = this.adapterRegistry.resolveRemote(profile.profile);
+                    const idempotencyKey = `remote:${invocation.id}`;
+                    const remoteJob = this.repository.createOrGetRemoteJob({
+                      invocationId: invocation.id,
+                      idempotencyKey,
+                      request: {
+                        idempotencyKey,
+                        prompt: request.prompt,
+                        cwd: request.cwd,
+                        homeDirectory: request.homeDirectory,
+                        timeoutMs: request.timeoutMs,
+                        maxOutputBytes: request.maxOutputBytes,
+                      },
+                    });
+                    const claimedRemoteJob = this.repository.claimDueRemoteJob(new Date(), this.leaseMs);
+                    if (claimedRemoteJob?.id !== remoteJob.id) {
+                      throw new Error("Remote dispatch could not claim its persisted request");
+                    }
+                    let rawObservation: unknown;
+                    try {
+                      rawObservation = await remoteAdapter.submitRemote(remoteJob.request);
+                    } catch (error) {
+                      this.persistWorkerFailure("remote_submit", error, {
+                        workItemId: claim.workItem.id,
+                        runId: claim.run.id,
+                      });
+                      this.repository.recordRemoteAttemptFailure(remoteJob.id, error);
+                      this.repository.pauseRunForRemoteJob(
+                        remoteJob.id,
+                        claim.run.id,
+                        claim.run.attemptToken,
+                      );
+                      remoteDeferred = true;
+                      throw new RemoteExecutionDeferredError();
+                    }
+                    let observation: RemoteExecutionObservation;
+                    try {
+                      observation = parseRemoteExecutionObservation(rawObservation);
+                    } catch (error) {
+                      const recorded = this.repository.markRemoteDispatch(
+                        remoteJob.id,
+                        this.remoteFailureObservation(remoteJob, error),
+                      );
+                      invocationResult = recorded.result!;
+                      const settledInvocation = this.repository.finishAgentInvocation(
+                        invocation.id,
+                        claim.run.id,
+                        claim.run.attemptToken,
+                        {
+                          status: invocationResult.status,
+                          errorSummary: invocationErrorSummary(invocationResult),
+                          result: invocationResult,
+                        },
+                      );
+                      if (settledInvocation.result === undefined) {
+                        throw new Error("Settled remote invocation has no result checkpoint");
+                      }
+                      return settledInvocation.result;
+                    }
+                    let recorded: RemoteJobRecord;
+                    try {
+                      recorded = this.repository.markRemoteDispatch(remoteJob.id, observation, {
+                        nextAttemptAt: new Date().toISOString(),
+                      });
+                    } catch (error) {
+                      recorded = this.repository.markRemoteDispatch(
+                        remoteJob.id,
+                        this.remoteFailureObservation(remoteJob, error),
+                      );
+                    }
+                    if (recorded.cancellationRequestedAt !== undefined && recorded.terminalAt === undefined) {
+                      let rawCancellation: unknown;
+                      try {
+                        rawCancellation = await remoteAdapter.cancelRemote({
+                          remoteJobId: recorded.providerJobId!,
+                          idempotencyKey: `${recorded.idempotencyKey}:cancel`,
+                        });
+                      } catch (error) {
+                        this.persistWorkerFailure("remote_cancel", error, {
+                          workItemId: claim.workItem.id,
+                          runId: claim.run.id,
+                        });
+                        this.repository.pauseRunForRemoteJob(
+                          recorded.id,
+                          claim.run.id,
+                          claim.run.attemptToken,
+                        );
+                        remoteDeferred = true;
+                        throw new RemoteExecutionDeferredError();
+                      }
+                      let cancelled: RemoteExecutionObservation;
+                      try {
+                        cancelled = parseRemoteExecutionObservation(rawCancellation);
+                        recorded = this.repository.recordRemoteObservation(recorded.id, cancelled);
+                      } catch (error) {
+                        recorded = this.repository.recordRemoteObservation(
+                          recorded.id,
+                          this.remoteFailureObservation(recorded, error),
+                        );
+                      }
+                    }
+                    if (recorded.result === undefined) {
+                      this.repository.pauseRunForRemoteJob(
+                        recorded.id,
+                        claim.run.id,
+                        claim.run.attemptToken,
+                      );
+                      remoteDeferred = true;
+                      throw new RemoteExecutionDeferredError();
+                    }
+                    invocationResult = recorded.result;
+                  } else {
+                    invocationResult = normalizedAgentResult(await adapter.start(
+                      request,
+                      controller.signal,
+                      profile,
+                    ));
+                  }
                 }
               } catch (error) {
+                if (error instanceof RemoteExecutionDeferredError) throw error;
                 invocationResult = failedAgentResult(error, true);
               }
               if (activeWorkflowPack?.workflowId === "article") {
@@ -1614,7 +1944,11 @@ export class Worker {
               );
             }
           } catch (error) {
-            result = failedAgentResult(error, !versionedStagedWorkflow);
+            if (error instanceof RemoteExecutionDeferredError) {
+              remoteDeferred = true;
+            } else {
+              result = failedAgentResult(error, !versionedStagedWorkflow);
+            }
           }
         }
 
@@ -1650,6 +1984,7 @@ export class Worker {
 
     try {
       if (fenced) return true;
+      if (remoteDeferred) return true;
       if (this.stopping) {
         try {
           this.repository.interruptRun(claim.run.id, claim.run.attemptToken);

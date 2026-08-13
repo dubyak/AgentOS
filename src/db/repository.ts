@@ -4452,6 +4452,121 @@ export class AgentRepository {
     });
   }
 
+  listRemoteJobs(workItemId?: string): RemoteJobRecord[] {
+    const rows = workItemId === undefined
+      ? this.database.prepare("SELECT * FROM remote_jobs ORDER BY created_at, id").all()
+      : this.database.prepare(`
+          SELECT * FROM remote_jobs
+          WHERE work_item_id = ?
+          ORDER BY created_at, id
+        `).all(workItemId);
+    return rows.map(mapRemoteJob);
+  }
+
+  pauseRunForRemoteJob(id: string, runId: string, attemptToken: string, now = new Date()): RunRecord {
+    return transaction(this.database, () => {
+      const timestamp = now.toISOString();
+      const run = this.requireActiveRunAttempt(runId, attemptToken, timestamp);
+      const job = this.requireRemoteJob(id);
+      if (job.runId !== run.id || job.workItemId !== run.workItemId || job.terminalAt !== undefined) {
+        throw new Error("Remote job does not belong to the active run");
+      }
+      const invocation = this.listAgentInvocations(job.workItemId, job.runId)
+        .find(({ id: invocationId }) => invocationId === job.invocationId);
+      if (invocation?.status !== "running" || invocation.executionLocation !== "remote") {
+        throw new Error("Remote job has no active remote invocation");
+      }
+      const updated = this.database.prepare(`
+        UPDATE runs
+        SET status = 'running', process_id = NULL, process_group_id = NULL,
+            process_started_at = NULL, process_ownership_token = NULL,
+            lease_expires_at = NULL, updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND status IN ('claimed','running')
+          AND lease_expires_at IS NOT NULL
+      `).run(timestamp, run.id, attemptToken);
+      if (updated.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(run.workItemId, run.id, "run.remote_waiting", {
+        remote_job_id: job.id,
+      }, timestamp);
+      return this.requireRun(run.id);
+    });
+  }
+
+  claimRemoteJobContinuation(
+    id: string,
+    options: { now?: Date; leaseMs?: number } = {},
+  ): ClaimedRun {
+    return transaction(this.database, () => {
+      const timestamp = (options.now ?? new Date()).toISOString();
+      const leaseMs = options.leaseMs ?? 30_000;
+      if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error("Run lease must be positive");
+      const job = this.requireRemoteJob(id);
+      if (job.status !== "waiting_for_human" && job.terminalAt === undefined) {
+        throw new Error("Remote job has no actionable observation");
+      }
+      const invocationRow = this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?").get(job.invocationId);
+      if (!invocationRow) throw new Error(`Agent invocation not found: ${job.invocationId}`);
+      const invocation = mapAgentInvocation(invocationRow);
+      if (invocation.status !== "running" || invocation.executionLocation !== "remote") {
+        throw new Error("Remote continuation requires an active remote invocation");
+      }
+      const run = this.requireRun(job.runId);
+      const item = this.requireWorkItem(job.workItemId);
+      if (
+        run.workItemId !== item.id
+        || run.status !== "running"
+        || run.leaseExpiresAt !== undefined
+        || !["running", "needs_input", "needs_review"].includes(item.state)
+      ) {
+        throw new RunAttemptNotActiveError();
+      }
+      const stageRow = this.database.prepare(`
+        SELECT * FROM run_stages WHERE run_id = ? AND stage_key = ?
+      `).get(run.id, invocation.stageKey);
+      if (!stageRow) throw new Error(`Run stage not found: ${invocation.stageKey}`);
+      const stage = mapRunStage(stageRow);
+      if (stage.kind !== "agent" || (stage.status !== "running" && stage.status !== "waiting_for_human")) {
+        throw new Error("Remote invocation stage is not waiting for reconciliation");
+      }
+
+      this.database.prepare(`
+        UPDATE human_gates
+        SET status = 'cancelled', resolved_at = ?, resolved_by = 'remote_reconciliation'
+        WHERE run_id = ? AND status = 'pending'
+      `).run(timestamp, run.id);
+      this.database.prepare(`
+        UPDATE reviews
+        SET status = 'rejected', decided_at = ?, decided_by = 'remote_reconciliation',
+            decision_note = 'Remote execution reconciled'
+        WHERE run_id = ? AND status = 'pending'
+      `).run(timestamp, run.id);
+      this.database.prepare(`
+        UPDATE run_stages
+        SET status = 'retrying', started_at = NULL,
+            attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END
+        WHERE id = ? AND status IN ('running','waiting_for_human')
+      `).run(stage.id);
+      const attemptToken = randomUUID();
+      const leaseExpiresAt = new Date(Date.parse(timestamp) + leaseMs).toISOString();
+      const updatedRun = this.database.prepare(`
+        UPDATE runs
+        SET attempt_token = ?, lease_expires_at = ?, updated_at = ?
+        WHERE id = ? AND attempt_token = ? AND status = 'running' AND lease_expires_at IS NULL
+      `).run(attemptToken, leaseExpiresAt, timestamp, run.id, run.attemptToken);
+      if (updatedRun.changes !== 1) throw new RunAttemptNotActiveError();
+      const updatedWork = this.database.prepare(`
+        UPDATE work_items SET state = 'running', updated_at = ?
+        WHERE id = ? AND state IN ('running','needs_input','needs_review')
+      `).run(timestamp, item.id);
+      if (updatedWork.changes !== 1) throw new RunAttemptNotActiveError();
+      this.appendEvent(item.id, run.id, "run.remote_reconciled", {
+        remote_job_id: job.id,
+        remote_status: job.status,
+      }, timestamp);
+      return { run: this.requireRun(run.id), workItem: this.requireWorkItem(item.id) };
+    });
+  }
+
   markRemoteDispatch(
     id: string,
     observation: RemoteExecutionObservation,
@@ -4604,6 +4719,39 @@ export class AgentRepository {
             next_attempt_at = ?, updated_at = ? WHERE id = ?
       `).run(timestamp, timestamp, timestamp, id);
       return this.requireRemoteJob(id);
+    });
+  }
+
+  recordRemoteAttemptFailure(id: string, input: unknown, now = new Date()): RemoteJobRecord {
+    return transaction(this.database, () => {
+      const job = this.requireRemoteJob(id);
+      if (job.terminalAt !== undefined) return job;
+      const timestamp = now.toISOString();
+      const reason = String(this.redact(input instanceof Error ? input.message : String(input))).slice(0, 2_000);
+      if (job.retryCount === 3) {
+        this.database.prepare(`
+          UPDATE remote_jobs
+          SET status = 'failed', next_attempt_at = ?, lease_expires_at = NULL,
+              failure_reason = ?, terminal_at = ?, updated_at = ? WHERE id = ?
+        `).run(timestamp, reason, timestamp, timestamp, job.id);
+        this.insertNotification({
+          kind: "job_failed",
+          workItemId: job.workItemId,
+          runId: job.runId,
+          remoteJobId: job.id,
+          dedupeKey: `job_failed:${job.id}`,
+          payload: { remote_job_id: job.id, status: "failed", reason },
+        }, timestamp);
+      } else {
+        const retryCount = job.retryCount + 1;
+        const nextAttemptAt = new Date(now.getTime() + (2 ** (retryCount - 1)) * 1_000).toISOString();
+        this.database.prepare(`
+          UPDATE remote_jobs
+          SET retry_count = ?, next_attempt_at = ?, lease_expires_at = NULL,
+              failure_reason = ?, updated_at = ? WHERE id = ?
+        `).run(retryCount, nextAttemptAt, reason, timestamp, job.id);
+      }
+      return this.requireRemoteJob(job.id);
     });
   }
 
