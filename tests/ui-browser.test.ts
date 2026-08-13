@@ -224,7 +224,6 @@ describe("operational Kanban browser", () => {
         canonical_url: "https://example.com/test-article",
         captured_at: "2026-08-05T14:30:00.000Z",
         capture_channel: "openclaw",
-        legacy_marker: true,
       },
       requested_engine: "fake",
       classification: "internal",
@@ -233,6 +232,13 @@ describe("operational Kanban browser", () => {
     articleItemId = articleItem.id;
     repository.transition(articleItem.id, "ready");
     const articleRun = repository.claimNext({ engine: "fake" })!;
+    database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(articleRun.run.id);
+    database.prepare(`
+      UPDATE runs
+      SET workflow_id = NULL, workflow_version = NULL, selected_mode = NULL, resolved_mode = NULL,
+          policy_snapshot_json = NULL, policy_snapshot_hash = NULL, yolo = 0, reduced_deliberation = 0
+      WHERE id = ?
+    `).run(articleRun.run.id);
     const articleArtifactDirectory = join(directory, "runs", articleRun.run.id, "published", "wiki", "sources");
     mkdirSync(articleArtifactDirectory, { recursive: true });
     const articleArtifactPath = join(articleArtifactDirectory, "test-article--aaaaaaaaaaaa.md");

@@ -384,6 +384,8 @@ describe("article workflow orchestration", () => {
       }, {
         snapshot: "required",
         workflowPackContractHash: ARTICLE_WORKFLOW_PACK.contractHash,
+        resultContractVersion: ARTICLE_WORKFLOW_PACK.resultContractVersion,
+        resultContractFingerprint: ARTICLE_WORKFLOW_PACK.resultContractFingerprint,
       });
       new ArticleWorkflow({
         vaultRoot: fixture.vaultRoot,
@@ -1208,6 +1210,11 @@ describe("article workflow orchestration", () => {
       "obsidian.markdown",
     ]);
     for (const artifact of artifacts) expect(statSync(artifact.path).mode & 0o777).toBe(0o400);
+    expect(JSON.parse(readFileSync(artifacts[0]!.path, "utf8"))).toMatchObject({
+      workflow_pack_contract_sha256: ARTICLE_WORKFLOW_PACK.contractHash,
+      result_contract_version: ARTICLE_WORKFLOW_PACK.resultContractVersion,
+      result_contract_sha256: ARTICLE_WORKFLOW_PACK.resultContractFingerprint,
+    });
     expect(readFileSync(artifacts[1]!.path, "utf8")).toContain(ARTICLE_MANIFEST_START);
     expect(artifacts[1]!.metadata).toMatchObject({
       result_status: "completed",
@@ -1217,6 +1224,9 @@ describe("article workflow orchestration", () => {
       bytes: Buffer.byteLength(manifestOutput(), "utf8"),
       run_id: invocation.runId,
       execution_invocation_id: invocation.id,
+      workflow_pack_contract_sha256: ARTICLE_WORKFLOW_PACK.contractHash,
+      result_contract_version: ARTICLE_WORKFLOW_PACK.resultContractVersion,
+      result_contract_sha256: ARTICLE_WORKFLOW_PACK.resultContractFingerprint,
     });
     const manifestBytes = readFileSync(artifacts[2]!.path, "utf8");
     expect(JSON.parse(manifestBytes)).toMatchObject({
@@ -1229,6 +1239,9 @@ describe("article workflow orchestration", () => {
       raw_output_sha256: sha256(manifestOutput()),
       run_id: invocation.runId,
       execution_invocation_id: invocation.id,
+      workflow_pack_contract_sha256: ARTICLE_WORKFLOW_PACK.contractHash,
+      result_contract_version: ARTICLE_WORKFLOW_PACK.resultContractVersion,
+      result_contract_sha256: ARTICLE_WORKFLOW_PACK.resultContractFingerprint,
     });
     expect(fixture.repository.listReviews(fixture.item.id)[0]?.payload).toMatchObject({
       output: "Published article knowledge.",
@@ -1238,6 +1251,9 @@ describe("article workflow orchestration", () => {
         raw_output_sha256: sha256(manifestOutput()),
         manifest_artifact_id: artifacts[2]!.id,
         manifest_sha256: sha256(manifestBytes),
+        workflow_pack_contract_sha256: ARTICLE_WORKFLOW_PACK.contractHash,
+        result_contract_version: ARTICLE_WORKFLOW_PACK.resultContractVersion,
+        result_contract_sha256: ARTICLE_WORKFLOW_PACK.resultContractFingerprint,
       },
     });
     const eventTypes = fixture.repository.events(fixture.item.id).map(({ type }) => type);

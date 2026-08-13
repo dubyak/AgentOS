@@ -27,6 +27,7 @@ import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.
 import { decideSideEffect } from "../src/core/side-effect-policy.js";
 import { GENERAL_WORKFLOW_V1, GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 import { loadWorkflowPackContext } from "../src/workflows/pack-context.js";
+import { CODING_WORKFLOW_PACK } from "../src/workflows/pack.js";
 
 const cleanups: Array<() => void> = [];
 const readyFakeAdapter = {
@@ -1595,9 +1596,19 @@ describe("Worker", () => {
     expect(adapter.prompts).toHaveLength(2);
     expect(repo.listRuns(item.id)[0]?.errorSummary).toBeUndefined();
     expect(repo.getWorkItem(item.id)?.state).toBe("needs_review");
-    expect(resultArtifact.metadata).toMatchObject({ execution_invocation_id: expect.any(String) });
+    expect(resultArtifact.metadata).toMatchObject({
+      execution_invocation_id: expect.any(String),
+      pack_contract_sha256: CODING_WORKFLOW_PACK.contractHash,
+      result_contract_version: CODING_WORKFLOW_PACK.resultContractVersion,
+      result_contract_sha256: CODING_WORKFLOW_PACK.resultContractFingerprint,
+    });
     expect(outputReview.payload).toMatchObject({
-      workflow_pack_result: { invocation_id: resultArtifact.metadata && expect.any(String) },
+      workflow_pack_result: {
+        invocation_id: resultArtifact.metadata && expect.any(String),
+        pack_contract_sha256: CODING_WORKFLOW_PACK.contractHash,
+        result_contract_version: CODING_WORKFLOW_PACK.resultContractVersion,
+        result_contract_sha256: CODING_WORKFLOW_PACK.resultContractFingerprint,
+      },
     });
     expect(JSON.stringify({
       artifact: readFileSync(resultArtifact.path, "utf8"),
@@ -1605,7 +1616,13 @@ describe("Worker", () => {
       run: repo.listRuns(item.id)[0]?.output,
     })).not.toContain("pack-secret");
     const reviewOutput = (outputReview.payload as { output: string }).output;
-    expect(reviewOutput).toBe(JSON.stringify(JSON.parse(readFileSync(resultArtifact.path, "utf8")).output));
+    const resultCheckpoint = JSON.parse(readFileSync(resultArtifact.path, "utf8"));
+    expect(reviewOutput).toBe(JSON.stringify(resultCheckpoint.output));
+    expect(resultCheckpoint).toMatchObject({
+      pack_contract_sha256: CODING_WORKFLOW_PACK.contractHash,
+      result_contract_version: CODING_WORKFLOW_PACK.resultContractVersion,
+      result_contract_sha256: CODING_WORKFLOW_PACK.resultContractFingerprint,
+    });
     expect(resultArtifact.metadata).toMatchObject({
       output_sha256: createHash("sha256").update(reviewOutput).digest("hex"),
     });
@@ -1872,6 +1889,43 @@ describe("Worker", () => {
       expect.objectContaining({
         type: "work.rejected",
         data: { reason: "Workflow slack_task does not support planning mode plan" },
+      }),
+    ]));
+    expect(repo.getWorkItem(valid.id)?.state).toBe("needs_review");
+    expect(adapter.calls).toBe(1);
+  });
+
+  it("blocks a pack-shaped Slack payload with an unknown field and advances FIFO without a launch", async () => {
+    const { repo, database, directory } = createStore();
+    const invalid = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Invalid Slack pack payload",
+      workflow: "slack_task",
+      payload: {
+        instructions: "Draft the response.",
+        work_item: "Respond to the launch question.",
+        slack_thread: [{ ts: "1723420800.000100", author: "Maya", text: "Can we share timing?" }],
+        channel_policy: { channel: "#launch-updates", guidance: "Use approved facts only." },
+        unknown_field: "must not downgrade",
+      },
+      requested_engine: "fake",
+    });
+    repo.transition(invalid.id, "ready");
+    database.prepare("UPDATE work_items SET created_at = ? WHERE id = ?")
+      .run("2026-08-12T00:00:00.000Z", invalid.id);
+    const valid = enqueue(repo);
+    const adapter = new StubAdapter([{ status: "completed", artifacts: [], output: "valid result" }]);
+
+    await expect(new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick()).resolves.toBe(true);
+
+    expect(repo.getWorkItem(invalid.id)?.state).toBe("blocked");
+    expect(repo.listRuns(invalid.id)).toEqual([]);
+    expect(repo.listAgentInvocations(invalid.id)).toEqual([]);
+    expect(repo.events(invalid.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "work.rejected",
+        data: { reason: "Slack workflow pack payload is invalid" },
       }),
     ]));
     expect(repo.getWorkItem(valid.id)?.state).toBe("needs_review");

@@ -14,7 +14,7 @@ import { z } from "zod";
 
 import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redaction.js";
 import { articlePayloadSchema } from "../article/context-pack.js";
-import { parseArticleAgentOutput } from "../article/manifest.js";
+import { parseArticleAgentOutputForContract } from "../article/manifest.js";
 import {
   parseIntakeEnvelope,
   type IntakeEnvelope,
@@ -54,7 +54,7 @@ import {
   type ResolvedWorkflowPolicy,
 } from "../workflows/policy.js";
 import { type WorkflowPack, workflowPack, workflowPackForDefinition } from "../workflows/pack.js";
-import { supportsWorkflowPackPayload } from "../workflows/pack-context.js";
+import { classifyWorkflowPackPayload } from "../workflows/pack-context.js";
 import {
   parseWorkflowPackResultArtifact,
   type WorkflowPackResultArtifact,
@@ -131,6 +131,9 @@ const workflowPackResultArtifactMetadataSchema = z.object({
   output_sha256: artifactSha256Schema,
   run_id: z.string().min(1),
   execution_invocation_id: z.string().min(1),
+  pack_contract_sha256: artifactSha256Schema,
+  result_contract_version: z.string().min(1),
+  result_contract_sha256: artifactSha256Schema,
 }).strict();
 
 const articleReviewPayloadSchema = z.strictObject({
@@ -142,6 +145,9 @@ const articleReviewPayloadSchema = z.strictObject({
     raw_output_sha256: artifactSha256Schema,
     manifest_artifact_id: z.string().min(1),
     manifest_sha256: artifactSha256Schema,
+    workflow_pack_contract_sha256: artifactSha256Schema,
+    result_contract_version: z.string().min(1),
+    result_contract_sha256: artifactSha256Schema,
   }),
 });
 
@@ -155,6 +161,9 @@ const articleRawArtifactMetadataSchema = z.strictObject({
   bytes: z.number().int().nonnegative(),
   run_id: z.string().min(1),
   execution_invocation_id: z.string().min(1),
+  workflow_pack_contract_sha256: artifactSha256Schema,
+  result_contract_version: z.string().min(1),
+  result_contract_sha256: artifactSha256Schema,
 });
 
 const articleManifestArtifactMetadataSchema = z.strictObject({
@@ -167,6 +176,9 @@ const articleManifestArtifactMetadataSchema = z.strictObject({
   raw_output_sha256: artifactSha256Schema,
   run_id: z.string().min(1),
   execution_invocation_id: z.string().min(1),
+  workflow_pack_contract_sha256: artifactSha256Schema,
+  result_contract_version: z.string().min(1),
+  result_contract_sha256: artifactSha256Schema,
 });
 
 const frozenPlanLimitSchema = z.object({
@@ -900,10 +912,26 @@ function claimWorkflowDefinition(
   yolo: boolean,
   payload: unknown,
 ): WorkflowDefinition | undefined {
-  if (workflowPack(workflowId) !== undefined && !supportsWorkflowPackPayload(workflowId, payload)) {
-    return undefined;
+  if (workflowPack(workflowId) !== undefined) {
+    const classification = classifyWorkflowPackPayload(workflowId, payload);
+    if (classification === "legacy") return undefined;
+    if (classification === "invalid") {
+      const label = workflowId === "slack_task"
+        ? "Slack"
+        : workflowId === "meeting_followup"
+          ? "Meeting follow-up"
+          : workflowId[0]!.toUpperCase() + workflowId.slice(1);
+      throw new InvalidWorkflowPackPayloadError(`${label} workflow pack payload is invalid`);
+    }
   }
   return workflowDefinitionForMode(workflowId, yolo ? "direct" : mode);
+}
+
+class InvalidWorkflowPackPayloadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidWorkflowPackPayloadError";
+  }
 }
 
 function hasRegisteredWorkflowDefinition(run: Pick<RunRecord, "workflowId" | "workflowVersion">): boolean {
@@ -1946,14 +1974,15 @@ export class AgentRepository {
       const workflow = value(candidate, "workflow");
       const selectedMode = (optionalString(candidate, "mode_override") ?? "workflow_default") as WorkflowMode;
       const yolo = booleanValue(candidate, "yolo");
-      const definition = claimWorkflowDefinition(
-        workflow,
-        selectedMode,
-        yolo,
-        parseJson(value(candidate, "payload_json")),
-      );
+      let definition: WorkflowDefinition | undefined;
       let policy: ResolvedWorkflowPolicy | undefined;
       try {
+        definition = claimWorkflowDefinition(
+          workflow,
+          selectedMode,
+          yolo,
+          parseJson(value(candidate, "payload_json")),
+        );
         policy = definition === undefined
           ? undefined
           : resolveWorkflowPolicy(definition, {
@@ -1961,7 +1990,10 @@ export class AgentRepository {
               yolo,
             });
       } catch (error) {
-        if (!(error instanceof UnsupportedWorkflowModeError)) throw error;
+        if (
+          !(error instanceof UnsupportedWorkflowModeError)
+          && !(error instanceof InvalidWorkflowPackPayloadError)
+        ) throw error;
         const reason = String(this.sanitizeForPersistence(error.message));
         assertTransition(value(candidate, "state") as WorkState, "blocked");
         this.database.prepare("UPDATE work_items SET state = 'blocked', updated_at = ? WHERE id = ? AND state = 'ready'")
@@ -3387,6 +3419,11 @@ export class AgentRepository {
     if (pack === undefined || createHash("sha256").update(payload.output as string).digest("hex") !== outputHash) {
       return false;
     }
+    if (
+      markerRecord.pack_contract_sha256 !== pack.contractHash
+      || markerRecord.result_contract_version !== pack.resultContractVersion
+      || markerRecord.result_contract_sha256 !== pack.resultContractFingerprint
+    ) return false;
     const invocationRow = this.database.prepare("SELECT * FROM agent_invocations WHERE id = ?").get(invocationId);
     if (!invocationRow) return false;
     const invocation = mapAgentInvocation(invocationRow);
@@ -3409,6 +3446,9 @@ export class AgentRepository {
       metadata.data.run_id !== runId
       || metadata.data.execution_invocation_id !== invocationId
       || metadata.data.output_sha256 !== outputHash
+      || metadata.data.pack_contract_sha256 !== pack.contractHash
+      || metadata.data.result_contract_version !== pack.resultContractVersion
+      || metadata.data.result_contract_sha256 !== pack.resultContractFingerprint
     ) return false;
     try {
       const result = readVerifiedWorkflowPackResultFile(
@@ -3441,6 +3481,11 @@ export class AgentRepository {
       : undefined;
     if (pack?.workflowId !== "article") return false;
     const proof = parsedPayload.data.article_result;
+    if (
+      proof.workflow_pack_contract_sha256 !== pack.contractHash
+      || proof.result_contract_version !== pack.resultContractVersion
+      || proof.result_contract_sha256 !== pack.resultContractFingerprint
+    ) return false;
     const rawArtifact = this.getArtifact(proof.raw_artifact_id);
     const manifestArtifact = this.getArtifact(proof.manifest_artifact_id);
     if (
@@ -3459,11 +3504,17 @@ export class AgentRepository {
       || rawMetadata.data.execution_invocation_id !== proof.invocation_id
       || rawMetadata.data.sha256 !== proof.raw_output_sha256
       || rawMetadata.data.output_sha256 !== proof.raw_output_sha256
+      || rawMetadata.data.workflow_pack_contract_sha256 !== pack.contractHash
+      || rawMetadata.data.result_contract_version !== pack.resultContractVersion
+      || rawMetadata.data.result_contract_sha256 !== pack.resultContractFingerprint
       || manifestMetadata.data.run_id !== runId
       || manifestMetadata.data.execution_invocation_id !== proof.invocation_id
       || manifestMetadata.data.raw_artifact_id !== rawArtifact.id
       || manifestMetadata.data.raw_output_sha256 !== proof.raw_output_sha256
       || manifestMetadata.data.sha256 !== proof.manifest_sha256
+      || manifestMetadata.data.workflow_pack_contract_sha256 !== pack.contractHash
+      || manifestMetadata.data.result_contract_version !== pack.resultContractVersion
+      || manifestMetadata.data.result_contract_sha256 !== pack.resultContractFingerprint
     ) return false;
     try {
       const rawOutput = readVerifiedReadOnlyArtifact(
@@ -3492,7 +3543,9 @@ export class AgentRepository {
       ) return false;
       const item = this.requireWorkItem(workItemId);
       const articlePayload = articlePayloadSchema.parse(item.payload);
-      const parsedOutput = parseArticleAgentOutput(
+      const parsedOutput = parseArticleAgentOutputForContract(
+        pack.resultContractVersion,
+        pack.resultContractFingerprint,
         rawOutput,
         item.source_event_id,
         posix.join("wiki", "sources", posix.basename(articlePayload.raw_relative_path)),

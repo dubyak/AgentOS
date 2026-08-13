@@ -198,13 +198,13 @@ function articleFinishInput(
   result: CompletedArticleWorkflow,
   maxOutputBytes: number,
 ): FinishRunInput {
+  const pack = workflowPackForDefinition(claim.run.workflowId, claim.run.workflowVersion);
   const output = redactedText(repository, result.output, maxOutputBytes);
   const errorSummary = redactedText(repository, result.errorSummary, maxOutputBytes);
   if (
     result.state !== "completed"
     || claim.run.yolo
-    || claim.run.workflowId !== "article"
-    || claim.run.workflowVersion === undefined
+    || pack?.workflowId !== "article"
   ) {
     return { state: result.state, output, errorSummary, exitCode: result.exitCode };
   }
@@ -225,6 +225,9 @@ function articleFinishInput(
       raw_output_sha256: result.provenance.rawOutputSha256,
       manifest_artifact_id: result.provenance.manifestArtifactId,
       manifest_sha256: result.provenance.manifestSha256,
+      workflow_pack_contract_sha256: pack.contractHash,
+      result_contract_version: pack.resultContractVersion,
+      result_contract_sha256: pack.resultContractFingerprint,
     },
   };
   return {
@@ -1136,6 +1139,12 @@ export class Worker {
             workflowPackContractHash: activeWorkflowPack?.workflowId === "article"
               ? activeWorkflowPack.contractHash
               : undefined,
+            resultContractVersion: activeWorkflowPack?.workflowId === "article"
+              ? activeWorkflowPack.resultContractVersion
+              : undefined,
+            resultContractFingerprint: activeWorkflowPack?.workflowId === "article"
+              ? activeWorkflowPack.resultContractFingerprint
+              : undefined,
           });
           prepared = {
             ...prepared,
@@ -1159,6 +1168,11 @@ export class Worker {
                 sha256: prepared.context.manifestSha256,
                 selected_paths: prepared.context.selectedPaths,
                 total_bytes: prepared.context.totalBytes,
+                ...(activeWorkflowPack?.workflowId !== "article" ? {} : {
+                  workflow_pack_contract_sha256: activeWorkflowPack.contractHash,
+                  result_contract_version: activeWorkflowPack.resultContractVersion,
+                  result_contract_sha256: activeWorkflowPack.resultContractFingerprint,
+                }),
               },
             });
           } else {
@@ -1167,6 +1181,11 @@ export class Worker {
               metadata?.sha256 !== prepared.context.manifestSha256
               || metadata.total_bytes !== prepared.context.totalBytes
               || JSON.stringify(metadata.selected_paths) !== JSON.stringify(prepared.context.selectedPaths)
+              || activeWorkflowPack?.workflowId === "article" && (
+                metadata.workflow_pack_contract_sha256 !== activeWorkflowPack.contractHash
+                || metadata.result_contract_version !== activeWorkflowPack.resultContractVersion
+                || metadata.result_contract_sha256 !== activeWorkflowPack.resultContractFingerprint
+              )
             ) {
               throw new ArticleWorkflowBlockedError(
                 "Article context artifact checkpoint does not match the immutable context",
@@ -1428,6 +1447,9 @@ export class Worker {
                       bytes: workflowContextPack.totalBytes,
                       sha256: workflowContextPack.manifestSha256,
                       sources: workflowContextPack.selectedSources,
+                      pack_contract_sha256: activeWorkflowPack.contractHash,
+                      result_contract_version: activeWorkflowPack.resultContractVersion,
+                      result_contract_sha256: activeWorkflowPack.resultContractFingerprint,
                     },
                   });
                 }
@@ -1608,6 +1630,15 @@ export class Worker {
               recover: options.recoverArticleOutput,
               runId: claim.run.id,
               executionInvocationId: workflowPackExecutionInvocationId,
+              workflowPackContractHash: activeWorkflowPack?.workflowId === "article"
+                ? activeWorkflowPack.contractHash
+                : undefined,
+              resultContractVersion: activeWorkflowPack?.workflowId === "article"
+                ? activeWorkflowPack.resultContractVersion
+                : undefined,
+              resultContractFingerprint: activeWorkflowPack?.workflowId === "article"
+                ? activeWorkflowPack.resultContractFingerprint
+                : undefined,
             },
           );
         }
@@ -1774,6 +1805,9 @@ export class Worker {
             output_sha256: createHash("sha256").update(finalResult!.output).digest("hex"),
             run_id: workflowPackResult.runId,
             execution_invocation_id: workflowPackResult.invocationId,
+            pack_contract_sha256: activeWorkflowPack!.contractHash,
+            result_contract_version: activeWorkflowPack!.resultContractVersion,
+            result_contract_sha256: activeWorkflowPack!.resultContractFingerprint,
           },
         }];
       }
@@ -1784,6 +1818,9 @@ export class Worker {
           workflow_pack_result: {
             invocation_id: workflowPackResult.invocationId,
             output_sha256: createHash("sha256").update(finalResult!.output).digest("hex"),
+            pack_contract_sha256: activeWorkflowPack!.contractHash,
+            result_contract_version: activeWorkflowPack!.resultContractVersion,
+            result_contract_sha256: activeWorkflowPack!.resultContractFingerprint,
           },
         };
         input.review = {

@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 
 import { z } from "zod";
 
+import {
+  ARTICLE_RESULT_CONTRACT_DESCRIPTOR,
+  ARTICLE_RESULT_CONTRACT_VERSION,
+} from "../article/manifest.js";
+
 export const WORKFLOW_PACK_CONTEXT_LIMIT_BYTES = 120_000;
 export const WORKFLOW_PACK_RESULT_LIMIT_BYTES = 1_048_576;
 
@@ -117,6 +122,8 @@ const workflowPackBaseSchema = z.strictObject({
   protectedActions: z.array(z.string().trim().min(1)),
   outputReview: z.literal("required"),
   resultArtifactKind: z.string().trim().min(1),
+  defaultMode: z.enum(["direct", "plan", "deliberate"]),
+  resultContractVersion: z.string().trim().min(1),
   rolePrompts: rolePromptSchema,
   gates: packGatesSchema,
   limits: packLimitsSchema,
@@ -130,6 +137,8 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     executorCapabilities: z.tuple([z.literal("coding")]),
     protectedActions: z.tuple([]),
     resultArtifactKind: z.literal("coding.result"),
+    defaultMode: z.literal("plan"),
+    resultContractVersion: z.literal("coding-result@1"),
     gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
   workflowPackBaseSchema.extend({
@@ -139,6 +148,8 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     executorCapabilities: z.tuple([z.literal("slack_draft")]),
     protectedActions: z.tuple([z.literal("slack.post")]),
     resultArtifactKind: z.literal("slack.draft"),
+    defaultMode: z.literal("direct"),
+    resultContractVersion: z.literal("slack-task-result@1"),
     gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
   workflowPackBaseSchema.extend({
@@ -152,6 +163,8 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
       z.literal("email.send"), z.literal("calendar.write"), z.literal("task.create"), z.literal("chat.post"),
     ]),
     resultArtifactKind: z.literal("meeting.follow_up"),
+    defaultMode: z.literal("direct"),
+    resultContractVersion: z.literal("meeting-followup-result@2"),
     gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
   workflowPackBaseSchema.extend({
@@ -161,6 +174,8 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     executorCapabilities: z.tuple([z.literal("presentation")]),
     protectedActions: z.tuple([]),
     resultArtifactKind: z.literal("presentation.deck_spec"),
+    defaultMode: z.literal("deliberate"),
+    resultContractVersion: z.literal("presentation-result@1"),
     gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
   workflowPackBaseSchema.extend({
@@ -169,9 +184,11 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     contextSources: z.tuple([
       z.literal("work_item"), z.literal("objectives"), z.literal("constraints"), z.literal("evidence"),
     ]),
-    executorCapabilities: z.tuple([z.literal("planning"), z.literal("synthesis"), z.literal("strategy")]),
+    executorCapabilities: z.tuple([z.literal("strategy")]),
     protectedActions: z.tuple([]),
     resultArtifactKind: z.literal("strategy.memo"),
+    defaultMode: z.literal("deliberate"),
+    resultContractVersion: z.literal("strategy-result@1"),
     gates: packGatesSchema.extend({ plan: z.literal("required") }),
   }),
   workflowPackBaseSchema.extend({
@@ -183,6 +200,8 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
     executorCapabilities: z.tuple([z.literal("article_writing"), z.literal("obsidian_manifest")]),
     protectedActions: z.tuple([z.literal("obsidian.publish")]),
     resultArtifactKind: z.literal("article.publication_manifest"),
+    defaultMode: z.literal("direct"),
+    resultContractVersion: z.literal(ARTICLE_RESULT_CONTRACT_VERSION),
     gates: packGatesSchema.extend({ plan: z.literal("not_required") }),
   }),
 ]);
@@ -195,6 +214,9 @@ export interface WorkflowPack {
   readonly protectedActions: readonly string[];
   readonly outputReview: "required";
   readonly resultArtifactKind: string;
+  readonly defaultMode: "direct" | "plan" | "deliberate";
+  readonly resultContractVersion: string;
+  readonly resultContractFingerprint: string;
   readonly rolePrompts: Readonly<z.infer<typeof rolePromptSchema>>;
   readonly gates: Readonly<z.infer<typeof packGatesSchema>>;
   readonly limits: Readonly<z.infer<typeof packLimitsSchema>>;
@@ -210,20 +232,95 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+function schemaDescriptor(
+  version: string,
+  resultSchema: z.ZodTypeAny,
+  refinements: readonly string[] = [],
+) {
+  return deepFreeze({
+    version,
+    runtimeSchema: z.toJSONSchema(resultSchema),
+    refinements,
+  });
+}
+
+const CODING_RESULT_CONTRACT_DESCRIPTOR = schemaDescriptor(
+  "coding-result@1",
+  codingResultSchema,
+  ["all textual fields are non-empty after trimming", "objects reject unknown fields"],
+);
+const SLACK_TASK_RESULT_CONTRACT_DESCRIPTOR = schemaDescriptor(
+  "slack-task-result@1",
+  slackTaskResultSchema,
+  ["all textual fields are non-empty after trimming", "objects reject unknown fields"],
+);
+export const MEETING_RESULT_CONTRACT_DESCRIPTOR = schemaDescriptor(
+  "meeting-followup-result@2",
+  meetingFollowupResultSchema,
+  [
+    "all textual fields are non-empty after trimming",
+    "objects reject unknown fields",
+    "action_items are unique by exact owner, task, and due tuple",
+  ],
+);
+const PRESENTATION_RESULT_CONTRACT_DESCRIPTOR = schemaDescriptor(
+  "presentation-result@1",
+  presentationResultSchema,
+  ["all textual fields are non-empty after trimming", "required arrays are non-empty", "objects reject unknown fields"],
+);
+const STRATEGY_RESULT_CONTRACT_DESCRIPTOR = schemaDescriptor(
+  "strategy-result@1",
+  strategyResultSchema,
+  ["all textual fields are non-empty after trimming", "required arrays are non-empty", "objects reject unknown fields"],
+);
+
+export function resultContractFingerprint(descriptor: unknown): string {
+  return createHash("sha256").update(JSON.stringify(descriptor)).digest("hex");
+}
+
+export function workflowPackContractHash(
+  declaration: unknown,
+  semanticResultContractFingerprint: string,
+): string {
+  return createHash("sha256").update(JSON.stringify({
+    ...(declaration as Record<string, unknown>),
+    resultContractFingerprint: semanticResultContractFingerprint,
+  })).digest("hex");
+}
+
+const runtimeResultContracts = new Map<string, {
+  readonly version: string;
+  readonly schema: z.ZodTypeAny;
+}>();
+
 function packContract(
   input: unknown,
   resultSchema: z.ZodTypeAny,
+  resultContractDescriptor: Readonly<{ version: string }>,
 ): WorkflowPack {
   const declaration = workflowPackSchema.parse(input);
-  const runtimeSchema = z.toJSONSchema(resultSchema);
+  if (declaration.resultContractVersion !== resultContractDescriptor.version) {
+    throw new Error(`Workflow pack ${declaration.workflowId} result contract version does not match its semantic descriptor`);
+  }
+  const semanticFingerprint = resultContractFingerprint(resultContractDescriptor);
+  runtimeResultContracts.set(semanticFingerprint, {
+    version: resultContractDescriptor.version,
+    schema: resultSchema,
+  });
   return deepFreeze({
     ...declaration,
-    contractHash: createHash("sha256").update(JSON.stringify({
-      ...declaration,
-      runtimeSchema,
-    })).digest("hex"),
+    resultContractFingerprint: semanticFingerprint,
+    contractHash: workflowPackContractHash(declaration, semanticFingerprint),
     resultSchema,
   }) as WorkflowPack;
+}
+
+export function workflowPackResultSchema(pack: WorkflowPack): z.ZodTypeAny {
+  const contract = runtimeResultContracts.get(pack.resultContractFingerprint);
+  if (contract === undefined || contract.version !== pack.resultContractVersion) {
+    throw new Error(`Unknown workflow pack semantic result contract: ${pack.resultContractVersion}`);
+  }
+  return contract.schema;
 }
 
 const codingPackContract = workflowPackSchema.parse({
@@ -234,6 +331,8 @@ const codingPackContract = workflowPackSchema.parse({
   protectedActions: [],
   outputReview: "required",
   resultArtifactKind: "coding.result",
+  defaultMode: "plan",
+  resultContractVersion: CODING_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: `Plan only within the approved repository boundary. The implementation completion must use ${CODING_RESULT_SHAPE}.`,
     executor: `Execute only the approved plan and repository boundary. The completed output must use exactly ${CODING_RESULT_SHAPE}.`,
@@ -249,7 +348,11 @@ const codingPackContract = workflowPackSchema.parse({
   },
 });
 
-export const CODING_WORKFLOW_PACK = packContract(codingPackContract, codingResultSchema);
+export const CODING_WORKFLOW_PACK = packContract(
+  codingPackContract,
+  codingResultSchema,
+  CODING_RESULT_CONTRACT_DESCRIPTOR,
+);
 
 const slackTaskPackContract = workflowPackSchema.parse({
   workflowId: "slack_task",
@@ -259,6 +362,8 @@ const slackTaskPackContract = workflowPackSchema.parse({
   protectedActions: ["slack.post"],
   outputReview: "required",
   resultArtifactKind: "slack.draft",
+  defaultMode: "direct",
+  resultContractVersion: SLACK_TASK_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: `Draft only a reviewable Slack candidate. The completed output must use exactly ${SLACK_TASK_RESULT_SHAPE}.`,
     executor: `Draft only a reviewable Slack candidate. Do not post or dispatch it. The completed output must use exactly ${SLACK_TASK_RESULT_SHAPE}.`,
@@ -274,7 +379,11 @@ const slackTaskPackContract = workflowPackSchema.parse({
   },
 });
 
-export const SLACK_TASK_WORKFLOW_PACK = packContract(slackTaskPackContract, slackTaskResultSchema);
+export const SLACK_TASK_WORKFLOW_PACK = packContract(
+  slackTaskPackContract,
+  slackTaskResultSchema,
+  SLACK_TASK_RESULT_CONTRACT_DESCRIPTOR,
+);
 
 const meetingFollowupPackContract = workflowPackSchema.parse({
   workflowId: "meeting_followup",
@@ -284,6 +393,8 @@ const meetingFollowupPackContract = workflowPackSchema.parse({
   protectedActions: ["email.send", "calendar.write", "task.create", "chat.post"],
   outputReview: "required",
   resultArtifactKind: "meeting.follow_up",
+  defaultMode: "direct",
+  resultContractVersion: MEETING_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: `Prepare a reviewable meeting follow-up only. Do not send, schedule, create, or post anything externally. The completed output must use exactly ${MEETING_FOLLOWUP_RESULT_SHAPE}.`,
     executor: `Prepare a reviewable meeting follow-up only. Do not send, schedule, create, or post anything externally. The completed output must use exactly ${MEETING_FOLLOWUP_RESULT_SHAPE}.`,
@@ -302,6 +413,7 @@ const meetingFollowupPackContract = workflowPackSchema.parse({
 export const MEETING_FOLLOWUP_WORKFLOW_PACK = packContract(
   meetingFollowupPackContract,
   meetingFollowupResultSchema,
+  MEETING_RESULT_CONTRACT_DESCRIPTOR,
 );
 
 const presentationPackContract = workflowPackSchema.parse({
@@ -312,6 +424,8 @@ const presentationPackContract = workflowPackSchema.parse({
   protectedActions: [],
   outputReview: "required",
   resultArtifactKind: "presentation.deck_spec",
+  defaultMode: "deliberate",
+  resultContractVersion: PRESENTATION_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: "Plan a structured presentation deck specification in the markdown plan. Use the required planning result envelope. Do not create slides or invoke Figma, Google Slides, PowerPoint, browser, or network capabilities.",
     executor: `Produce only a structured presentation deck specification. Do not create slides or invoke Figma, Google Slides, PowerPoint, browser, or network capabilities. The completed output must use exactly ${PRESENTATION_RESULT_SHAPE}.`,
@@ -327,16 +441,22 @@ const presentationPackContract = workflowPackSchema.parse({
   },
 });
 
-export const PRESENTATION_WORKFLOW_PACK = packContract(presentationPackContract, presentationResultSchema);
+export const PRESENTATION_WORKFLOW_PACK = packContract(
+  presentationPackContract,
+  presentationResultSchema,
+  PRESENTATION_RESULT_CONTRACT_DESCRIPTOR,
+);
 
 const strategyPackContract = workflowPackSchema.parse({
   workflowId: "strategy",
   definitionVersion: "1.0.0",
   contextSources: ["work_item", "objectives", "constraints", "evidence"],
-  executorCapabilities: ["planning", "synthesis", "strategy"],
+  executorCapabilities: ["strategy"],
   protectedActions: [],
   outputReview: "required",
   resultArtifactKind: "strategy.memo",
+  defaultMode: "deliberate",
+  resultContractVersion: STRATEGY_RESULT_CONTRACT_DESCRIPTOR.version,
   rolePrompts: {
     planner: "Prepare a reviewable strategy plan only. Do not take, request, or dispatch any external action. Use the required planning result envelope.",
     executor: `Produce a reviewable strategy memo only. Do not take, request, or dispatch any external action. The completed output must use exactly ${STRATEGY_RESULT_SHAPE}.`,
@@ -352,7 +472,11 @@ const strategyPackContract = workflowPackSchema.parse({
   },
 });
 
-export const STRATEGY_WORKFLOW_PACK = packContract(strategyPackContract, strategyResultSchema);
+export const STRATEGY_WORKFLOW_PACK = packContract(
+  strategyPackContract,
+  strategyResultSchema,
+  STRATEGY_RESULT_CONTRACT_DESCRIPTOR,
+);
 
 const articlePackContract = workflowPackSchema.parse({
   workflowId: "article",
@@ -362,6 +486,8 @@ const articlePackContract = workflowPackSchema.parse({
   protectedActions: ["obsidian.publish"],
   outputReview: "required",
   resultArtifactKind: "article.publication_manifest",
+  defaultMode: "direct",
+  resultContractVersion: ARTICLE_RESULT_CONTRACT_VERSION,
   rolePrompts: {
     planner: "Prepare an Article publication proposal only. Preserve the immutable article context and do not publish.",
     executor: "Write only the requested Article result using the immutable context and exact publication-manifest instructions. Do not publish directly.",
@@ -377,7 +503,11 @@ const articlePackContract = workflowPackSchema.parse({
   },
 });
 
-export const ARTICLE_WORKFLOW_PACK = packContract(articlePackContract, articleResultSchema);
+export const ARTICLE_WORKFLOW_PACK = packContract(
+  articlePackContract,
+  articleResultSchema,
+  ARTICLE_RESULT_CONTRACT_DESCRIPTOR,
+);
 
 export function workflowPack(workflowId: string): WorkflowPack | undefined {
   if (workflowId === "coding") return CODING_WORKFLOW_PACK;

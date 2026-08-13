@@ -55,6 +55,8 @@ interface CandidateFile extends ContextFile {
 const contextManifestSchema = z.object({
   source_event_id: z.string().min(1),
   workflow_pack_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  result_contract_version: z.string().min(1).optional(),
+  result_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   workflow_instructions: z.string().min(1).optional(),
   workflow_instructions_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   prompt_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
@@ -328,6 +330,8 @@ export function buildArticleContextPack(
     maxBytes: number;
     workflowInstructions: string;
     workflowPackContractHash?: string;
+    resultContractVersion?: string;
+    resultContractFingerprint?: string;
     sanitizeForPersistence?: (value: unknown) => unknown;
   },
 ): ArticleContextPack {
@@ -405,6 +409,8 @@ export function buildArticleContextPack(
     source_event_id: item.source_event_id,
     ...(options.workflowPackContractHash === undefined ? {} : {
       workflow_pack_contract_sha256: options.workflowPackContractHash,
+      result_contract_version: options.resultContractVersion,
+      result_contract_sha256: options.resultContractFingerprint,
       workflow_instructions: workflowInstructions,
       workflow_instructions_sha256: sha256(workflowInstructions),
       prompt_sha256: sha256(prompt),
@@ -440,6 +446,8 @@ export function loadArticleContextPack(
     runDirectory: string;
     workflowInstructions: string;
     workflowPackContractHash?: string;
+    resultContractVersion?: string;
+    resultContractFingerprint?: string;
     wikiRoot?: string;
     maxBytes?: number;
   },
@@ -473,6 +481,10 @@ export function loadArticleContextPack(
     if (
       options.workflowPackContractHash === undefined
       || manifest.workflow_pack_contract_sha256 !== options.workflowPackContractHash
+      || options.resultContractVersion === undefined
+      || manifest.result_contract_version !== options.resultContractVersion
+      || options.resultContractFingerprint === undefined
+      || manifest.result_contract_sha256 !== options.resultContractFingerprint
       || manifest.workflow_instructions === undefined
       || manifest.workflow_instructions_sha256 === undefined
       || manifest.prompt_sha256 === undefined
@@ -480,7 +492,11 @@ export function loadArticleContextPack(
     ) {
       throw blocked("Article context workflow pack contract does not match the frozen context");
     }
-  } else if (options.workflowPackContractHash !== undefined) {
+  } else if (
+    options.workflowPackContractHash !== undefined
+    || options.resultContractVersion !== undefined
+    || options.resultContractFingerprint !== undefined
+  ) {
     throw blocked("Article context is missing the frozen workflow pack contract");
   }
   if (manifest.source_event_id !== item.source_event_id) {

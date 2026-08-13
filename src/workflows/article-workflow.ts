@@ -24,6 +24,7 @@ import {
 import {
   articleManifestInstructions,
   parseArticleAgentOutput,
+  parseArticleAgentOutputForContract,
 } from "../article/manifest.js";
 import {
   ArticlePublicationBlockedError,
@@ -44,6 +45,8 @@ export interface ArticlePreparationOptions {
   snapshot: "new" | "if_present" | "required";
   continuationPrompt?: string;
   workflowPackContractHash?: string;
+  resultContractVersion?: string;
+  resultContractFingerprint?: string;
 }
 
 export interface CompletedArticleWorkflow {
@@ -184,6 +187,8 @@ export class ArticleWorkflow {
           runDirectory,
           workflowInstructions,
           workflowPackContractHash: preparation.workflowPackContractHash,
+          resultContractVersion: preparation.resultContractVersion,
+          resultContractFingerprint: preparation.resultContractFingerprint,
           wikiRoot: this.options.wikiRoot,
           maxBytes: this.options.contextMaxBytes,
         })
@@ -194,6 +199,8 @@ export class ArticleWorkflow {
           maxBytes: this.options.contextMaxBytes,
           workflowInstructions,
           workflowPackContractHash: preparation.workflowPackContractHash,
+          resultContractVersion: preparation.resultContractVersion,
+          resultContractFingerprint: preparation.resultContractFingerprint,
           sanitizeForPersistence: this.options.sanitizeForPersistence,
         });
     const prompt = preparation.continuationPrompt === undefined
@@ -215,6 +222,11 @@ export class ArticleWorkflow {
         sha256: context.manifestSha256,
         selected_paths: context.selectedPaths,
         total_bytes: context.totalBytes,
+        ...(preparation.workflowPackContractHash === undefined ? {} : {
+          workflow_pack_contract_sha256: preparation.workflowPackContractHash,
+          result_contract_version: preparation.resultContractVersion,
+          result_contract_sha256: preparation.resultContractFingerprint,
+        }),
       },
     });
     recorder.event("article.context_selected", {
@@ -326,7 +338,14 @@ export class ArticleWorkflow {
     result: AgentResult,
     signal: AbortSignal,
     recorder: ArticleWorkflowRecorder,
-    options: { recover?: boolean; runId?: string; executionInvocationId?: string } = {},
+    options: {
+      recover?: boolean;
+      runId?: string;
+      executionInvocationId?: string;
+      workflowPackContractHash?: string;
+      resultContractVersion?: string;
+      resultContractFingerprint?: string;
+    } = {},
   ): CompletedArticleWorkflow {
     if (result.status === "needs_input") {
       return {
@@ -378,6 +397,11 @@ export class ArticleWorkflow {
           ...(options.executionInvocationId === undefined
             ? {}
             : { execution_invocation_id: options.executionInvocationId }),
+          ...(options.workflowPackContractHash === undefined ? {} : {
+            workflow_pack_contract_sha256: options.workflowPackContractHash,
+            result_contract_version: options.resultContractVersion,
+            result_contract_sha256: options.resultContractFingerprint,
+          }),
         },
       });
 
@@ -392,11 +416,15 @@ export class ArticleWorkflow {
 
       let parsed;
       try {
-        parsed = parseArticleAgentOutput(
-          safeResult.output,
-          item.source_event_id,
-          requiredSourcePath(item),
-        );
+        parsed = options.resultContractVersion === undefined
+          ? parseArticleAgentOutput(safeResult.output, item.source_event_id, requiredSourcePath(item))
+          : parseArticleAgentOutputForContract(
+              options.resultContractVersion,
+              options.resultContractFingerprint ?? "",
+              safeResult.output,
+              item.source_event_id,
+              requiredSourcePath(item),
+            );
       } catch (error) {
         return {
           state: "blocked",
@@ -429,6 +457,11 @@ export class ArticleWorkflow {
           ...(options.executionInvocationId === undefined
             ? {}
             : { execution_invocation_id: options.executionInvocationId }),
+          ...(options.workflowPackContractHash === undefined ? {} : {
+            workflow_pack_contract_sha256: options.workflowPackContractHash,
+            result_contract_version: options.resultContractVersion,
+            result_contract_sha256: options.resultContractFingerprint,
+          }),
         },
       });
       recorder.event("article.manifest_validated", {

@@ -28,6 +28,8 @@ const manifestSchema = z.strictObject({
   source_event_id: z.string().min(1),
   workflow: z.enum(["coding", "slack_task", "meeting_followup", "presentation", "strategy"]),
   pack_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  result_contract_version: z.string().min(1),
+  result_contract_sha256: z.string().regex(/^[0-9a-f]{64}$/),
   stored_limit_bytes: z.literal(WORKFLOW_PACK_CONTEXT_LIMIT_BYTES),
   total_bytes: z.number().int().nonnegative().max(WORKFLOW_PACK_CONTEXT_LIMIT_BYTES),
   prompt: z.string(),
@@ -105,14 +107,39 @@ const workflowPackPayloadSchema = z.union([
 ]);
 type WorkflowPackPayload = z.infer<typeof workflowPackPayloadSchema>;
 
+const legacyCodingPayloadSchema = z.strictObject({ instructions: z.string() });
+const legacySlackTaskPayloadSchema = z.strictObject({
+  channel: z.string().trim().min(1),
+  text: z.string(),
+});
+
+export type WorkflowPackPayloadClassification = "pack" | "legacy" | "invalid";
+
+export function classifyWorkflowPackPayload(
+  workflowId: string,
+  payload: unknown,
+): WorkflowPackPayloadClassification {
+  const packPayload = workflowId === "article"
+    ? articlePayloadSchema.safeParse(payload).success
+    : workflowId === "coding"
+      ? codingPayloadSchema.safeParse(payload).success
+      : workflowId === "slack_task"
+        ? slackTaskPayloadSchema.safeParse(payload).success
+        : workflowId === "meeting_followup"
+          ? meetingFollowupPayloadSchema.safeParse(payload).success
+          : workflowId === "presentation"
+            ? presentationPayloadSchema.safeParse(payload).success
+            : workflowId === "strategy"
+              ? strategyPayloadSchema.safeParse(payload).success
+              : false;
+  if (packPayload) return "pack";
+  if (workflowId === "coding" && legacyCodingPayloadSchema.safeParse(payload).success) return "legacy";
+  if (workflowId === "slack_task" && legacySlackTaskPayloadSchema.safeParse(payload).success) return "legacy";
+  return "invalid";
+}
+
 export function supportsWorkflowPackPayload(workflowId: string, payload: unknown): boolean {
-  if (workflowId === "article") return articlePayloadSchema.safeParse(payload).success;
-  if (workflowId === "coding") return codingPayloadSchema.safeParse(payload).success;
-  if (workflowId === "slack_task") return slackTaskPayloadSchema.safeParse(payload).success;
-  if (workflowId === "meeting_followup") return meetingFollowupPayloadSchema.safeParse(payload).success;
-  if (workflowId === "presentation") return presentationPayloadSchema.safeParse(payload).success;
-  if (workflowId === "strategy") return strategyPayloadSchema.safeParse(payload).success;
-  return false;
+  return classifyWorkflowPackPayload(workflowId, payload) === "pack";
 }
 
 export interface WorkflowPackSourceDescriptor {
@@ -428,7 +455,8 @@ export function prepareWorkflowPackContext(
   repository: ContextRepository,
   attemptToken: string,
 ): WorkflowPackContext {
-  if (workflowPack(item.workflow) === undefined) throw blocked("Workflow has no declarative pack");
+  const pack = workflowPack(item.workflow);
+  if (pack === undefined) throw blocked("Workflow has no declarative pack");
   const parsed = parsePayload(item);
   const sanitized = repository.sanitizeForPersistence(
     item.workflow === "meeting_followup"
@@ -457,7 +485,9 @@ export function prepareWorkflowPackContext(
     work_item_id: item.id,
     source_event_id: item.source_event_id,
     workflow: item.workflow,
-    pack_contract_sha256: workflowPack(item.workflow)!.contractHash,
+    pack_contract_sha256: pack.contractHash,
+    result_contract_version: pack.resultContractVersion,
+    result_contract_sha256: pack.resultContractFingerprint,
     stored_limit_bytes: WORKFLOW_PACK_CONTEXT_LIMIT_BYTES,
     total_bytes: totalBytes,
     prompt,
@@ -489,7 +519,11 @@ export function loadWorkflowPackContext(
     throw blocked("Workflow pack context manifest is invalid");
   }
   if (!content.equals(canonicalManifest(manifest))) throw blocked("Workflow pack context manifest is not canonical");
-  if (manifest.pack_contract_sha256 !== pack.contractHash) {
+  if (
+    manifest.pack_contract_sha256 !== pack.contractHash
+    || manifest.result_contract_version !== pack.resultContractVersion
+    || manifest.result_contract_sha256 !== pack.resultContractFingerprint
+  ) {
     throw blocked("Workflow pack context manifest contract does not match the frozen pack");
   }
   if (manifest.work_item_id !== item.id || manifest.source_event_id !== item.source_event_id || manifest.workflow !== item.workflow) {

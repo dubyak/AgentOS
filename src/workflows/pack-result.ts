@@ -17,7 +17,11 @@ import { join, resolve } from "node:path";
 
 import { z } from "zod";
 
-import { WORKFLOW_PACK_RESULT_LIMIT_BYTES, type WorkflowPack } from "./pack.js";
+import {
+  WORKFLOW_PACK_RESULT_LIMIT_BYTES,
+  type WorkflowPack,
+  workflowPackResultSchema,
+} from "./pack.js";
 
 const RESULT_FILENAME = "workflow-pack-result.json";
 
@@ -32,6 +36,9 @@ export interface WorkflowPackResultCheckpoint {
 export interface WorkflowPackResultArtifact {
   readonly workflow: WorkflowPack["workflowId"];
   readonly version: WorkflowPack["definitionVersion"];
+  readonly pack_contract_sha256: string;
+  readonly result_contract_version: string;
+  readonly result_contract_sha256: string;
   readonly run_id: string;
   readonly invocation_id: string;
   readonly output_sha256: string;
@@ -74,6 +81,9 @@ function existingCheckpoint(
   if (
     parsed.workflow !== pack.workflowId
     || parsed.version !== pack.definitionVersion
+    || parsed.pack_contract_sha256 !== pack.contractHash
+    || parsed.result_contract_version !== pack.resultContractVersion
+    || parsed.result_contract_sha256 !== pack.resultContractFingerprint
     || parsed.run_id !== runId
     || parsed.invocation_id !== invocationId
     || parsed.output_sha256 !== sha256(output)
@@ -92,7 +102,7 @@ export function parseWorkflowPackResult(
     if (Buffer.byteLength(output, "utf8") > WORKFLOW_PACK_RESULT_LIMIT_BYTES) {
       throw new Error(`result exceeds ${WORKFLOW_PACK_RESULT_LIMIT_BYTES} bytes`);
     }
-    return freeze(pack.resultSchema.parse(JSON.parse(output)));
+    return freeze(workflowPackResultSchema(pack).parse(JSON.parse(output)));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Workflow pack result protocol error: ${message}`);
@@ -106,10 +116,13 @@ export function parseWorkflowPackResultArtifact(
   return freeze(z.strictObject({
     workflow: z.literal(pack.workflowId),
     version: z.literal(pack.definitionVersion),
+    pack_contract_sha256: z.literal(pack.contractHash),
+    result_contract_version: z.literal(pack.resultContractVersion),
+    result_contract_sha256: z.literal(pack.resultContractFingerprint),
     run_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
     invocation_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
     output_sha256: z.string().regex(/^[0-9a-f]{64}$/),
-    output: pack.resultSchema,
+    output: workflowPackResultSchema(pack),
   }).parse(value));
 }
 
@@ -130,6 +143,9 @@ export function writeWorkflowPackResult(
   const content = `${JSON.stringify({
     workflow: pack.workflowId,
     version: pack.definitionVersion,
+    pack_contract_sha256: pack.contractHash,
+    result_contract_version: pack.resultContractVersion,
+    result_contract_sha256: pack.resultContractFingerprint,
     run_id: runId,
     invocation_id: invocationId,
     output_sha256: sha256(output),

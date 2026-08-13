@@ -16,6 +16,7 @@ import {
   type WorkflowDefinition,
   type WorkflowMode,
 } from "./definition.js";
+import { type WorkflowPack, workflowPack } from "./pack.js";
 
 const definitions = [
   GENERAL_WORKFLOW_V1,
@@ -47,6 +48,55 @@ const defaults = new Map([
   [PRESENTATION_WORKFLOW_V1.id, PRESENTATION_WORKFLOW_V1],
   [STRATEGY_WORKFLOW_V1.id, STRATEGY_WORKFLOW_V1],
 ]);
+
+function equalValues(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+export function assertWorkflowPackDefinitionContract(
+  pack: WorkflowPack,
+  definition: WorkflowDefinition,
+): void {
+  const policy = definition.policy;
+  const fail = (detail: string): never => {
+    throw new Error(`Workflow pack declaration does not match ${definition.id}@${definition.version}: ${detail}`);
+  };
+  if (definition.id !== pack.workflowId || definition.version !== pack.definitionVersion) fail("identity");
+  if (policy === undefined) {
+    throw new Error(`Workflow pack declaration does not match ${definition.id}@${definition.version}: policy`);
+  }
+  if (!equalValues(pack.gates, policy.gates)) fail("gates");
+  if (!equalValues({
+    clarificationRounds: pack.limits.clarificationRounds,
+    planRevisions: pack.limits.planRevisions,
+    outputRevisions: pack.limits.outputRevisions,
+  }, policy.limits)) fail("limits");
+  const executorCapabilities = policy.roles.executor.selectors.map(({ capability }) => capability);
+  if (!equalValues(pack.executorCapabilities, executorCapabilities)) fail("executor capabilities");
+  if (pack.defaultMode !== policy.defaultMode) fail("default mode");
+
+  const stageKeys = new Set(definition.stages.map(({ key }) => key));
+  if (!stageKeys.has("execute") || !stageKeys.has("review") || definition.completionGate !== "review") {
+    fail("output topology");
+  }
+  if (pack.gates.plan === "required" && (!stageKeys.has("plan") || !stageKeys.has("plan_review"))) {
+    fail("plan topology");
+  }
+  if (pack.gates.plan === "not_required" && (stageKeys.has("plan") || stageKeys.has("synthesis"))) {
+    fail("direct topology");
+  }
+  if (
+    pack.defaultMode === "deliberate"
+    && (!stageKeys.has("synthesis") || policy.roles.synthesizer === undefined)
+  ) {
+    fail("deliberate topology");
+  }
+}
+
+for (const [workflowId, definition] of defaults) {
+  const pack = workflowPack(workflowId);
+  if (pack !== undefined) assertWorkflowPackDefinitionContract(pack, definition);
+}
 
 export function defaultWorkflowDefinition(workflowId: string): WorkflowDefinition | undefined {
   return defaults.get(workflowId);

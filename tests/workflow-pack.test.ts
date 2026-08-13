@@ -4,14 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
-
 import { articlePayloadSchema } from "../src/article/context-pack.js";
+import {
+  ARTICLE_RESULT_CONTRACT_DESCRIPTOR,
+  ARTICLE_RESULT_CONTRACT_VERSION,
+  parseArticleAgentOutputForContract,
+} from "../src/article/manifest.js";
 import { workItemSchema } from "../src/core/schema.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { parseWorkflowPackResult } from "../src/workflows/pack-result.js";
 import {
+  classifyWorkflowPackPayload,
   loadWorkflowPackContext,
   prepareWorkflowPackContext,
 } from "../src/workflows/pack-context.js";
@@ -20,11 +24,14 @@ import {
   CODING_WORKFLOW_PACK,
   MEETING_FOLLOWUP_WORKFLOW_PACK,
   MEETING_FOLLOWUP_RESULT_SHAPE,
+  MEETING_RESULT_CONTRACT_DESCRIPTOR,
   PRESENTATION_WORKFLOW_PACK,
   PRESENTATION_RESULT_SHAPE,
+  resultContractFingerprint,
   SLACK_TASK_WORKFLOW_PACK,
   STRATEGY_RESULT_SHAPE,
   workflowPack,
+  workflowPackContractHash,
   workflowPackForDefinition,
   workflowPackSchema,
 } from "../src/workflows/pack.js";
@@ -36,7 +43,9 @@ import {
   MEETING_FOLLOWUP_WORKFLOW_V1,
   PRESENTATION_WORKFLOW_V1,
   SLACK_TASK_WORKFLOW_V1,
+  type WorkflowDefinition,
 } from "../src/workflows/definition.js";
+import { assertWorkflowPackDefinitionContract } from "../src/workflows/registry.js";
 import { buildExecutionPrompt, buildPlanningPrompt, buildSynthesisPrompt } from "../src/runner/planning.js";
 import { AGENT_PROFILES } from "../src/runner/profile.js";
 
@@ -199,13 +208,58 @@ describe("workflow pack contract hashing", () => {
     workflowPack("strategy")!,
     ARTICLE_WORKFLOW_PACK,
   ])("binds $workflowId runtime schema into the frozen contract hash", (pack) => {
-    const { contractHash, resultSchema, ...declaration } = pack;
-    const expected = createHash("sha256").update(JSON.stringify({
-      ...declaration,
-      runtimeSchema: z.toJSONSchema(resultSchema),
-    })).digest("hex");
+    const { contractHash, resultSchema: _resultSchema, resultContractFingerprint, ...declaration } = pack;
+    const expected = workflowPackContractHash(declaration, resultContractFingerprint);
 
     expect(contractHash).toBe(expected);
+  });
+
+  it("binds Meeting refinements and Article manifest grammar into semantic contract hashes", () => {
+    const changedMeetingFingerprint = resultContractFingerprint({
+      ...MEETING_RESULT_CONTRACT_DESCRIPTOR,
+      refinements: [],
+    });
+    const changedArticleFingerprint = resultContractFingerprint({
+      ...ARTICLE_RESULT_CONTRACT_DESCRIPTOR,
+      grammar: {
+        ...ARTICLE_RESULT_CONTRACT_DESCRIPTOR.grammar,
+        endDelimiter: "</changed-publication-manifest>",
+      },
+    });
+    const {
+      contractHash: _meetingHash,
+      resultSchema: _meetingSchema,
+      resultContractFingerprint: _meetingFingerprint,
+      ...meetingDeclaration
+    } = MEETING_FOLLOWUP_WORKFLOW_PACK;
+    const {
+      contractHash: _articleHash,
+      resultSchema: _articleSchema,
+      resultContractFingerprint: _articleFingerprint,
+      ...articleDeclaration
+    } = ARTICLE_WORKFLOW_PACK;
+
+    expect(changedMeetingFingerprint).not.toBe(MEETING_FOLLOWUP_WORKFLOW_PACK.resultContractFingerprint);
+    expect(workflowPackContractHash(meetingDeclaration, changedMeetingFingerprint))
+      .not.toBe(MEETING_FOLLOWUP_WORKFLOW_PACK.contractHash);
+    expect(changedArticleFingerprint).not.toBe(ARTICLE_WORKFLOW_PACK.resultContractFingerprint);
+    expect(workflowPackContractHash(articleDeclaration, changedArticleFingerprint))
+      .not.toBe(ARTICLE_WORKFLOW_PACK.contractHash);
+  });
+
+  it("selects only the runtime parser registered for the frozen semantic contract", () => {
+    expect(() => parseWorkflowPackResult({
+      ...MEETING_FOLLOWUP_WORKFLOW_PACK,
+      resultContractFingerprint: "0".repeat(64),
+    }, JSON.stringify(fixtureMeetingResult))).toThrow(/semantic result contract/i);
+    expect(() => parseArticleAgentOutputForContract(
+      ARTICLE_RESULT_CONTRACT_VERSION,
+      "0".repeat(64),
+      "output",
+      `url:${"a".repeat(64)}`,
+      "wiki/sources/article.md",
+    )).toThrow(/semantic result contract/i);
+    expect(ARTICLE_WORKFLOW_PACK.resultContractVersion).toBe(ARTICLE_RESULT_CONTRACT_VERSION);
   });
 
   it("rejects workflow-specific capability, gate, and protected-action declarations", () => {
@@ -223,6 +277,72 @@ describe("workflow pack contract hashing", () => {
       ...articleContract,
       gates: { ...articleContract.gates, plan: "required" },
     }).success).toBe(false);
+  });
+
+  it.each([
+    {
+      label: "gates",
+      definition: {
+        ...ARTICLE_WORKFLOW_V1,
+        policy: {
+          ...ARTICLE_WORKFLOW_V1.policy!,
+          gates: { ...ARTICLE_WORKFLOW_V1.policy!.gates, output: "not_required" as const },
+        },
+      },
+    },
+    {
+      label: "limits",
+      definition: {
+        ...ARTICLE_WORKFLOW_V1,
+        policy: {
+          ...ARTICLE_WORKFLOW_V1.policy!,
+          limits: { ...ARTICLE_WORKFLOW_V1.policy!.limits, outputRevisions: 3 },
+        },
+      },
+    },
+    {
+      label: "executor capabilities",
+      definition: {
+        ...ARTICLE_WORKFLOW_V1,
+        policy: {
+          ...ARTICLE_WORKFLOW_V1.policy!,
+          roles: { executor: { selectors: [{ capability: "article_writing" }] } },
+        },
+      },
+    },
+    {
+      label: "default topology",
+      definition: {
+        ...ARTICLE_WORKFLOW_V1,
+        policy: { ...ARTICLE_WORKFLOW_V1.policy!, defaultMode: "deliberate" as const },
+      },
+    },
+  ])("rejects a pack declaration that disagrees with definition $label", ({ definition }) => {
+    expect(() => assertWorkflowPackDefinitionContract(
+      ARTICLE_WORKFLOW_PACK,
+      definition as WorkflowDefinition,
+    )).toThrow(/workflow pack declaration/i);
+  });
+});
+
+describe("workflow pack payload discrimination", () => {
+  it.each([
+    ["coding", payload],
+    ["slack_task", slackPayload],
+    ["meeting_followup", meetingPayload],
+    ["presentation", presentationPayload],
+    ["strategy", strategyPayload],
+    ["article", articleFixture],
+  ] as const)("classifies a valid %s pack payload with an unknown field as invalid", (workflow, packPayload) => {
+    expect(classifyWorkflowPackPayload(workflow, { ...packPayload, unknown_field: true }))
+      .toBe("invalid");
+  });
+
+  it.each([
+    ["coding", { instructions: "Legacy coding request" }],
+    ["slack_task", { channel: "C123", text: "Legacy Slack request" }],
+  ] as const)("keeps an exact legacy %s payload on the legacy path", (workflow, legacyPayload) => {
+    expect(classifyWorkflowPackPayload(workflow, legacyPayload)).toBe("legacy");
   });
 });
 
@@ -307,7 +427,13 @@ describe("Coding workflow pack", () => {
       expect(prepared.prompt).toContain("agentos/services/greeting Authorization: [REDACTED]");
       expect(prepared.prompt).not.toContain(secret);
       expect(reloaded).toEqual(prepared);
-      expect(readFileSync(prepared.manifestPath, "utf8")).not.toContain(secret);
+      const manifestText = readFileSync(prepared.manifestPath, "utf8");
+      expect(manifestText).not.toContain(secret);
+      expect(JSON.parse(manifestText)).toMatchObject({
+        pack_contract_sha256: CODING_WORKFLOW_PACK.contractHash,
+        result_contract_version: CODING_WORKFLOW_PACK.resultContractVersion,
+        result_contract_sha256: CODING_WORKFLOW_PACK.resultContractFingerprint,
+      });
       expect(statSync(prepared.manifestPath).mode & 0o777).toBe(0o400);
     } finally {
       rmSync(directory, { recursive: true, force: true });
@@ -547,7 +673,7 @@ describe("Strategy workflow pack", () => {
     expect(pack).toMatchObject({
       definitionVersion: "1.0.0",
       contextSources: ["work_item", "objectives", "constraints", "evidence"],
-      executorCapabilities: ["planning", "synthesis", "strategy"],
+      executorCapabilities: ["strategy"],
       protectedActions: [],
       resultArtifactKind: "strategy.memo",
       gates: { plan: "required", output: "required", protectedActions: "required" },

@@ -251,14 +251,24 @@ function recordPlanArtifact(
   return { artifact, artifactHash, plan };
 }
 
-function claimStaleArticleContinuation(repository: AgentRepository, sourceEventId: string) {
+function claimStaleArticleContinuation(
+  repository: AgentRepository,
+  database: DatabaseSync,
+  sourceEventId: string,
+) {
   const item = repository.ingest({
     ...articleEnvelope,
     source_event_id: sourceEventId,
-    payload: { ...articleEnvelope.payload, legacy_marker: true },
   });
   repository.transition(item.id, "ready");
   const claim = repository.claimNext({ engine: "fake" })!;
+  database.prepare("DELETE FROM run_stages WHERE run_id = ?").run(claim.run.id);
+  database.prepare(`
+    UPDATE runs
+    SET workflow_id = NULL, workflow_version = NULL, selected_mode = NULL, resolved_mode = NULL,
+        policy_snapshot_json = NULL, policy_snapshot_hash = NULL, yolo = 0, reduced_deliberation = 0
+    WHERE id = ?
+  `).run(claim.run.id);
   const paused = repository.pauseRunForInput(
     claim.run.id,
     claim.run.attemptToken,
@@ -1729,6 +1739,9 @@ describe("AgentRepository", () => {
         output_sha256: createHash("sha256").update(output).digest("hex"),
         run_id: claim.run.id,
         execution_invocation_id: invocation.id,
+        pack_contract_sha256: CODING_WORKFLOW_PACK.contractHash,
+        result_contract_version: CODING_WORKFLOW_PACK.resultContractVersion,
+        result_contract_sha256: CODING_WORKFLOW_PACK.resultContractFingerprint,
       },
     });
     const payload = {
@@ -1736,6 +1749,9 @@ describe("AgentRepository", () => {
       workflow_pack_result: {
         invocation_id: invocation.id,
         output_sha256: createHash("sha256").update(output).digest("hex"),
+        pack_contract_sha256: CODING_WORKFLOW_PACK.contractHash,
+        result_contract_version: CODING_WORKFLOW_PACK.resultContractVersion,
+        result_contract_sha256: CODING_WORKFLOW_PACK.resultContractFingerprint,
       },
     };
 
@@ -4031,6 +4047,7 @@ describe("AgentRepository", () => {
     const { database, repository } = createRepositoryFixture();
     const { item, gate, stale, recoveredAt, recovery } = claimStaleArticleContinuation(
       repository,
+      database,
       `article-recovery-${crypto.randomUUID()}`,
     );
     corrupt(database, gate.id);
@@ -4722,8 +4739,8 @@ describe("AgentRepository", () => {
       ...slackEnvelope,
       source_event_id: "sensitive-boundaries",
       payload: {
-        token: "intake-token",
-        note: "installation-secret",
+        channel: "installation-secret",
+        text: "installation-secret",
       },
       metadata: { cookie: "metadata-cookie" },
     });
@@ -4745,8 +4762,8 @@ describe("AgentRepository", () => {
     repository.approveReview(review.id, review.payloadHash, "installation-secret");
 
     expect(repository.getWorkItem(item.id)?.payload).toEqual({
-      token: "[REDACTED]",
-      note: "[REDACTED]",
+      channel: "[REDACTED]",
+      text: "[REDACTED]",
     });
     expect(repository.getWorkItem(item.id)?.metadata).toEqual({ cookie: "[REDACTED]" });
     expect(repository.getReview(review.id)?.payload).toEqual({

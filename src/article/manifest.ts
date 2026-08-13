@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { isAbsolute, posix, win32 } from "node:path";
 
 import { z } from "zod";
 
 export const ARTICLE_MANIFEST_START = "<agentos-publication-manifest>";
 export const ARTICLE_MANIFEST_END = "</agentos-publication-manifest>";
+export const ARTICLE_RESULT_CONTRACT_VERSION = "article-publication-manifest@1";
 
 export const articlePublicationManifestSchema = z.strictObject({
   source_event_id: z.string().regex(/^(url|content):[0-9a-f]{64}$/),
@@ -18,6 +20,34 @@ export const articlePublicationManifestSchema = z.strictObject({
 });
 
 export type ArticlePublicationManifest = z.infer<typeof articlePublicationManifestSchema>;
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const nested of Object.values(value)) deepFreeze(nested);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export const ARTICLE_RESULT_CONTRACT_DESCRIPTOR = deepFreeze({
+  version: ARTICLE_RESULT_CONTRACT_VERSION,
+  runtimeSchema: z.toJSONSchema(articlePublicationManifestSchema),
+  grammar: {
+    startDelimiter: ARTICLE_MANIFEST_START,
+    endDelimiter: ARTICLE_MANIFEST_END,
+    orderedExactlyOnce: true,
+    surroundingReviewProse: true,
+  },
+  bindings: {
+    sourceEventId: "exact",
+    paths: "relative POSIX index.md|wiki/overview.md|wiki/**/*.md without controls or traversal",
+    requiredWrites: ["exactly one required source page", "exactly one index.md"],
+    uniqueWritePaths: true,
+  },
+});
+export const ARTICLE_RESULT_CONTRACT_FINGERPRINT = createHash("sha256")
+  .update(JSON.stringify(ARTICLE_RESULT_CONTRACT_DESCRIPTOR))
+  .digest("hex");
 
 export interface ParsedArticleAgentOutput {
   prose: string;
@@ -123,6 +153,22 @@ export function parseArticleAgentOutput(
     output.slice(ends[0] + ARTICLE_MANIFEST_END.length).trim(),
   ].filter((section) => section.length > 0).join("\n\n");
   return { prose, manifest };
+}
+
+export function parseArticleAgentOutputForContract(
+  resultContractVersion: string,
+  resultContractFingerprint: string,
+  output: string,
+  expectedSourceEventId: string,
+  requiredSourcePath: string,
+): ParsedArticleAgentOutput {
+  if (
+    resultContractVersion !== ARTICLE_RESULT_CONTRACT_VERSION
+    || resultContractFingerprint !== ARTICLE_RESULT_CONTRACT_FINGERPRINT
+  ) {
+    throw new Error(`Unknown Article semantic result contract: ${resultContractVersion}`);
+  }
+  return parseArticleAgentOutput(output, expectedSourceEventId, requiredSourcePath);
 }
 
 export function articleManifestInstructions(
