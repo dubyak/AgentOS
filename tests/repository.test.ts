@@ -368,6 +368,7 @@ describe("AgentRepository", () => {
       { version: 11 },
       { version: 12 },
       { version: 13 },
+      { version: 14 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -451,7 +452,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 13 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 14 }, (_, index) => ({ version: index + 1 })));
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
     expect(repository.getArtifact(artifact.id)).toEqual(artifact);
@@ -555,7 +556,7 @@ describe("AgentRepository", () => {
     });
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 13 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 14 }, (_, index) => ({ version: index + 1 })));
     const repository = new AgentRepository(database);
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
@@ -887,6 +888,7 @@ describe("AgentRepository", () => {
       { version: 11 },
       { version: 12 },
       { version: 13 },
+      { version: 14 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -957,7 +959,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 13 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 14 }, (_, index) => ({ version: index + 1 })));
     expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
       expect.objectContaining({
         id: "legacy-v7-invocation",
@@ -1062,6 +1064,7 @@ describe("AgentRepository", () => {
       { version: 11 },
       { version: 12 },
       { version: 13 },
+      { version: 14 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -1172,6 +1175,7 @@ describe("AgentRepository", () => {
       { version: 11 },
       { version: 12 },
       { version: 13 },
+      { version: 14 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);

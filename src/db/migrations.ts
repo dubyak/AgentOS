@@ -657,6 +657,23 @@ const MIGRATIONS: readonly Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    applies: (database) => database.prepare(`
+      SELECT 1 AS present FROM sqlite_schema
+      WHERE type = 'table' AND name = 'remote_jobs'
+    `).get() !== undefined,
+    sql: `
+      DROP TRIGGER IF EXISTS remote_jobs_terminal_result_immutable;
+      CREATE TRIGGER remote_jobs_terminal_result_immutable
+      BEFORE UPDATE OF status, provider_job_id, observation_cursor,
+        result_json, result_hash, terminal_at ON remote_jobs
+      WHEN OLD.status IN ('completed','failed','cancelled') OR OLD.terminal_at IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'remote terminal state and provenance are immutable');
+      END;
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

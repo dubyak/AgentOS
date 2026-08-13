@@ -239,6 +239,54 @@ describe("remote job repository", () => {
     expect(() => repository.createOrGetRemoteJob(input)).toThrow(/terminal observation|result/i);
   });
 
+  it("cannot clear a terminal sentinel to mutate terminal state or provenance", () => {
+    const { database, repository, invocation } = createRemoteFixture();
+    const job = repository.createOrGetRemoteJob({
+      invocationId: invocation.id,
+      idempotencyKey: "dispatch-terminal-immutable",
+      request: { idempotencyKey: "dispatch-terminal-immutable", prompt: "Run", cwd: "/workspace", homeDirectory: "/home/fixture" },
+    });
+    repository.markRemoteDispatch(job.id, {
+      remoteJobId: "provider-terminal-immutable", cursor: 0, status: "running",
+    });
+    repository.recordRemoteObservation(job.id, {
+      remoteJobId: "provider-terminal-immutable",
+      cursor: 1,
+      status: "completed",
+      result: { status: "completed", output: "original", artifacts: [] },
+    }, { now: new Date("2026-08-13T12:00:00.000Z") });
+    const before = database.prepare("SELECT * FROM remote_jobs WHERE id = ?").get(job.id);
+    const alteredResult = JSON.stringify({ status: "completed", output: "altered", artifacts: [] });
+    const alteredHash = `sha256:${createHash("sha256").update(alteredResult).digest("hex")}`;
+
+    expect(() => {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        database.prepare("UPDATE remote_jobs SET terminal_at = NULL WHERE id = ?").run(job.id);
+        database.prepare("UPDATE remote_jobs SET result_json = ?, result_hash = ? WHERE id = ?")
+          .run(alteredResult, alteredHash, job.id);
+        database.prepare("UPDATE remote_jobs SET terminal_at = ? WHERE id = ?")
+          .run("2026-08-13T12:05:00.000Z", job.id);
+        database.exec("COMMIT");
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    }).toThrow(/immutable/i);
+    expect(database.prepare("SELECT * FROM remote_jobs WHERE id = ?").get(job.id)).toEqual(before);
+
+    for (const [column, value] of [
+      ["status", "failed"],
+      ["provider_job_id", "other-provider"],
+      ["observation_cursor", 99],
+      ["result_hash", `sha256:${"0".repeat(64)}`],
+    ] as const) {
+      expect(() => database.prepare(`UPDATE remote_jobs SET ${column} = ? WHERE id = ?`).run(value, job.id))
+        .toThrow(/immutable/i);
+    }
+    expect(database.prepare("SELECT * FROM remote_jobs WHERE id = ?").get(job.id)).toEqual(before);
+  });
+
   it("keeps duplicate cancellation requests as exact no-ops", () => {
     const { database, repository, invocation } = createRemoteFixture();
     const job = repository.createOrGetRemoteJob({
@@ -324,7 +372,7 @@ describe("remote job repository", () => {
       INSERT INTO notification_outbox SELECT * FROM notification_outbox_v13;
       DROP TABLE notification_outbox_v13;
       CREATE INDEX notification_outbox_due ON notification_outbox(next_attempt_at, created_at, id);
-      DELETE FROM schema_migrations WHERE version = 13;
+      DELETE FROM schema_migrations WHERE version IN (13, 14);
     `);
     database.exec("PRAGMA foreign_keys=ON");
 
@@ -334,6 +382,7 @@ describe("remote job repository", () => {
     expect(upgraded.result_hash).toBe(`sha256:${createHash("sha256").update(String(upgraded.result_json)).digest("hex")}`);
     expect(database.prepare("SELECT id FROM notification_outbox WHERE id = ?").get(notification.id)).toEqual({ id: notification.id });
     expect(database.prepare("SELECT version FROM schema_migrations WHERE version = 13").get()).toEqual({ version: 13 });
+    expect(database.prepare("SELECT version FROM schema_migrations WHERE version = 14").get()).toEqual({ version: 14 });
     expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
