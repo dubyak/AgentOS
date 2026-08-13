@@ -76,6 +76,19 @@ describe("agent profiles", () => {
     expect(profile.executionLocation).toBe("remote");
   });
 
+  it("rejects subscription-backed remote profiles", () => {
+    expect(() => parseAgentProfile({
+      ...validProfile,
+      id: "remote_codex",
+      adapter: "codex_cli",
+      providerFamily: "openai",
+      authMode: "subscription",
+      executionLocation: "remote",
+      capabilities: ["execution", "background", "remote"],
+      fixtureOnly: false,
+    })).toThrow(/remote profiles require fixtureOnly/i);
+  });
+
   it("produces stable canonical bytes and sha256 hashes", () => {
     const profile = parseAgentProfile({ ...validProfile, modelId: "fixture-model" });
 

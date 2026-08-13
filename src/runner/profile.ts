@@ -44,6 +44,13 @@ export const agentProfileSchema = z.object({
       path: ["fixtureOnly"],
     });
   }
+  if (profile.executionLocation === "remote" && !profile.fixtureOnly) {
+    context.addIssue({
+      code: "custom",
+      message: "Remote profiles require fixtureOnly",
+      path: ["fixtureOnly"],
+    });
+  }
 });
 
 export interface AgentProfile {
