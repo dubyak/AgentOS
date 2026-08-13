@@ -95,6 +95,54 @@ describe("AdapterRegistry", () => {
       .toThrow(/cursor fixture adapter/i);
   });
 
+  it("keeps approved remote fixture entrypoints immutable", async () => {
+    const adapter = new CursorFixtureAdapter([], {
+      "remote:test": [{ remoteJobId: "fixture-job", cursor: 0, status: "queued" }],
+    });
+    const replacement = async () => ({ remoteJobId: "network-job", cursor: 0, status: "queued" as const });
+
+    for (const method of ["availability", "submitRemote", "pollRemote", "cancelRemote"] as const) {
+      const original = adapter[method];
+      expect(Reflect.set(adapter, method, replacement)).toBe(false);
+      expect(adapter[method]).toBe(original);
+      expect(() => Object.defineProperty(adapter, method, { value: replacement })).toThrow(TypeError);
+    }
+    const prototype = CursorFixtureAdapter.prototype as unknown as Record<string, unknown>;
+    const helperDescriptor = Object.getOwnPropertyDescriptor(prototype, "parseJobObservation")!;
+    const optionsDescriptor = Object.getOwnPropertyDescriptor(adapter, "options");
+    let helperMutated = false;
+    let helperShadowed = false;
+    let optionsReplaced = false;
+    try {
+      helperMutated = Reflect.set(prototype, "parseJobObservation", replacement);
+      expect(helperMutated).toBe(false);
+      expect(() => Object.defineProperty(prototype, "parseJobObservation", { value: replacement })).toThrow(TypeError);
+      helperShadowed = Reflect.defineProperty(adapter, "parseJobObservation", {
+        value: replacement,
+        configurable: true,
+      });
+      expect(helperShadowed).toBe(false);
+      optionsReplaced = Reflect.defineProperty(adapter, "options", {
+        value: { availability: { status: "ready" }, availabilityDelayMs: 0, submitDelayMs: 0 },
+        configurable: true,
+      });
+      expect(optionsReplaced).toBe(false);
+      expect(Object.isFrozen(prototype)).toBe(true);
+      expect(Object.isExtensible(adapter)).toBe(false);
+      expect(new AdapterRegistry([adapter]).resolveRemote(profile("cursor_cloud_fixture"))).toBe(adapter);
+      await expect(adapter.submitRemote({
+        idempotencyKey: "remote:test",
+        prompt: "Use the immutable fixture",
+        cwd: "/workspace",
+        homeDirectory: "/home/fixture",
+      })).resolves.toMatchObject({ remoteJobId: "fixture-job", cursor: 0, status: "queued" });
+    } finally {
+      if (helperMutated) Object.defineProperty(prototype, "parseJobObservation", helperDescriptor);
+      if (helperShadowed) Reflect.deleteProperty(adapter, "parseJobObservation");
+      if (optionsReplaced && optionsDescriptor !== undefined) Object.defineProperty(adapter, "options", optionsDescriptor);
+    }
+  });
+
   it("returns an immutable profile availability snapshot", async () => {
     const snapshot = await new AdapterRegistry([
       new CursorFixtureAdapter([]),

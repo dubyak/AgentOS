@@ -5,7 +5,7 @@ import {
 } from "./adapter.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
-import { CursorFixtureAdapter } from "./cursor-fixture-adapter.js";
+import { isShippedCursorFixtureAdapter } from "./cursor-fixture-adapter.js";
 import { AGENT_PROFILES, type AgentProfile } from "./profile.js";
 import {
   profileAvailabilitySchema,
@@ -37,7 +37,7 @@ export class AdapterRegistry {
       throw new Error(`Profile ${profile.id} is not an approved remote profile`);
     }
     const adapter = this.resolve(profile);
-    if (adapter.constructor !== CursorFixtureAdapter || !isRemoteAgentAdapter(adapter)) {
+    if (!isShippedCursorFixtureAdapter(adapter) || !isRemoteAgentAdapter(adapter)) {
       throw new Error("Remote execution requires the shipped cursor fixture adapter");
     }
     return adapter;

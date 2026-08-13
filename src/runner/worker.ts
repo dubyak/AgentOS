@@ -891,8 +891,9 @@ export class Worker {
     if (claimed === undefined) return reconciled.length > 0;
     const invocation = this.repository.listAgentInvocations(claimed.workItemId, claimed.runId)
       .find(({ id }) => id === claimed.invocationId);
-    if (claimed.status === "pending_dispatch" && claimed.cancellationRequestedAt !== undefined) {
-      return this.applyRemoteObservation(this.repository.cancelRemoteJobBeforeDispatch(claimed.id, now));
+    if (claimed.status === "pending_dispatch") {
+      const cancelled = this.repository.settleRemoteCancellationBeforeSubmission(claimed.id, now);
+      if (cancelled !== undefined) return this.applyRemoteObservation(cancelled);
     }
     if (invocation?.profileSnapshot === undefined) {
       const failed = this.remoteFailureObservation(claimed, "Remote invocation provenance is unavailable");
@@ -907,77 +908,136 @@ export class Worker {
       adapter = this.adapterRegistry.resolveRemote(invocation.profileSnapshot);
       availability = await adapter.availability(invocation.profileSnapshot);
     } catch (error) {
+      const attemptAt = new Date();
       this.persistWorkerFailure("remote_adapter_unavailable", error, {
         workItemId: claimed.workItemId,
         runId: claimed.runId,
       });
-      const failed = this.repository.recordRemoteAttemptFailure(claimed.id, error, now);
+      const cancelled = claimed.status === "pending_dispatch"
+        ? this.repository.settleRemoteCancellationBeforeSubmission(claimed.id, attemptAt)
+        : undefined;
+      if (cancelled !== undefined) return this.applyRemoteObservation(cancelled);
+      const failed = this.repository.recordRemoteAttemptFailure(claimed.id, error, attemptAt);
       return failed.terminalAt === undefined ? true : this.applyRemoteObservation(failed);
     }
     if (availability.status !== "ready") {
+      const attemptAt = new Date();
       this.persistWorkerFailure("remote_adapter_unavailable", availability.reason, {
         workItemId: claimed.workItemId,
         runId: claimed.runId,
       });
-      const failed = this.repository.recordRemoteAttemptFailure(claimed.id, availability.reason, now);
+      const cancelled = claimed.status === "pending_dispatch"
+        ? this.repository.settleRemoteCancellationBeforeSubmission(claimed.id, attemptAt)
+        : undefined;
+      if (cancelled !== undefined) return this.applyRemoteObservation(cancelled);
+      const failed = this.repository.recordRemoteAttemptFailure(claimed.id, availability.reason, attemptAt);
       return failed.terminalAt === undefined ? true : this.applyRemoteObservation(failed);
     }
 
-    if (claimed.status === "waiting_for_human" && claimed.cancellationRequestedAt === undefined) {
-      this.repository.markRemoteHeartbeat(claimed.id, {
-        now,
-        nextAttemptAt: new Date(now.getTime() + this.pollMs).toISOString(),
+    const actionAt = new Date();
+    const current = this.repository.listRemoteJobs(claimed.workItemId)
+      .find(({ id }) => id === claimed.id);
+    if (current === undefined) throw new Error(`Remote job not found: ${claimed.id}`);
+    if (current.terminalAt !== undefined) return this.applyRemoteObservation(current);
+    if (current.status === "waiting_for_human" && current.cancellationRequestedAt === undefined) {
+      this.repository.markRemoteHeartbeat(current.id, {
+        now: actionAt,
+        nextAttemptAt: new Date(actionAt.getTime() + this.pollMs).toISOString(),
       });
       return true;
     }
 
+    const actionable = current.status === "pending_dispatch"
+      ? this.repository.prepareRemoteSubmission(current.id, actionAt)
+      : current;
+    if (actionable.terminalAt !== undefined) return this.applyRemoteObservation(actionable);
+
     let rawObservation: unknown;
     try {
-      rawObservation = claimed.status === "pending_dispatch"
-        ? await adapter.submitRemote(claimed.request)
-        : claimed.cancellationRequestedAt !== undefined
+      rawObservation = actionable.status === "pending_dispatch"
+        ? await adapter.submitRemote(actionable.request)
+        : actionable.cancellationRequestedAt !== undefined
           ? await adapter.cancelRemote({
-              remoteJobId: claimed.providerJobId!,
-              idempotencyKey: `${claimed.idempotencyKey}:cancel`,
+              remoteJobId: actionable.providerJobId!,
+              idempotencyKey: `${actionable.idempotencyKey}:cancel`,
             })
           : await adapter.pollRemote({
-              remoteJobId: claimed.providerJobId!,
-              cursor: claimed.observationCursor! + 1,
+              remoteJobId: actionable.providerJobId!,
+              cursor: actionable.observationCursor! + 1,
             });
     } catch (error) {
+      const observedAt = new Date();
       this.persistWorkerFailure("remote_adapter", error, {
         workItemId: claimed.workItemId,
         runId: claimed.runId,
       });
-      const failed = this.repository.recordRemoteAttemptFailure(claimed.id, error, now);
+      if (error instanceof Error && /remote execution observation/i.test(error.message)) {
+        const failed = this.remoteFailureObservation(actionable, error);
+        const recorded = actionable.status === "pending_dispatch"
+          ? this.repository.markRemoteDispatch(actionable.id, failed, { now: observedAt })
+          : this.repository.recordRemoteObservation(actionable.id, failed, { now: observedAt });
+        return this.applyRemoteObservation(recorded);
+      }
+      const failed = this.repository.recordRemoteAttemptFailure(actionable.id, error, observedAt);
       return failed.terminalAt === undefined ? true : this.applyRemoteObservation(failed);
     }
 
+    const observedAt = new Date();
     let observation: RemoteExecutionObservation;
     try {
       observation = parseRemoteExecutionObservation(rawObservation);
     } catch (error) {
-      const failed = this.remoteFailureObservation(claimed, error);
-      const recorded = claimed.status === "pending_dispatch"
-        ? this.repository.markRemoteDispatch(claimed.id, failed, { now })
-        : this.repository.recordRemoteObservation(claimed.id, failed, { now });
+      const failed = this.remoteFailureObservation(actionable, error);
+      const recorded = actionable.status === "pending_dispatch"
+        ? this.repository.markRemoteDispatch(actionable.id, failed, { now: observedAt })
+        : this.repository.recordRemoteObservation(actionable.id, failed, { now: observedAt });
       return this.applyRemoteObservation(recorded);
     }
 
     let recorded: RemoteJobRecord;
     try {
       const options = {
-        now,
-        nextAttemptAt: now.toISOString(),
+        now: observedAt,
+        nextAttemptAt: observedAt.toISOString(),
       };
-      recorded = claimed.status === "pending_dispatch"
-        ? this.repository.markRemoteDispatch(claimed.id, observation, options)
-        : this.repository.recordRemoteObservation(claimed.id, observation, options);
+      recorded = actionable.status === "pending_dispatch"
+        ? this.repository.markRemoteDispatch(actionable.id, observation, options)
+        : this.repository.recordRemoteObservation(actionable.id, observation, options);
     } catch (error) {
-      const failed = this.remoteFailureObservation(claimed, error);
-      recorded = claimed.status === "pending_dispatch"
-        ? this.repository.markRemoteDispatch(claimed.id, failed, { now })
-        : this.repository.recordRemoteObservation(claimed.id, failed, { now });
+      const failed = this.remoteFailureObservation(actionable, error);
+      recorded = actionable.status === "pending_dispatch"
+        ? this.repository.markRemoteDispatch(actionable.id, failed, { now: observedAt })
+        : this.repository.recordRemoteObservation(actionable.id, failed, { now: observedAt });
+    }
+    if (recorded.cancellationRequestedAt !== undefined && recorded.terminalAt === undefined) {
+      let rawCancellation: unknown;
+      try {
+        rawCancellation = await adapter.cancelRemote({
+          remoteJobId: recorded.providerJobId!,
+          idempotencyKey: `${recorded.idempotencyKey}:cancel`,
+        });
+      } catch (error) {
+        this.persistWorkerFailure("remote_cancel", error, {
+          workItemId: recorded.workItemId,
+          runId: recorded.runId,
+        });
+        const failed = this.repository.recordRemoteAttemptFailure(recorded.id, error, new Date());
+        return failed.terminalAt === undefined ? true : this.applyRemoteObservation(failed);
+      }
+      const cancelledAt = new Date();
+      try {
+        recorded = this.repository.recordRemoteObservation(
+          recorded.id,
+          parseRemoteExecutionObservation(rawCancellation),
+          { now: cancelledAt },
+        );
+      } catch (error) {
+        recorded = this.repository.recordRemoteObservation(
+          recorded.id,
+          this.remoteFailureObservation(recorded, error),
+          { now: cancelledAt },
+        );
+      }
     }
     if (
       recorded.status === "queued"
@@ -1615,9 +1675,27 @@ export class Worker {
                       }
                       return settledInvocation.result;
                     }
+                    const submission = this.repository.prepareRemoteSubmission(claimedRemoteJob.id);
+                    if (submission.terminalAt !== undefined) {
+                      invocationResult = submission.result!;
+                      const settledInvocation = this.repository.finishAgentInvocation(
+                        invocation.id,
+                        claim.run.id,
+                        claim.run.attemptToken,
+                        {
+                          status: invocationResult.status,
+                          errorSummary: invocationErrorSummary(invocationResult),
+                          result: invocationResult,
+                        },
+                      );
+                      if (settledInvocation.result === undefined) {
+                        throw new Error("Settled remote invocation has no result checkpoint");
+                      }
+                      return settledInvocation.result;
+                    }
                     let rawObservation: unknown;
                     try {
-                      rawObservation = await remoteAdapter.submitRemote(remoteJob.request);
+                      rawObservation = await remoteAdapter.submitRemote(submission.request);
                     } catch (error) {
                       this.persistWorkerFailure("remote_submit", error, {
                         workItemId: claim.workItem.id,

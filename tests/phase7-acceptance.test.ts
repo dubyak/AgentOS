@@ -77,6 +77,10 @@ for (const method of ["lookup", "lookupService", "resolve", "resolve4", "resolve
 for (const method of ["lookup", "lookupService", "resolve", "resolve4", "resolve6", "resolveAny", "resolveCaa", "resolveCname", "resolveMx", "resolveNaptr", "resolveNs", "resolvePtr", "resolveSoa", "resolveSrv", "resolveTxt", "reverse"]) {
   dns.promises[method] = deny("dns");
 }
+for (const method of ["resolve", "resolve4", "resolve6", "resolveAny", "resolveCaa", "resolveCname", "resolveMx", "resolveNaptr", "resolveNs", "resolvePtr", "resolveSoa", "resolveSrv", "resolveTlsa", "resolveTxt", "reverse"]) {
+  dns.Resolver.prototype[method] = deny("dns_resolver_callback");
+  dns.promises.Resolver.prototype[method] = deny("dns_resolver_promise");
+}
 for (const method of ["exec", "execFile", "execFileSync", "execSync", "fork", "spawn", "spawnSync"]) {
   childProcess[method] = deny("child_process");
 }
@@ -91,7 +95,9 @@ function egressSentinel(): string {
   return join(directory, "attempts.jsonl");
 }
 
-function caughtEgressProbe(kind: "fetch" | "net" | "dgram" | "dns" | "child_process") {
+function caughtEgressProbe(
+  kind: "fetch" | "net" | "dgram" | "dns" | "dns_resolver" | "child_process",
+) {
   const guard = networkGuard();
   const directory = mkdtempSync(join(tmpdir(), "agentos-phase7-egress-probe-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -110,6 +116,13 @@ function caughtEgressProbe(kind: "fetch" | "net" | "dgram" | "dns" | "child_proc
     dns: `
       const dns = await import("node:dns");
       try { await dns.promises.lookup("phase7.invalid"); } catch {}
+    `,
+    dns_resolver: `
+      const dns = await import("node:dns");
+      const callbackResolver = new dns.Resolver();
+      try { callbackResolver.resolve4(Symbol("invalid"), () => {}); } catch {}
+      const promiseResolver = new dns.promises.Resolver();
+      try { await promiseResolver.resolve4(Symbol("invalid")); } catch {}
     `,
     child_process: `
       const { spawnSync } = await import("node:child_process");
@@ -247,13 +260,26 @@ function expectsOneCompletedTerminal(rail: ReturnType<typeof remoteAcceptanceRai
 }
 
 describe("Phase 7 acceptance", () => {
-  it.each(["fetch", "net", "dgram", "dns", "child_process"] as const)(
+  it.each([
+    "fetch",
+    "net",
+    "dgram",
+    "dns",
+    "dns_resolver",
+    "child_process",
+  ] as const)(
     "records a caught %s attempt outside the guarded process",
     (kind) => {
       const { result, sentinel } = caughtEgressProbe(kind);
       expect(result.status, result.stderr).toBe(0);
       expect(existsSync(sentinel)).toBe(true);
-      expect(readFileSync(sentinel, "utf8")).toContain(kind);
+      const attempts = readFileSync(sentinel, "utf8");
+      if (kind === "dns_resolver") {
+        expect(attempts).toContain("dns_resolver_callback");
+        expect(attempts).toContain("dns_resolver_promise");
+      } else {
+        expect(attempts).toContain(kind);
+      }
     },
   );
 

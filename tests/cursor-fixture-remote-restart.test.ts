@@ -19,6 +19,36 @@ afterEach(() => {
 });
 
 describe("CursorFixtureAdapter remote restart", () => {
+  it("rehydrates a schema-normalized provider job id", async () => {
+    const transcripts = {
+      "dispatch-1": [
+        { remoteJobId: " provider-job ", cursor: 0, status: "queued" },
+        {
+          remoteJobId: " provider-job ",
+          cursor: 1,
+          status: "completed",
+          result: { status: "completed", output: "rehydrated", artifacts: [] },
+        },
+      ],
+    } as const;
+    const request = {
+      idempotencyKey: "dispatch-1",
+      prompt: "Normalize the provider identity",
+      cwd: "/workspace",
+      homeDirectory: "/home/fixture",
+    };
+    const submitted = await new CursorFixtureAdapter([], transcripts).submitRemote(request);
+
+    await expect(new CursorFixtureAdapter([], transcripts).pollRemote({
+      remoteJobId: submitted.remoteJobId,
+      cursor: 1,
+    })).resolves.toMatchObject({
+      remoteJobId: "provider-job",
+      cursor: 1,
+      status: "completed",
+    });
+  });
+
   it("continues a persisted remote job through fresh databases, repositories, and fixture adapters", async () => {
     const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-cursor-fixture-restart-"));
     const databasePath = join(runtimeDirectory, "agentos.sqlite");

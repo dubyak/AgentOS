@@ -2015,6 +2015,11 @@ export class AgentRepository {
           AND runs.lease_expires_at IS NULL
           AND human_gates.kind = 'input'
           AND human_gates.status = 'responded'
+          AND NOT EXISTS (
+            SELECT 1 FROM remote_jobs
+            WHERE remote_jobs.run_id = runs.id
+              AND remote_jobs.terminal_at IS NULL
+          )
           AND human_gates.round = (
             SELECT MAX(newest.round)
             FROM human_gates AS newest
@@ -4748,17 +4753,47 @@ export class AgentRepository {
     });
   }
 
+  prepareRemoteSubmission(id: string, now = new Date()): RemoteJobRecord {
+    return transaction(this.database, () => {
+      const job = this.requireRemoteJob(id);
+      if (job.status !== "pending_dispatch" || job.terminalAt !== undefined) {
+        throw new Error("Remote submission requires a pending dispatch");
+      }
+      const timestamp = now.toISOString();
+      if (job.cancellationRequestedAt !== undefined && job.dispatchedAt === undefined) {
+        return this.recordLocalRemoteCancellation(job, timestamp);
+      }
+      if (job.dispatchedAt !== undefined) return job;
+      const updated = this.database.prepare(`
+        UPDATE remote_jobs
+        SET dispatched_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'pending_dispatch' AND terminal_at IS NULL
+          AND cancellation_requested_at IS NULL AND dispatched_at IS NULL
+      `).run(timestamp, timestamp, id);
+      if (updated.changes !== 1) return this.requireRemoteJob(id);
+      return this.requireRemoteJob(id);
+    });
+  }
+
+  settleRemoteCancellationBeforeSubmission(id: string, now = new Date()): RemoteJobRecord | undefined {
+    return transaction(this.database, () => {
+      const job = this.requireRemoteJob(id);
+      if (
+        job.status !== "pending_dispatch"
+        || job.terminalAt !== undefined
+        || job.cancellationRequestedAt === undefined
+        || job.dispatchedAt !== undefined
+      ) return undefined;
+      return this.recordLocalRemoteCancellation(job, now.toISOString());
+    });
+  }
+
   cancelRemoteJobBeforeDispatch(id: string, now = new Date()): RemoteJobRecord {
-    const job = this.requireRemoteJob(id);
-    if (job.status !== "pending_dispatch" || job.cancellationRequestedAt === undefined) {
+    const cancelled = this.settleRemoteCancellationBeforeSubmission(id, now);
+    if (cancelled === undefined) {
       throw new Error("Local remote cancellation requires a cancelled pending dispatch");
     }
-    return this.markRemoteDispatch(id, {
-      remoteJobId: `local-cancel:${job.id}`,
-      cursor: 0,
-      status: "cancelled",
-      result: { status: "cancelled", output: "" },
-    }, { now });
+    return cancelled;
   }
 
   recordRemoteAttemptFailure(id: string, input: unknown, now = new Date()): RemoteJobRecord {
@@ -4766,6 +4801,11 @@ export class AgentRepository {
       const job = this.requireRemoteJob(id);
       if (job.terminalAt !== undefined) return job;
       const timestamp = now.toISOString();
+      if (
+        job.status === "pending_dispatch"
+        && job.cancellationRequestedAt !== undefined
+        && job.dispatchedAt === undefined
+      ) return this.recordLocalRemoteCancellation(job, timestamp);
       const reason = String(this.redact(input instanceof Error ? input.message : String(input))).slice(0, 2_000);
       if (job.retryCount === 3) {
         this.database.prepare(`
@@ -5714,6 +5754,56 @@ export class AgentRepository {
       throw new Error("Review execution binding mismatch");
     }
     this.assertConsumptionBinding(binding, review.bindingHash!, expected);
+  }
+
+  private recordLocalRemoteCancellation(job: RemoteJobRecord, timestamp: string): RemoteJobRecord {
+    const observation = parseRemoteExecutionObservation({
+      remoteJobId: `local-cancel:${job.id}`,
+      cursor: 0,
+      status: "cancelled",
+      result: { status: "cancelled", output: "" },
+    });
+    const observationJson = JSON.stringify(observation);
+    const resultJson = JSON.stringify(observation.result);
+    this.database.prepare(`
+      INSERT INTO remote_job_observations (
+        remote_job_id, observation_cursor, provider_job_id, status,
+        observation_json, observation_hash, observed_at
+      ) VALUES (?, 0, ?, 'cancelled', ?, ?, ?)
+    `).run(
+      job.id,
+      observation.remoteJobId,
+      observationJson,
+      this.hashPayload(observationJson),
+      timestamp,
+    );
+    const updated = this.database.prepare(`
+      UPDATE remote_jobs
+      SET provider_job_id = ?, status = 'cancelled', observation_cursor = 0,
+          result_json = ?, result_hash = ?, failure_reason = NULL,
+          next_attempt_at = ?, lease_expires_at = NULL, terminal_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'pending_dispatch' AND terminal_at IS NULL
+        AND cancellation_requested_at IS NOT NULL AND dispatched_at IS NULL
+        AND observation_cursor IS NULL
+    `).run(
+      observation.remoteJobId,
+      resultJson,
+      this.hashPayload(resultJson),
+      timestamp,
+      timestamp,
+      timestamp,
+      job.id,
+    );
+    if (updated.changes !== 1) throw new Error("Local remote cancellation lost an update race");
+    this.insertNotification({
+      kind: "job_cancelled",
+      workItemId: job.workItemId,
+      runId: job.runId,
+      remoteJobId: job.id,
+      dedupeKey: `job_cancelled:${job.id}`,
+      payload: { remote_job_id: job.id, status: "cancelled", result: observation.result },
+    }, timestamp);
+    return this.requireRemoteJob(job.id);
   }
 
   private requireRemoteJob(id: string): RemoteJobRecord {
