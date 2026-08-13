@@ -19,7 +19,7 @@ export const agentProfileSchema = z.object({
   adapter: identifierSchema,
   providerFamily: identifierSchema,
   authMode: z.enum(["none", "subscription", "fixture"]),
-  executionLocation: z.literal("local"),
+  executionLocation: z.enum(["local", "remote"]),
   capabilities: z.array(identifierSchema).min(1).max(100),
   classifications: z.array(classificationSchema).min(1).max(CLASSIFICATIONS.length),
   modelId: identifierSchema.optional(),
@@ -52,7 +52,7 @@ export interface AgentProfile {
   readonly adapter: string;
   readonly providerFamily: string;
   readonly authMode: "none" | "subscription" | "fixture";
-  readonly executionLocation: "local";
+  readonly executionLocation: "local" | "remote";
   readonly capabilities: readonly string[];
   readonly classifications: readonly Classification[];
   readonly modelId?: string;
@@ -132,6 +132,17 @@ export const AGENT_PROFILES: readonly AgentProfile[] = deepFreeze([
     executionLocation: "local",
     capabilities: ["planning", "coding", "execution"],
     classifications: allClassifications,
+    fixtureOnly: true,
+  }),
+  parseAgentProfile({
+    id: "cursor_cloud_fixture",
+    version: "1.0.0",
+    adapter: "cursor_fixture",
+    providerFamily: "cursor",
+    authMode: "fixture",
+    executionLocation: "remote",
+    capabilities: ["planning", "coding", "execution", "background", "remote"],
+    classifications: ["internal"],
     fixtureOnly: true,
   }),
   parseAgentProfile({

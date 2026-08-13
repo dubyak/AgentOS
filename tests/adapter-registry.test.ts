@@ -60,6 +60,14 @@ describe("AdapterRegistry", () => {
     expect(() => registry.resolve(profile("openrouter_fixture"))).toThrow("Adapter openrouter_fixture is not registered");
   });
 
+  it("resolves a remote profile only through a remote-capable adapter", () => {
+    const adapter = new CursorFixtureAdapter([]);
+    const registry = new AdapterRegistry([adapter]);
+
+    expect(registry.resolveRemote(profile("cursor_cloud_fixture"))).toBe(adapter);
+    expect(() => registry.resolveRemote(profile("cursor_fixture"))).toThrow(/remote profile/i);
+  });
+
   it("returns an immutable profile availability snapshot", async () => {
     const snapshot = await new AdapterRegistry([
       new CursorFixtureAdapter([]),

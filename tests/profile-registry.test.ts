@@ -13,6 +13,7 @@ const ready: ProfileAvailabilitySnapshot = {
   codex_local: { status: "ready" },
   claude_local: { status: "ready" },
   cursor_fixture: { status: "ready" },
+  cursor_cloud_fixture: { status: "ready" },
   openrouter_fixture: { status: "ready" },
 };
 
@@ -76,12 +77,42 @@ describe("profile registry", () => {
     const fixtureOnly = {
       fake: { status: "ready" as const },
       cursor_fixture: { status: "ready" as const },
+      cursor_cloud_fixture: { status: "ready" as const },
       openrouter_fixture: { status: "ready" as const },
     };
 
     expect(() => defaultProfileRegistry.resolve({ role: "executor", requiredCapabilities: ["testing"], classification: "internal" }, fixtureOnly)).toThrow(
       new ProfileSelectionError("no_matching_profile", "No ready production profile matches the selection request"),
     );
+  });
+
+  it("selects cursor_cloud_fixture only for internal remote execution", () => {
+    const resolved = defaultProfileRegistry.resolve({
+      role: "executor",
+      requiredCapabilities: ["execution", "background"],
+      classification: "internal",
+      requestedEngine: "cursor_cloud_fixture",
+    }, { cursor_cloud_fixture: { status: "ready" } });
+
+    expect(resolved.profile.executionLocation).toBe("remote");
+    expect(() => defaultProfileRegistry.resolve({
+      role: "executor",
+      requiredCapabilities: ["execution"],
+      classification: "internal",
+      requestedEngine: "cursor_cloud_fixture",
+    }, { cursor_cloud_fixture: { status: "ready" } })).toThrow(new ProfileSelectionError(
+      "requested_engine_incompatible",
+      "Requested profile cursor_cloud_fixture does not match the selection request",
+    ));
+    expect(() => defaultProfileRegistry.resolve({
+      role: "executor",
+      requiredCapabilities: ["execution", "background"],
+      classification: "confidential",
+      requestedEngine: "cursor_cloud_fixture",
+    }, { cursor_cloud_fixture: { status: "ready" } })).toThrow(new ProfileSelectionError(
+      "requested_engine_incompatible",
+      "Requested profile cursor_cloud_fixture does not match the selection request",
+    ));
   });
 
   it("declares Research capabilities without making Cursor compatible with public-web execution", () => {

@@ -62,6 +62,7 @@ const aliases: Readonly<Record<string, string>> = {
 function matches(profile: AgentProfile, request: ProfileSelectionRequest): boolean {
   const capabilities = new Set(profile.capabilities);
   return profile.classifications.includes(request.classification)
+    && (profile.executionLocation !== "remote" || request.requiredCapabilities.includes("background"))
     && request.requiredCapabilities.every((capability) => capabilities.has(capability));
 }
 

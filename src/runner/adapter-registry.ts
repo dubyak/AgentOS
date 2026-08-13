@@ -1,4 +1,8 @@
-import type { AgentAdapter } from "./adapter.js";
+import {
+  isRemoteAgentAdapter,
+  type AgentAdapter,
+  type RemoteAgentAdapter,
+} from "./adapter.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
 import { AGENT_PROFILES, type AgentProfile } from "./profile.js";
@@ -24,6 +28,17 @@ export class AdapterRegistry {
   resolve(profile: AgentProfile): AgentAdapter {
     const adapter = this.adapters.get(profile.adapter);
     if (!adapter) throw new Error(`Adapter ${profile.adapter} is not registered`);
+    return adapter;
+  }
+
+  resolveRemote(profile: AgentProfile): RemoteAgentAdapter {
+    if (profile.executionLocation !== "remote") {
+      throw new Error(`Profile ${profile.id} is not a remote profile`);
+    }
+    const adapter = this.resolve(profile);
+    if (!isRemoteAgentAdapter(adapter)) {
+      throw new Error(`Adapter ${profile.adapter} does not support remote execution`);
+    }
     return adapter;
   }
 
