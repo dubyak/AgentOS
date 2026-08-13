@@ -712,6 +712,7 @@ export interface NotificationRecord {
   attemptCount: number;
   nextAttemptAt: string;
   leaseExpiresAt?: string;
+  claimToken?: string;
   lastError?: string;
   settledAt?: string;
   createdAt: string;
@@ -1087,6 +1088,7 @@ function mapNotification(row: Row): NotificationRecord {
     attemptCount: numberValue(row, "attempt_count"),
     nextAttemptAt: value(row, "next_attempt_at"),
     leaseExpiresAt: optionalString(row, "lease_expires_at"),
+    claimToken: optionalString(row, "claim_token"),
     lastError: optionalString(row, "last_error"),
     settledAt: optionalString(row, "settled_at"),
     createdAt: value(row, "created_at"),
@@ -3353,6 +3355,13 @@ export class AgentRepository {
         gate.id,
       );
       if (updated.changes !== 1) throw new Error("Input gate is no longer pending");
+      this.settleAttentionNotification(`input_requested:${gate.id}`, timestamp);
+      this.database.prepare(`
+        UPDATE remote_jobs
+        SET cancellation_requested_at = COALESCE(cancellation_requested_at, ?),
+            next_attempt_at = ?, updated_at = ?
+        WHERE run_id = ? AND status = 'waiting_for_human' AND terminal_at IS NULL
+      `).run(timestamp, timestamp, timestamp, run.id);
       assertTransition(item.state, "ready");
       this.database
         .prepare("UPDATE work_items SET state = 'ready', updated_at = ? WHERE id = ? AND state = 'needs_input'")
@@ -3392,6 +3401,7 @@ export class AgentRepository {
         WHERE id = ? AND status = 'pending'
       `).run(timestamp, safeDecidedBy ?? null, gate.id);
       if (updated.changes !== 1) throw new Error("Input gate is no longer pending");
+      this.settleAttentionNotification(`input_requested:${gate.id}`, timestamp);
 
       const unfinishedStages = this.listRunStages(run.id).filter((stage) => (
         stage.status === "pending"
@@ -3899,6 +3909,7 @@ export class AgentRepository {
         WHERE id = ? AND status = 'pending'
       `).run(timestamp, safeDecidedBy ?? null, review.id);
       if (updatedReview.changes !== 1) throw new Error("Review is no longer pending");
+      this.settleAttentionNotification(`approval_requested:${review.id}`, timestamp);
       this.updateSettledStage(run, reviewStage, "passed", timestamp);
 
       const planOnly = run.resolvedMode === "plan_only";
@@ -4023,6 +4034,7 @@ export class AgentRepository {
         WHERE id = ? AND status = 'pending'
       `).run(timestamp, safeDecidedBy ?? null, safeNotes, review.id);
       if (updatedReview.changes !== 1) throw new Error("Review is no longer pending");
+      this.settleAttentionNotification(`approval_requested:${review.id}`, timestamp);
       this.appendEvent(item.id, run.id, "review.rejected", {
         review_id: review.id,
         decided_by: safeDecidedBy ?? null,
@@ -4178,6 +4190,7 @@ export class AgentRepository {
         WHERE id = ? AND status = 'pending'
       `).run(timestamp, safeDecidedBy ?? null, errorSummary, review.id);
       if (updatedReview.changes !== 1) throw new Error("Review is no longer pending");
+      this.settleAttentionNotification(`approval_requested:${review.id}`, timestamp);
       this.settleRunStages(run, "cancelled", timestamp, { errorSummary });
       const updatedRun = this.database.prepare(`
         UPDATE runs
@@ -4341,6 +4354,7 @@ export class AgentRepository {
           WHERE id = ? AND status = 'pending'
         `)
         .run(decision, now, safeDecidedBy ?? null, safeDecisionNote ?? null, id);
+      this.settleAttentionNotification(`approval_requested:${review.id}`, now);
       if (review.runId !== undefined && review.action === "agent.output") {
         const stage = this.database
           .prepare("SELECT id, status FROM run_stages WHERE run_id = ? AND stage_key = 'review'")
@@ -4734,6 +4748,19 @@ export class AgentRepository {
     });
   }
 
+  cancelRemoteJobBeforeDispatch(id: string, now = new Date()): RemoteJobRecord {
+    const job = this.requireRemoteJob(id);
+    if (job.status !== "pending_dispatch" || job.cancellationRequestedAt === undefined) {
+      throw new Error("Local remote cancellation requires a cancelled pending dispatch");
+    }
+    return this.markRemoteDispatch(id, {
+      remoteJobId: `local-cancel:${job.id}`,
+      cursor: 0,
+      status: "cancelled",
+      result: { status: "cancelled", output: "" },
+    }, { now });
+  }
+
   recordRemoteAttemptFailure(id: string, input: unknown, now = new Date()): RemoteJobRecord {
     return transaction(this.database, () => {
       const job = this.requireRemoteJob(id);
@@ -4789,7 +4816,13 @@ export class AgentRepository {
       const reconciled: RemoteJobRecord[] = [];
       for (const row of rows) {
         const job = mapRemoteJob(row);
-        if (job.retryCount === 3) {
+        if (job.status !== "pending_dispatch") {
+          this.database.prepare(`
+            UPDATE remote_jobs
+            SET next_attempt_at = ?, lease_expires_at = NULL, updated_at = ?
+            WHERE id = ?
+          `).run(timestamp, timestamp, job.id);
+        } else if (job.retryCount === 3) {
           const failureReason = job.status === "pending_dispatch"
             ? "Remote dispatch retry limit exhausted"
             : "Remote heartbeat retry limit exhausted";
@@ -4838,37 +4871,42 @@ export class AgentRepository {
       if (!row) return undefined;
       const notification = mapNotification(row);
       const leaseExpiresAt = new Date(now.getTime() + leaseMs).toISOString();
+      const claimToken = randomUUID();
       const updated = this.database.prepare(`
         UPDATE notification_outbox
         SET status = 'delivering', attempt_count = attempt_count + 1,
-            lease_expires_at = ?, updated_at = ?
+            lease_expires_at = ?, claim_token = ?, updated_at = ?
         WHERE id = ? AND status = ? AND attempt_count = ?
-      `).run(leaseExpiresAt, timestamp, notification.id, notification.status, notification.attemptCount);
+      `).run(leaseExpiresAt, claimToken, timestamp, notification.id, notification.status, notification.attemptCount);
       return updated.changes === 1 ? this.requireNotification(notification.id) : undefined;
     });
   }
 
   settleNotificationDelivery(
     id: string,
+    claimToken: string,
     outcome: { delivered: true } | { delivered: false; error: string; nextAttemptAt: string },
     now = new Date(),
   ): NotificationRecord {
     return transaction(this.database, () => {
       const notification = this.requireNotification(id);
-      if (notification.status !== "delivering") throw new Error("Notification is not claimed for delivery");
+      if (notification.status !== "delivering" || notification.claimToken !== claimToken) {
+        throw new Error("Notification delivery claim token is stale or invalid");
+      }
       const timestamp = now.toISOString();
       if (outcome.delivered) {
         this.database.prepare(`
           UPDATE notification_outbox SET status = 'settled', lease_expires_at = NULL,
-            settled_at = ?, updated_at = ? WHERE id = ? AND status = 'delivering'
-        `).run(timestamp, timestamp, id);
+            claim_token = NULL, settled_at = ?, updated_at = ?
+          WHERE id = ? AND status = 'delivering' AND claim_token = ?
+        `).run(timestamp, timestamp, id, claimToken);
       } else {
         const error = String(this.redact(outcome.error));
         this.database.prepare(`
-          UPDATE notification_outbox SET status = 'pending', lease_expires_at = NULL,
+          UPDATE notification_outbox SET status = 'pending', lease_expires_at = NULL, claim_token = NULL,
             last_error = ?, next_attempt_at = ?, updated_at = ?
-          WHERE id = ? AND status = 'delivering'
-        `).run(error, outcome.nextAttemptAt, timestamp, id);
+          WHERE id = ? AND status = 'delivering' AND claim_token = ?
+        `).run(error, outcome.nextAttemptAt, timestamp, id, claimToken);
       }
       return this.requireNotification(id);
     });
@@ -5709,6 +5747,15 @@ export class AgentRepository {
     const row = this.database.prepare("SELECT * FROM notification_outbox WHERE id = ?").get(id);
     if (!row) throw new Error(`Notification not found: ${id}`);
     return mapNotification(row);
+  }
+
+  private settleAttentionNotification(dedupeKey: string, settledAt: string): void {
+    this.database.prepare(`
+      UPDATE notification_outbox
+      SET status = 'settled', lease_expires_at = NULL, claim_token = NULL,
+          settled_at = COALESCE(settled_at, ?), updated_at = ?
+      WHERE dedupe_key = ? AND status != 'settled'
+    `).run(settledAt, settledAt, dedupeKey);
   }
 
   private insertNotification(input: EnqueueNotificationInput, createdAt: string): NotificationRecord {

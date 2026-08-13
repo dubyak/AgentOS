@@ -65,15 +65,22 @@ describe("agent profiles", () => {
     expect(Object.isFrozen(profile.classifications)).toBe(true);
   });
 
-  it("accepts a fixture-only remote profile", () => {
-    const profile = parseAgentProfile({
-      ...validProfile,
-      id: "remote_fixture",
-      executionLocation: "remote",
-      capabilities: ["execution", "background", "remote"],
-    });
+  it("accepts the approved fixture-only remote profile", () => {
+    const profile = parseAgentProfile(AGENT_PROFILES.find(({ id }) => id === "cursor_cloud_fixture"));
 
     expect(profile.executionLocation).toBe("remote");
+  });
+
+  it("rejects custom fixture-only remote profiles", () => {
+    expect(() => parseAgentProfile({
+      ...validProfile,
+      id: "remote_fixture",
+      adapter: "cursor_fixture",
+      providerFamily: "cursor",
+      authMode: "fixture",
+      executionLocation: "remote",
+      capabilities: ["execution", "background", "remote"],
+    })).toThrow(/cursor_cloud_fixture/i);
   });
 
   it("rejects subscription-backed remote profiles", () => {

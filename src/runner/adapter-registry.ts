@@ -5,6 +5,7 @@ import {
 } from "./adapter.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
+import { CursorFixtureAdapter } from "./cursor-fixture-adapter.js";
 import { AGENT_PROFILES, type AgentProfile } from "./profile.js";
 import {
   profileAvailabilitySchema,
@@ -32,12 +33,12 @@ export class AdapterRegistry {
   }
 
   resolveRemote(profile: AgentProfile): RemoteAgentAdapter {
-    if (profile.executionLocation !== "remote") {
-      throw new Error(`Profile ${profile.id} is not a remote profile`);
+    if (profile.executionLocation !== "remote" || profile.id !== "cursor_cloud_fixture") {
+      throw new Error(`Profile ${profile.id} is not an approved remote profile`);
     }
     const adapter = this.resolve(profile);
-    if (!isRemoteAgentAdapter(adapter)) {
-      throw new Error(`Adapter ${profile.adapter} does not support remote execution`);
+    if (adapter.constructor !== CursorFixtureAdapter || !isRemoteAgentAdapter(adapter)) {
+      throw new Error("Remote execution requires the shipped cursor fixture adapter");
     }
     return adapter;
   }

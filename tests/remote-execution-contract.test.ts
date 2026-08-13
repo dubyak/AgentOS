@@ -81,6 +81,33 @@ describe("remote execution contract", () => {
     });
   });
 
+  it("rehydrates a persisted remote identity in a fresh fixture adapter instance", async () => {
+    const transcript = {
+      "dispatch-1": [
+        { remoteJobId: "job-1", cursor: 0, status: "queued" },
+        { remoteJobId: "job-1", cursor: 1, status: "running" },
+        {
+          remoteJobId: "job-1",
+          cursor: 2,
+          status: "completed",
+          result: { status: "completed", output: "done", artifacts: [] },
+        },
+      ],
+    } as const;
+    const firstAdapter = new CursorFixtureAdapter([], transcript);
+
+    await firstAdapter.submitRemote(request);
+
+    const restartedAdapter = new CursorFixtureAdapter([], transcript);
+    await expect(restartedAdapter.pollRemote({ remoteJobId: "job-1", cursor: 999 }))
+      .rejects.toThrow(/observation/i);
+    await expect(restartedAdapter.pollRemote({ remoteJobId: "job-1", cursor: 2 })).resolves.toMatchObject({
+      remoteJobId: "job-1",
+      cursor: 2,
+      status: "completed",
+    });
+  });
+
   it("rejects malformed or out-of-order fixture observations without consuming a job", async () => {
     const adapter = new CursorFixtureAdapter([], {
       "dispatch-1": [
@@ -112,5 +139,27 @@ describe("remote execution contract", () => {
     const cancelled = await adapter.cancelRemote({ remoteJobId: "job-1", idempotencyKey: "cancel-1" });
     await expect(adapter.cancelRemote({ remoteJobId: "job-1", idempotencyKey: "cancel-1" })).resolves.toEqual(cancelled);
     expect(cancelled).toMatchObject({ cursor: 1, status: "cancelled" });
+  });
+
+  it("rehydrates cancellation after an observed cursor in a fresh fixture adapter", async () => {
+    const transcript = {
+      "dispatch-1": [
+        { remoteJobId: "job-1", cursor: 0, status: "queued" },
+        { remoteJobId: "job-1", cursor: 1, status: "running" },
+        {
+          remoteJobId: "job-1",
+          cursor: 2,
+          status: "cancelled",
+          result: { status: "cancelled", output: "" },
+        },
+      ],
+    } as const;
+    const firstAdapter = new CursorFixtureAdapter([], transcript);
+    await firstAdapter.submitRemote(request);
+    await firstAdapter.pollRemote({ remoteJobId: "job-1", cursor: 1 });
+
+    const restartedAdapter = new CursorFixtureAdapter([], transcript);
+    await expect(restartedAdapter.cancelRemote({ remoteJobId: "job-1", idempotencyKey: "cancel-1" }))
+      .resolves.toMatchObject({ cursor: 2, status: "cancelled" });
   });
 });

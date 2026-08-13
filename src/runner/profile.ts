@@ -8,6 +8,18 @@ const semanticVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]
 const safeIdentifier = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 const sensitiveValue = /(?:\b(?:api[_-]?key|token|secret|password|credential)\b|\b(?:bearer|sk)-|\b(?:xox[baprs]-|ghp_|github_pat_|AKIA|ya29\.)|[?&](?:key|token|secret)=)/i;
 
+const approvedRemoteProfile = {
+  id: "cursor_cloud_fixture",
+  version: "1.0.0",
+  adapter: "cursor_fixture",
+  providerFamily: "cursor",
+  authMode: "fixture",
+  executionLocation: "remote",
+  capabilities: ["planning", "coding", "execution", "background", "remote"],
+  classifications: ["internal"],
+  fixtureOnly: true,
+} as const;
+
 const identifierSchema = z.string().trim().regex(safeIdentifier).refine(
   (value) => !sensitiveValue.test(value),
   { message: "Persisted profile fields cannot contain sensitive data" },
@@ -49,6 +61,28 @@ export const agentProfileSchema = z.object({
       code: "custom",
       message: "Remote profiles require fixtureOnly",
       path: ["fixtureOnly"],
+    });
+  }
+  if (
+    profile.executionLocation === "remote"
+    && (
+      profile.id !== approvedRemoteProfile.id
+      || profile.version !== approvedRemoteProfile.version
+      || profile.adapter !== approvedRemoteProfile.adapter
+      || profile.providerFamily !== approvedRemoteProfile.providerFamily
+      || profile.authMode !== approvedRemoteProfile.authMode
+      || profile.modelId !== undefined
+      || profile.fixtureOnly !== approvedRemoteProfile.fixtureOnly
+      || profile.capabilities.length !== approvedRemoteProfile.capabilities.length
+      || profile.capabilities.some((capability, index) => capability !== approvedRemoteProfile.capabilities[index])
+      || profile.classifications.length !== approvedRemoteProfile.classifications.length
+      || profile.classifications.some((classification, index) => classification !== approvedRemoteProfile.classifications[index])
+    )
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "Remote execution is restricted to the cursor_cloud_fixture profile",
+      path: ["id"],
     });
   }
 });
@@ -142,15 +176,7 @@ export const AGENT_PROFILES: readonly AgentProfile[] = deepFreeze([
     fixtureOnly: true,
   }),
   parseAgentProfile({
-    id: "cursor_cloud_fixture",
-    version: "1.0.0",
-    adapter: "cursor_fixture",
-    providerFamily: "cursor",
-    authMode: "fixture",
-    executionLocation: "remote",
-    capabilities: ["planning", "coding", "execution", "background", "remote"],
-    classifications: ["internal"],
-    fixtureOnly: true,
+    ...approvedRemoteProfile,
   }),
   parseAgentProfile({
     id: "openrouter_fixture",

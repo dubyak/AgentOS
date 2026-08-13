@@ -653,7 +653,12 @@ describe("local API", () => {
     });
     const review = repository.listReviews(item.id)[0]!;
     const approvalNotification = repository.claimNotificationDelivery(new Date())!;
-    repository.settleNotificationDelivery(approvalNotification.id, { delivered: true }, new Date());
+    repository.settleNotificationDelivery(
+      approvalNotification.id,
+      approvalNotification.claimToken!,
+      { delivered: true },
+      new Date(),
+    );
     database.prepare(`
       INSERT INTO artifacts (id, work_item_id, run_id, kind, path, metadata_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -713,12 +718,13 @@ describe("local API", () => {
     expect(response.json().reviews[0]).not.toHaveProperty("bindingHash");
   });
 
-  it("returns ordered agent invocation provenance and an empty legacy history", async () => {
+  it("preserves local invocation results while redacting remote results and an empty legacy history", async () => {
     const { database, repository, server } = createApi();
     const codexProfile = parseAgentProfile({
       ...AGENT_PROFILES.find(({ id }) => id === "codex_local")!,
       modelId: "gpt-5.6",
     });
+    const remoteProfile = AGENT_PROFILES.find(({ id }) => id === "cursor_cloud_fixture")!;
     const item = repository.ingest({
       ...envelope,
       source_event_id: "api-agent-invocations",
@@ -732,8 +738,8 @@ describe("local API", () => {
         id, work_item_id, run_id, stage_key, role, sequence,
         profile_id, profile_version, profile_hash, adapter, provider_family,
         model_id, execution_location, profile_json, status, started_at, ended_at,
-        result_status, result_json
-      ) VALUES (?, ?, ?, 'execute', ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, 'finished', ?, ?, 'completed', ?)
+        result_status, error_summary, result_json
+      ) VALUES (?, ?, ?, 'execute', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'finished', ?, ?, 'completed', ?, ?)
     `);
     insertInvocation.run(
       "invocation-executor",
@@ -747,9 +753,11 @@ describe("local API", () => {
       "codex_cli",
       "openai",
       "gpt-5.6",
+      "local",
       canonicalProfileBytes(codexProfile),
       "2026-08-11T12:00:02.000Z",
       "2026-08-11T12:00:03.000Z",
+      null,
       JSON.stringify({ status: "completed", output: "Executed", artifacts: [] }),
     );
     insertInvocation.run(
@@ -764,10 +772,31 @@ describe("local API", () => {
       "claude_code_cli",
       "anthropic",
       null,
+      "local",
       null,
       "2026-08-11T12:00:00.000Z",
       "2026-08-11T12:00:01.000Z",
+      "Local planner diagnostic",
       JSON.stringify({ status: "completed", output: "Planned", artifacts: [] }),
+    );
+    insertInvocation.run(
+      "invocation-remote",
+      item.id,
+      claim.run.id,
+      "executor",
+      3,
+      remoteProfile.id,
+      remoteProfile.version,
+      profileHash(remoteProfile),
+      remoteProfile.adapter,
+      remoteProfile.providerFamily,
+      null,
+      "remote",
+      canonicalProfileBytes(remoteProfile),
+      "2026-08-11T12:00:04.000Z",
+      "2026-08-11T12:00:05.000Z",
+      "Provider-only diagnostic",
+      JSON.stringify({ status: "completed", output: "Provider-only result", artifacts: [] }),
     );
     const legacy = repository.ingest({
       ...envelope,
@@ -802,6 +831,8 @@ describe("local API", () => {
         resultStatus: "completed",
         startedAt: "2026-08-11T12:00:00.000Z",
         endedAt: "2026-08-11T12:00:01.000Z",
+        errorSummary: "Local planner diagnostic",
+        result: { status: "completed", output: "Planned", artifacts: [] },
       }),
       expect.objectContaining({
         id: "invocation-executor",
@@ -812,13 +843,22 @@ describe("local API", () => {
         modelId: "gpt-5.6",
         providerFamily: "openai",
         startedAt: "2026-08-11T12:00:02.000Z",
+        result: { status: "completed", output: "Executed", artifacts: [] },
+      }),
+      expect.objectContaining({
+        id: "invocation-remote",
+        executionLocation: "remote",
+        status: "finished",
+        resultStatus: "completed",
       }),
     ]);
     expect(response.json().agentInvocations[1]).not.toHaveProperty("profileSnapshot");
-    expect(response.json().agentInvocations[0]).not.toHaveProperty("result");
-    expect(response.json().agentInvocations[1]).not.toHaveProperty("result");
-    expect(response.body).not.toContain("Planned");
-    expect(response.body).not.toContain("Executed");
+    expect(response.json().agentInvocations[2]).not.toHaveProperty("result");
+    expect(response.json().agentInvocations[2]).not.toHaveProperty("errorSummary");
+    expect(response.body).toContain("Planned");
+    expect(response.body).toContain("Executed");
+    expect(response.body).not.toContain("Provider-only result");
+    expect(response.body).not.toContain("Provider-only diagnostic");
     expect(legacyResponse.statusCode).toBe(200);
     expect(legacyResponse.json().agentInvocations).toEqual([]);
   });

@@ -19,7 +19,7 @@ function bindingJson(row: Record<string, unknown>, kind: "gate" | "review"): str
         ? "plan_review"
         : row.action === "agent.output"
           ? "review"
-          : row.invocation_stage_key ?? null,
+          : null,
     requestHash: kind === "gate" ? row.request_hash : null,
     payloadHash: kind === "review" ? row.payload_hash : null,
     workflowId: row.workflow_id ?? null,
@@ -673,6 +673,52 @@ const MIGRATIONS: readonly Migration[] = [
         SELECT RAISE(ABORT, 'remote terminal state and provenance are immutable');
       END;
     `,
+  },
+  {
+    version: 15,
+    applies: (database) => database.prepare(`
+      SELECT 1 AS present FROM sqlite_schema
+      WHERE type = 'table' AND name = 'remote_jobs'
+    `).get() !== undefined,
+    sql: `
+      ALTER TABLE notification_outbox ADD COLUMN claim_token TEXT;
+      CREATE UNIQUE INDEX notification_outbox_claim_token
+      ON notification_outbox(claim_token) WHERE claim_token IS NOT NULL;
+
+      DROP TRIGGER IF EXISTS remote_jobs_terminal_result_immutable;
+      CREATE TRIGGER remote_jobs_terminal_result_immutable
+      BEFORE UPDATE OF status, provider_job_id, observation_cursor,
+        result_json, result_hash, failure_reason, terminal_at ON remote_jobs
+      WHEN OLD.status IN ('completed','failed','cancelled') OR OLD.terminal_at IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'remote terminal state and provenance are immutable');
+      END;
+
+      DROP TRIGGER IF EXISTS reviews_binding_immutable;
+    `,
+    after(database) {
+      const rows = database.prepare(`
+        SELECT id, binding_json FROM reviews
+        WHERE binding_json IS NOT NULL
+          AND action NOT IN ('agent.plan', 'agent.output')
+      `).all() as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const binding = JSON.parse(String(row.binding_json)) as Record<string, unknown>;
+        if (binding.stageKey === null) continue;
+        const json = JSON.stringify({ ...binding, stageKey: null });
+        database.prepare("UPDATE reviews SET binding_json = ?, binding_hash = ? WHERE id = ?")
+          .run(json, sha256(json), row.id as string);
+      }
+      database.exec(`
+        CREATE TRIGGER reviews_binding_immutable
+        BEFORE UPDATE OF binding_json, binding_hash ON reviews
+        WHEN OLD.binding_json IS NOT NULL
+          AND (NEW.binding_json IS NOT OLD.binding_json OR NEW.binding_hash IS NOT OLD.binding_hash)
+        BEGIN
+          SELECT RAISE(ABORT, 'review binding is immutable');
+        END;
+      `);
+    },
   },
 ];
 

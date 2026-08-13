@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../src/db/database.js";
+import { migrate } from "../src/db/migrations.js";
 import {
   AgentRepository,
   parseAgentInvocationResult,
@@ -369,6 +370,7 @@ describe("AgentRepository", () => {
       { version: 12 },
       { version: 13 },
       { version: 14 },
+      { version: 15 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -452,7 +454,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 14 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 15 }, (_, index) => ({ version: index + 1 })));
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
     expect(repository.getArtifact(artifact.id)).toEqual(artifact);
@@ -556,7 +558,7 @@ describe("AgentRepository", () => {
     });
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 14 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 15 }, (_, index) => ({ version: index + 1 })));
     const repository = new AgentRepository(database);
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
@@ -889,6 +891,7 @@ describe("AgentRepository", () => {
       { version: 12 },
       { version: 13 },
       { version: 14 },
+      { version: 15 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -959,7 +962,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 14 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 15 }, (_, index) => ({ version: index + 1 })));
     expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
       expect.objectContaining({
         id: "legacy-v7-invocation",
@@ -1065,6 +1068,7 @@ describe("AgentRepository", () => {
       { version: 12 },
       { version: 13 },
       { version: 14 },
+      { version: 15 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -1176,6 +1180,7 @@ describe("AgentRepository", () => {
       { version: 12 },
       { version: 13 },
       { version: 14 },
+      { version: 15 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);
@@ -3252,6 +3257,7 @@ describe("AgentRepository", () => {
         decidedBy: "will",
         decisionNote: "Cancellation requested",
       });
+      expect(repository.listActiveNotifications().filter(({ kind }) => kind === "approval_requested")).toEqual([]);
       expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
       expect(repository.listRuns(item.id)).toEqual([
         expect.objectContaining({
@@ -4845,6 +4851,7 @@ describe("AgentRepository", () => {
     expect(repository.respondToInputGate(
       paused.gate.id, paused.gate.requestHash, "answer", "user", paused.gate.binding!,
     ).status).toBe("responded");
+    expect(repository.listActiveNotifications().filter(({ kind }) => kind === "input_requested")).toEqual([]);
   });
 
   it("requires the exact binding for remote plan approval and revision", () => {
@@ -4895,6 +4902,7 @@ describe("AgentRepository", () => {
           review.id, review.payloadHash, "Revise", "user", review.binding!,
         ).status).toBe("rejected");
       }
+      expect(repository.listActiveNotifications().filter(({ kind }) => kind === "approval_requested")).toEqual([]);
     }
   });
 
@@ -4931,7 +4939,65 @@ describe("AgentRepository", () => {
       expect(repository.rejectReview(
         review.id, review.payloadHash, "user", undefined, review.binding!,
       ).status).toBe("rejected");
+      expect(repository.listActiveNotifications().filter(({ kind }) => kind === "approval_requested")).toEqual([]);
     }
+  });
+
+  it("repairs a populated pre-Phase-7 protected-action review binding during upgrade", () => {
+    const { database, repository } = createRepositoryFixture();
+    const { item, claim } = claimExecutingGeneralRun(repository, "legacy-protected-review-binding");
+    const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+      workItemId: item.id,
+      stageKey: "execute",
+      role: "executor",
+      resolvedProfile: resolvedRemoteProfile("executor", ["execution"]),
+    });
+    repository.finishAgentInvocation(invocation.id, claim.run.id, claim.run.attemptToken, {
+      status: "completed",
+      result: { status: "completed", output: "draft", artifacts: [] },
+    });
+    const payload = { repository: "AgentOS", branch: "main" };
+    repository.finishRun(claim.run.id, claim.run.attemptToken, {
+      state: "needs_review",
+      output: "draft",
+      review: {
+        action: "github.push",
+        payload,
+        payloadHash: repository.reviewPayloadHash(payload),
+      },
+    });
+    const review = repository.listReviews(item.id)[0]!;
+    const legacyBinding = JSON.stringify({ ...review.binding!, stageKey: "execute" });
+    const legacyBindingHash = `sha256:${createHash("sha256").update(legacyBinding).digest("hex")}`;
+    database.exec(`
+      DROP INDEX notification_outbox_claim_token;
+      ALTER TABLE notification_outbox DROP COLUMN claim_token;
+      DROP TRIGGER remote_jobs_terminal_result_immutable;
+      CREATE TRIGGER remote_jobs_terminal_result_immutable
+      BEFORE UPDATE OF status, provider_job_id, observation_cursor,
+        result_json, result_hash, terminal_at ON remote_jobs
+      WHEN OLD.status IN ('completed','failed','cancelled') OR OLD.terminal_at IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'remote terminal state and provenance are immutable');
+      END;
+      DROP TRIGGER reviews_binding_immutable;
+    `);
+    database.prepare("UPDATE reviews SET binding_json = ?, binding_hash = ? WHERE id = ?")
+      .run(legacyBinding, legacyBindingHash, review.id);
+    database.prepare("DELETE FROM schema_migrations WHERE version = 15").run();
+
+    migrate(database);
+
+    const upgraded = repository.getReview(review.id)!;
+    expect(database.prepare("SELECT version FROM schema_migrations WHERE version = 15").get()).toEqual({ version: 15 });
+    expect(upgraded.binding?.stageKey).toBeNull();
+    expect(repository.rejectReview(
+      upgraded.id,
+      upgraded.payloadHash,
+      "tester",
+      undefined,
+      upgraded.binding,
+    )).toMatchObject({ status: "rejected" });
   });
 
   it("redacts intake, review, decision, and event data at the database boundary", () => {

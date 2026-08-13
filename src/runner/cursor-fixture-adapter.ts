@@ -13,9 +13,10 @@ import { parseAgentResultEnvelope } from "./result-contract.js";
 type RemoteTranscriptSource = Readonly<Record<string, readonly unknown[]>>;
 
 interface RemoteFixtureJob {
-  readonly requestBytes: string;
+  requestBytes?: string;
   readonly transcript: readonly unknown[];
   nextCursor: number;
+  rehydrated?: boolean;
 }
 
 function deepFreeze<T>(value: T): T {
@@ -56,6 +57,14 @@ export class CursorFixtureAdapter implements RemoteAgentAdapter {
     this.remoteTranscripts = deepFreeze(Object.fromEntries(
       Object.entries(remoteTranscripts).map(([key, transcript]) => [key, [...transcript]]),
     ));
+    for (const transcript of Object.values(this.remoteTranscripts)) {
+      const remoteJobId = this.remoteJobIdAt(transcript[0]);
+      if (remoteJobId === undefined) continue;
+      if (this.remoteJobsById.has(remoteJobId)) {
+        throw new Error(`Remote execution observation reuses remote job ${remoteJobId}`);
+      }
+      this.remoteJobsById.set(remoteJobId, { transcript, nextCursor: 1, rehydrated: true });
+    }
   }
 
   async availability(): Promise<AdapterAvailability> {
@@ -108,12 +117,15 @@ export class CursorFixtureAdapter implements RemoteAgentAdapter {
     if (first.cursor !== 0) {
       throw new Error(`Remote execution observation cursor must start at 0; received ${first.cursor}`);
     }
-    if (this.remoteJobsById.has(first.remoteJobId)) {
+    const job = this.remoteJobsById.get(first.remoteJobId);
+    if (job && job.transcript !== transcript) {
       throw new Error(`Remote execution observation reuses remote job ${first.remoteJobId}`);
     }
-    const job: RemoteFixtureJob = { requestBytes, transcript, nextCursor: 1 };
-    this.remoteJobsByKey.set(request.idempotencyKey, job);
-    this.remoteJobsById.set(first.remoteJobId, job);
+    const rehydratedJob = job ?? { transcript, nextCursor: 1 };
+    rehydratedJob.requestBytes = requestBytes;
+    rehydratedJob.rehydrated = false;
+    this.remoteJobsByKey.set(request.idempotencyKey, rehydratedJob);
+    this.remoteJobsById.set(first.remoteJobId, rehydratedJob);
     return first;
   }
 
@@ -122,10 +134,15 @@ export class CursorFixtureAdapter implements RemoteAgentAdapter {
     const job = this.remoteJobsById.get(request.remoteJobId);
     if (!job) throw new Error(`Remote execution observation job ${request.remoteJobId} is unknown`);
     if (request.cursor !== job.nextCursor) {
-      throw new Error(`Remote execution observation cursor ${request.cursor} is invalid; expected ${job.nextCursor}`);
+      if (job.rehydrated && request.cursor >= 1) {
+        job.nextCursor = request.cursor;
+      } else {
+        throw new Error(`Remote execution observation cursor ${request.cursor} is invalid; expected ${job.nextCursor}`);
+      }
     }
     const observation = this.observationAt(job, request.cursor, request.remoteJobId);
     job.nextCursor += 1;
+    job.rehydrated = false;
     return observation;
   }
 
@@ -149,11 +166,19 @@ export class CursorFixtureAdapter implements RemoteAgentAdapter {
     }
     const job = this.remoteJobsById.get(input.remoteJobId);
     if (!job) throw new Error(`Remote execution observation job ${input.remoteJobId} is unknown`);
-    const observation = this.observationAt(job, job.nextCursor, input.remoteJobId);
-    if (observation.status !== "cancelled") {
-      throw new Error(`Remote execution observation at cursor ${job.nextCursor} is not cancelled`);
+    let cursor = job.nextCursor;
+    if (job.rehydrated) {
+      const cancellationCursor = job.transcript.findIndex((value, index) => (
+        index >= job.nextCursor && this.parseJobObservation(value).status === "cancelled"
+      ));
+      if (cancellationCursor >= 0) cursor = cancellationCursor;
     }
-    job.nextCursor += 1;
+    const observation = this.observationAt(job, cursor, input.remoteJobId);
+    if (observation.status !== "cancelled") {
+      throw new Error(`Remote execution observation at cursor ${cursor} is not cancelled`);
+    }
+    job.nextCursor = cursor + 1;
+    job.rehydrated = false;
     this.cancellations.set(input.idempotencyKey, { remoteJobId: input.remoteJobId, observation });
     return observation;
   }
@@ -174,6 +199,12 @@ export class CursorFixtureAdapter implements RemoteAgentAdapter {
 
   private parseJobObservation(value: unknown): RemoteExecutionObservation {
     return deepFreeze(parseRemoteExecutionObservation(value));
+  }
+
+  private remoteJobIdAt(value: unknown): string | undefined {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const remoteJobId = (value as { remoteJobId?: unknown }).remoteJobId;
+    return typeof remoteJobId === "string" && remoteJobId.trim().length > 0 ? remoteJobId : undefined;
   }
 
   private observationAt(job: RemoteFixtureJob, cursor: number, remoteJobId?: string): RemoteExecutionObservation {

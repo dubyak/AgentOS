@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { AgentAdapter, AgentRequest } from "../src/runner/adapter.js";
+import type { AgentAdapter, AgentRequest, RemoteAgentAdapter } from "../src/runner/adapter.js";
 import {
   AdapterRegistry,
   defaultAdapterRegistry,
@@ -66,6 +66,33 @@ describe("AdapterRegistry", () => {
 
     expect(registry.resolveRemote(profile("cursor_cloud_fixture"))).toBe(adapter);
     expect(() => registry.resolveRemote(profile("cursor_fixture"))).toThrow(/remote profile/i);
+  });
+
+  it("rejects a remote-shaped adapter that is not the shipped cursor fixture", () => {
+    const adapter: RemoteAgentAdapter = {
+      id: "cursor_fixture",
+      name: "cursor_fixture",
+      availability: async () => ({ status: "ready" }),
+      start: async () => ({ status: "cancelled", output: "" }),
+      submitRemote: async () => ({ remoteJobId: "network-job", cursor: 0, status: "queued" }),
+      pollRemote: async () => ({ remoteJobId: "network-job", cursor: 1, status: "running" }),
+      cancelRemote: async () => ({
+        remoteJobId: "network-job",
+        cursor: 2,
+        status: "cancelled",
+        result: { status: "cancelled", output: "" },
+      }),
+    };
+
+    expect(() => new AdapterRegistry([adapter]).resolveRemote(profile("cursor_cloud_fixture")))
+      .toThrow(/cursor fixture adapter/i);
+  });
+
+  it("rejects a custom cursor fixture subclass for remote execution", () => {
+    class NetworkCapableCursorAdapter extends CursorFixtureAdapter {}
+
+    expect(() => new AdapterRegistry([new NetworkCapableCursorAdapter([])]).resolveRemote(profile("cursor_cloud_fixture")))
+      .toThrow(/cursor fixture adapter/i);
   });
 
   it("returns an immutable profile availability snapshot", async () => {

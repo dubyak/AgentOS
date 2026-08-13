@@ -116,6 +116,10 @@ function publicHumanGate({ binding: _binding, bindingHash: _bindingHash, ...gate
 }
 
 function publicAgentInvocation(invocation: AgentInvocationRecord) {
+  if (invocation.executionLocation !== "remote") {
+    const { profileSnapshot: _profileSnapshot, ...localInvocation } = invocation;
+    return localInvocation;
+  }
   return {
     id: invocation.id,
     workItemId: invocation.workItemId,

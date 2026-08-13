@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,8 +15,9 @@ import type {
   RemoteExecutionRequest,
 } from "../src/runner/adapter.js";
 import { AdapterRegistry } from "../src/runner/adapter-registry.js";
+import { CursorFixtureAdapter } from "../src/runner/cursor-fixture-adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
-import { AGENT_PROFILES, parseAgentProfile } from "../src/runner/profile.js";
+import { AGENT_PROFILES, type AgentProfile } from "../src/runner/profile.js";
 import { ProfileRegistry } from "../src/runner/profile-registry.js";
 import { Worker } from "../src/runner/worker.js";
 
@@ -26,17 +27,7 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
-const remoteProfile = parseAgentProfile({
-  id: "remote_worker_fixture",
-  version: "1.0.0",
-  adapter: "cursor_fixture",
-  providerFamily: "cursor",
-  authMode: "fixture",
-  executionLocation: "remote",
-  capabilities: ["execution", "background", "remote"],
-  classifications: ["internal"],
-  fixtureOnly: true,
-});
+const remoteProfile = AGENT_PROFILES.find(({ id }) => id === "cursor_cloud_fixture")!;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -48,6 +39,7 @@ class RemoteServiceAdapter implements RemoteAgentAdapter {
   readonly id = "cursor_fixture";
   readonly name = "cursor_fixture";
   readonly submissions: RemoteExecutionRequest[] = [];
+  readonly polls: Array<{ remoteJobId: string; cursor: number }> = [];
   readonly cancellations: string[] = [];
   private cursor = 0;
 
@@ -75,6 +67,7 @@ class RemoteServiceAdapter implements RemoteAgentAdapter {
   }
 
   async pollRemote(request: { remoteJobId: string; cursor: number }): Promise<RemoteExecutionObservation> {
+    this.polls.push(request);
     expect(request).toEqual({ remoteJobId: "fixture-job", cursor: this.cursor + 1 });
     return this.observation(request.cursor);
   }
@@ -97,19 +90,29 @@ class RemoteServiceAdapter implements RemoteAgentAdapter {
   }
 }
 
+function approvedRemoteAdapter(delegate: RemoteAgentAdapter): CursorFixtureAdapter {
+  const adapter = new CursorFixtureAdapter([]);
+  adapter.availability = delegate.availability.bind(delegate);
+  adapter.start = delegate.start.bind(delegate);
+  adapter.submitRemote = delegate.submitRemote.bind(delegate);
+  adapter.pollRemote = delegate.pollRemote.bind(delegate);
+  adapter.cancelRemote = delegate.cancelRemote.bind(delegate);
+  return adapter;
+}
+
 function fixture(
   observations: ConstructorParameters<typeof RemoteServiceAdapter>[0],
   submitGate?: ReturnType<typeof deferred<void>>,
   failSubmit = false,
   malformedSubmit = false,
-  extraProfiles: readonly ReturnType<typeof parseAgentProfile>[] = [],
+  extraProfiles: readonly AgentProfile[] = [],
 ) {
   const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-background-remote-"));
   const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
   const profiles = new ProfileRegistry([remoteProfile, ...extraProfiles]);
   const repository = new AgentRepository(database, { profileRegistry: profiles });
   const adapter = new RemoteServiceAdapter(observations, submitGate, failSubmit, malformedSubmit);
-  const adapterRegistry = new AdapterRegistry([adapter]);
+  const adapterRegistry = new AdapterRegistry([approvedRemoteAdapter(adapter)]);
   const item = repository.ingest({
     source: "test",
     source_event_id: crypto.randomUUID(),
@@ -204,6 +207,48 @@ class RestartableRemoteAdapter implements RemoteAgentAdapter {
 }
 
 describe("background remote worker", () => {
+  it("cancels a persisted pending dispatch after restart without submitting it", async () => {
+    const { adapter, item, profiles, repository, runtimeDirectory, worker } = fixture([
+      { status: "running" },
+      { status: "cancelled", result: { status: "cancelled", output: "" } },
+    ]);
+    const claim = repository.claimNext({ engine: remoteProfile.id })!;
+    mkdirSync(join(runtimeDirectory, "runs", claim.run.id, "home"), { recursive: true, mode: 0o700 });
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "running");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "prepare", "passed");
+    repository.transitionRunStage(claim.run.id, claim.run.attemptToken, "execute", "running");
+    const resolvedProfile = profiles.resolve({
+      role: "executor",
+      requiredCapabilities: ["execution", "background"],
+      classification: "internal",
+      requestedEngine: remoteProfile.id,
+    }, { [remoteProfile.id]: { status: "ready" } });
+    const invocation = repository.startAgentInvocation(claim.run.id, claim.run.attemptToken, {
+      workItemId: item.id,
+      stageKey: "execute",
+      role: "executor",
+      resolvedProfile,
+    });
+    const job = repository.createOrGetRemoteJob({
+      invocationId: invocation.id,
+      idempotencyKey: `remote:${invocation.id}`,
+      request: {
+        idempotencyKey: `remote:${invocation.id}`,
+        prompt: "Do not submit",
+        cwd: "/workspace",
+        homeDirectory: "/home/fixture",
+      },
+    });
+    repository.requestRemoteCancellation(job.id);
+    repository.pauseRunForRemoteJob(job.id, claim.run.id, claim.run.attemptToken);
+
+    await worker().tick();
+
+    expect(adapter.submissions).toEqual([]);
+    expect(repository.listRemoteJobs(item.id)[0]).toMatchObject({ status: "cancelled" });
+    expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
+  });
+
   it("survives a worker restart while a remote job waits and completes once", async () => {
     const { adapter, item, repository, worker } = fixture([
       { status: "queued" },
@@ -242,6 +287,25 @@ describe("background remote worker", () => {
     expect(adapter.submissions).toHaveLength(1);
     expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
     expect(repository.getWorkItem(local.id)?.state).toBe("ready");
+  });
+
+  it("polls a stale running job before applying retry exhaustion", async () => {
+    const { adapter, database, item, repository, worker } = fixture([
+      { status: "running" },
+      { status: "completed", result: { status: "completed", output: "polled after stale heartbeat", artifacts: [] } },
+    ]);
+    const activeWorker = worker();
+    await activeWorker.tick();
+    database.prepare(`
+      UPDATE remote_jobs
+      SET heartbeat_at = ?, next_attempt_at = ?, lease_expires_at = NULL
+    `).run("2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
+
+    await activeWorker.tick();
+
+    expect(adapter.polls).toEqual([{ remoteJobId: "fixture-job", cursor: 1 }]);
+    expect(repository.listRemoteJobs(item.id)[0]).toMatchObject({ status: "completed", retryCount: 0 });
+    expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
   });
 
   it("persists cancellation before a pending remote dispatch returns", async () => {
@@ -309,7 +373,7 @@ describe("background remote worker", () => {
     }], undefined, false, false, [localProfile]);
     const worker = new Worker(repository, {
       adapterRegistry: new AdapterRegistry([
-        adapter,
+        approvedRemoteAdapter(adapter),
         new FakeAdapter([{ status: "completed", output: "local result", artifacts: [] }]),
       ]),
       profileRegistry: profiles,
@@ -348,7 +412,7 @@ describe("background remote worker", () => {
     }], undefined, false, false, [localProfile]);
     const worker = new Worker(repository, {
       adapterRegistry: new AdapterRegistry([
-        adapter,
+        approvedRemoteAdapter(adapter),
         new FakeAdapter([{ status: "completed", output: "local after old wait", artifacts: [] }]),
       ]),
       profileRegistry: profiles,
@@ -408,7 +472,7 @@ describe("background remote worker", () => {
     });
     repository.transition(item.id, "ready");
     await new Worker(repository, {
-      adapterRegistry: new AdapterRegistry([new RestartableRemoteAdapter(service)]),
+      adapterRegistry: new AdapterRegistry([approvedRemoteAdapter(new RestartableRemoteAdapter(service))]),
       profileRegistry: profiles, runtimeDirectory, pollMs: 1,
     }).tick();
     const gate = repository.listHumanGates(item.id)[0]!;
@@ -422,7 +486,7 @@ describe("background remote worker", () => {
       rmSync(runtimeDirectory, { recursive: true, force: true });
     });
     const restarted = new Worker(repository, {
-      adapterRegistry: new AdapterRegistry([new RestartableRemoteAdapter(service)]),
+      adapterRegistry: new AdapterRegistry([approvedRemoteAdapter(new RestartableRemoteAdapter(service))]),
       profileRegistry: profiles, runtimeDirectory, pollMs: 1,
     });
     await restarted.tick();
@@ -432,6 +496,7 @@ describe("background remote worker", () => {
     expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
     expect(service.submissions).toHaveLength(2);
     expect(repository.listAgentInvocations(item.id).filter(({ status }) => status === "finished")).toHaveLength(2);
+    expect(repository.listRemoteJobs(item.id).map(({ status }) => status)).toEqual(["cancelled", "completed"]);
   });
 
   it("recovers a terminal remote result after crashing immediately after continuation claim", async () => {
@@ -451,7 +516,7 @@ describe("background remote worker", () => {
     });
     repository.transition(item.id, "ready");
     const first = new Worker(repository, {
-      adapterRegistry: new AdapterRegistry([new RestartableRemoteAdapter(service)]),
+      adapterRegistry: new AdapterRegistry([approvedRemoteAdapter(new RestartableRemoteAdapter(service))]),
       profileRegistry: profiles, runtimeDirectory, pollMs: 1, leaseMs: 60_000,
     });
     await first.tick();
@@ -460,7 +525,7 @@ describe("background remote worker", () => {
     const finishInvocation = repository.finishAgentInvocation.bind(repository);
     repository.finishAgentInvocation = () => { throw new Error("injected crash after remote continuation claim"); };
     const crashingWorker = new Worker(repository, {
-      adapterRegistry: new AdapterRegistry([new RestartableRemoteAdapter(service)]),
+      adapterRegistry: new AdapterRegistry([approvedRemoteAdapter(new RestartableRemoteAdapter(service))]),
       profileRegistry: profiles, runtimeDirectory, pollMs: 1, leaseMs: 60_000,
     });
     await expect(crashingWorker.tick()).rejects.toThrow(/injected crash/);
@@ -475,7 +540,7 @@ describe("background remote worker", () => {
       rmSync(runtimeDirectory, { recursive: true, force: true });
     });
     const restarted = new Worker(repository, {
-      adapterRegistry: new AdapterRegistry([new RestartableRemoteAdapter(service)]),
+      adapterRegistry: new AdapterRegistry([approvedRemoteAdapter(new RestartableRemoteAdapter(service))]),
       profileRegistry: profiles, runtimeDirectory, pollMs: 1, leaseMs: 60_000,
     });
 
@@ -508,14 +573,14 @@ describe("background remote worker", () => {
     });
     repository.transition(item.id, "ready");
     await new Worker(repository, {
-      adapterRegistry: new AdapterRegistry([new RestartableRemoteAdapter(service)]),
+      adapterRegistry: new AdapterRegistry([approvedRemoteAdapter(new RestartableRemoteAdapter(service))]),
       profileRegistry: profiles, runtimeDirectory, pollMs: 1,
     }).tick();
     database.prepare("UPDATE remote_jobs SET next_attempt_at = ?, lease_expires_at = NULL")
       .run(new Date(0).toISOString());
 
     await new Worker(repository, {
-      adapterRegistry: new AdapterRegistry([new RestartableRemoteAdapter(service, undefined, cursorOffset)]),
+      adapterRegistry: new AdapterRegistry([approvedRemoteAdapter(new RestartableRemoteAdapter(service, undefined, cursorOffset))]),
       profileRegistry: profiles, runtimeDirectory, pollMs: 1,
     }).tick();
 
@@ -542,7 +607,7 @@ describe("background remote worker", () => {
         ? []
         : failure === "wrong_shape"
           ? [wrongShape]
-          : [new RestartableRemoteAdapter(service, new Error("availability exploded"))];
+          : [approvedRemoteAdapter(new RestartableRemoteAdapter(service, new Error("availability exploded")))];
       const failingWorker = new Worker(repository, {
         adapterRegistry: new AdapterRegistry(adapters),
         profileRegistry: profiles,
@@ -586,6 +651,19 @@ describe("background remote worker", () => {
     expect(adapter.cancellations).toHaveLength(1);
     expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
     expect(repository.listHumanGates(item.id).every(({ status }) => status !== "pending")).toBe(true);
+    expect(repository.listReviews(item.id).every(({ status }) => status !== "pending")).toBe(true);
+  });
+
+  it("cancels a remote output review with its repository-owned binding", async () => {
+    const { item, repository, worker } = fixture([
+      { status: "completed", result: { status: "completed", output: "review me", artifacts: [] } },
+    ]);
+    const activeWorker = worker();
+    await activeWorker.tick();
+
+    await expect(activeWorker.cancel(item.id)).resolves.toBe(true);
+
+    expect(repository.getWorkItem(item.id)?.state).toBe("cancelled");
     expect(repository.listReviews(item.id).every(({ status }) => status !== "pending")).toBe(true);
   });
 });

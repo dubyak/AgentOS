@@ -695,7 +695,12 @@ export class Worker {
       ))
       .at(-1);
     if (pendingReview !== undefined) {
-      this.repository.cancelPendingReview(pendingReview.id, pendingReview.payloadHash);
+      this.repository.cancelPendingReview(
+        pendingReview.id,
+        pendingReview.payloadHash,
+        undefined,
+        pendingReview.binding,
+      );
       return true;
     }
     const operation = this.activeTick;
@@ -886,6 +891,9 @@ export class Worker {
     if (claimed === undefined) return reconciled.length > 0;
     const invocation = this.repository.listAgentInvocations(claimed.workItemId, claimed.runId)
       .find(({ id }) => id === claimed.invocationId);
+    if (claimed.status === "pending_dispatch" && claimed.cancellationRequestedAt !== undefined) {
+      return this.applyRemoteObservation(this.repository.cancelRemoteJobBeforeDispatch(claimed.id, now));
+    }
     if (invocation?.profileSnapshot === undefined) {
       const failed = this.remoteFailureObservation(claimed, "Remote invocation provenance is unavailable");
       const recorded = claimed.status === "pending_dispatch"
@@ -1588,6 +1596,24 @@ export class Worker {
                     const claimedRemoteJob = this.repository.claimDueRemoteJob(new Date(), this.leaseMs);
                     if (claimedRemoteJob?.id !== remoteJob.id) {
                       throw new Error("Remote dispatch could not claim its persisted request");
+                    }
+                    if (claimedRemoteJob.cancellationRequestedAt !== undefined) {
+                      const cancelled = this.repository.cancelRemoteJobBeforeDispatch(claimedRemoteJob.id);
+                      invocationResult = cancelled.result!;
+                      const settledInvocation = this.repository.finishAgentInvocation(
+                        invocation.id,
+                        claim.run.id,
+                        claim.run.attemptToken,
+                        {
+                          status: invocationResult.status,
+                          errorSummary: invocationErrorSummary(invocationResult),
+                          result: invocationResult,
+                        },
+                      );
+                      if (settledInvocation.result === undefined) {
+                        throw new Error("Settled remote invocation has no result checkpoint");
+                      }
+                      return settledInvocation.result;
                     }
                     let rawObservation: unknown;
                     try {

@@ -28,6 +28,34 @@ function fixture() {
 }
 
 describe("notification outbox", () => {
+  it("fences settlement with a unique persisted delivery claim token", () => {
+    const { repository, item } = fixture();
+    const notification = repository.enqueueNotification({
+      kind: "job_completed",
+      workItemId: item.id,
+      dedupeKey: "claim-fencing",
+      payload: {},
+    }, new Date("2026-08-13T12:00:00.000Z"));
+    const first = repository.claimNotificationDelivery(new Date("2026-08-13T12:00:00.000Z"), 1_000)!;
+    const second = repository.claimNotificationDelivery(new Date("2026-08-13T12:00:02.000Z"), 1_000)!;
+
+    expect(first.claimToken).toMatch(/^[0-9a-f-]{36}$/);
+    expect(second.claimToken).toMatch(/^[0-9a-f-]{36}$/);
+    expect(second.claimToken).not.toBe(first.claimToken);
+    expect(() => repository.settleNotificationDelivery(
+      notification.id,
+      first.claimToken!,
+      { delivered: true },
+      new Date("2026-08-13T12:00:02.500Z"),
+    )).toThrow(/claim/i);
+    expect(repository.settleNotificationDelivery(
+      notification.id,
+      second.claimToken!,
+      { delivered: true },
+      new Date("2026-08-13T12:00:02.500Z"),
+    )).toMatchObject({ status: "settled" });
+  });
+
   it("deduplicates, redacts, claims, retries, and settles notification delivery", () => {
     const { database, repository, item } = fixture();
     const input = {
@@ -44,13 +72,15 @@ describe("notification outbox", () => {
     const claimed = repository.claimNotificationDelivery(new Date("2026-07-01T00:00:00.000Z"), 10_000)!;
     expect(claimed).toMatchObject({ id: first.id, status: "delivering", attemptCount: 1 });
     expect(repository.claimNotificationDelivery(new Date("2026-07-01T00:00:01.000Z"), 10_000)).toBeUndefined();
-    const retrying = repository.settleNotificationDelivery(first.id, {
+    const retrying = repository.settleNotificationDelivery(first.id, claimed.claimToken!, {
       delivered: false, error: "secret-value", nextAttemptAt: "2026-07-01T00:00:20.000Z",
     }, new Date("2026-07-01T00:00:10.000Z"));
     expect(retrying).toMatchObject({ status: "pending", nextAttemptAt: "2026-07-01T00:00:20.000Z" });
 
-    repository.claimNotificationDelivery(new Date("2026-07-01T00:00:20.000Z"));
-    const settled = repository.settleNotificationDelivery(first.id, { delivered: true }, new Date("2026-07-01T00:00:21.000Z"));
+    const secondClaim = repository.claimNotificationDelivery(new Date("2026-07-01T00:00:20.000Z"))!;
+    const settled = repository.settleNotificationDelivery(
+      first.id, secondClaim.claimToken!, { delivered: true }, new Date("2026-07-01T00:00:21.000Z"),
+    );
     expect(settled).toMatchObject({ status: "settled", settledAt: "2026-07-01T00:00:21.000Z" });
     expect(repository.listActiveNotifications()).toEqual([]);
   });
@@ -58,13 +88,15 @@ describe("notification outbox", () => {
   it("prunes only settled notifications older than 30 days", () => {
     const { repository, item } = fixture();
     const old = repository.enqueueNotification({ kind: "job_completed", workItemId: item.id, dedupeKey: "old", payload: {} }, new Date("2026-07-01T00:00:00.000Z"));
-    repository.claimNotificationDelivery(new Date("2026-07-01T00:00:00.000Z"));
-    repository.settleNotificationDelivery(old.id, { delivered: true }, new Date("2026-07-01T00:00:01.000Z"));
+    const oldClaim = repository.claimNotificationDelivery(new Date("2026-07-01T00:00:00.000Z"))!;
+    repository.settleNotificationDelivery(old.id, oldClaim.claimToken!, { delivered: true }, new Date("2026-07-01T00:00:01.000Z"));
     repository.enqueueNotification({ kind: "job_failed", workItemId: item.id, dedupeKey: "unsettled", payload: {} }, new Date("2026-07-01T00:00:00.000Z"));
     const recent = repository.enqueueNotification({ kind: "job_cancelled", workItemId: item.id, dedupeKey: "recent", payload: {} }, new Date("2026-07-31T12:00:00.000Z"));
     repository.claimNotificationDelivery(new Date("2026-07-31T12:00:00.000Z"));
-    repository.claimNotificationDelivery(new Date("2026-07-31T12:00:00.000Z"));
-    repository.settleNotificationDelivery(recent.id, { delivered: true }, new Date("2026-07-31T12:00:01.000Z"));
+    const recentClaim = repository.claimNotificationDelivery(new Date("2026-07-31T12:00:00.000Z"))!;
+    repository.settleNotificationDelivery(
+      recent.id, recentClaim.claimToken!, { delivered: true }, new Date("2026-07-31T12:00:01.000Z"),
+    );
 
     expect(repository.pruneNotifications(new Date("2026-08-01T00:00:02.000Z"))).toBe(1);
     expect(repository.listActiveNotifications()).toHaveLength(1);
@@ -79,8 +111,10 @@ describe("notification outbox", () => {
       kind: "job_completed", workItemId: item.id, dedupeKey: "parent-recent", payload: { work_item_id: item.id },
     }, new Date("2026-08-01T00:00:01.000Z"));
     repository.claimNotificationDelivery(new Date("2026-08-01T00:00:00.000Z"));
-    repository.claimNotificationDelivery(new Date("2026-08-01T00:00:01.000Z"));
-    repository.settleNotificationDelivery(recent.id, { delivered: true }, new Date("2026-08-01T00:00:02.000Z"));
+    const recentClaim = repository.claimNotificationDelivery(new Date("2026-08-01T00:00:01.000Z"))!;
+    repository.settleNotificationDelivery(
+      recent.id, recentClaim.claimToken!, { delivered: true }, new Date("2026-08-01T00:00:02.000Z"),
+    );
 
     database.prepare("DELETE FROM work_items WHERE id = ?").run(item.id);
 

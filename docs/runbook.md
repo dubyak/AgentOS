@@ -23,6 +23,8 @@ AgentOS is supported only on `127.0.0.1:4310`. Do not expose it with a public bi
 
 Treat the runtime directory, database, backups, and `install-secret` as private to the local OS account. The local pairing URL contains a short-lived one-time token, not the installation secret. Do not copy either value into messages, tickets, logs, or URLs. A future non-local deployment requires the separately reviewed identity, authorization, TLS, replay protection, rate-limit, audit, revocation, and deployment controls in the [remote-access threat model](superpowers/specs/2026-08-13-remote-access-threat-model-design.md).
 
+The Phase 7 acceptance guard fails before Node fixture code can use `fetch`, TCP, UDP/dgram, DNS, or common child-process launch APIs, including attempts caught by fixture code. Its no-network result excludes the legacy process-wrapper compatibility fixture because that case intentionally launches a local process; its successful compatibility run is not evidence of egress isolation.
+
 ## Check the installation
 
 `doctor` is read-only. Before the first start it reports the missing database and secret; after start it checks the database, secret permissions, port, and required adapters. An occupied port passes only when the process responds as the authenticated AgentOS instance for this installation. Codex is required by default; set a comma-separated adapter list when the installation has different requirements:
