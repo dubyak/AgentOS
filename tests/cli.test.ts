@@ -124,8 +124,10 @@ async function runDoctorWithCursorStatus(
     });
     return { code, body: JSON.parse(output().stdout) };
   } finally {
-    process.env.PATH = previousPath;
-    process.env.AGENTOS_REQUIRED_ADAPTERS = previousRequiredAdapters;
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousRequiredAdapters === undefined) delete process.env.AGENTOS_REQUIRED_ADAPTERS;
+    else process.env.AGENTOS_REQUIRED_ADAPTERS = previousRequiredAdapters;
   }
 }
 
@@ -221,6 +223,23 @@ describe("CLI", () => {
     const { code, body } = await runDoctorWithCursorStatus(status, "cursor");
     expect(code).toBe(expectedCode);
     expect(body.adapters).toMatchObject({ required: ["cursor"], missing });
+  });
+
+  it("restores absent doctor environment keys after Cursor probing", async () => {
+    const originalPath = process.env.PATH;
+    const originalRequiredAdapters = process.env.AGENTOS_REQUIRED_ADAPTERS;
+    delete process.env.PATH;
+    delete process.env.AGENTOS_REQUIRED_ADAPTERS;
+    try {
+      await runDoctorWithCursorStatus("ready");
+      expect(process.env.PATH).toBeUndefined();
+      expect(process.env.AGENTOS_REQUIRED_ADAPTERS).toBeUndefined();
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      if (originalRequiredAdapters === undefined) delete process.env.AGENTOS_REQUIRED_ADAPTERS;
+      else process.env.AGENTOS_REQUIRED_ADAPTERS = originalRequiredAdapters;
+    }
   });
 
   it("opens a one-time pairing URL without putting the install secret in the URL", async () => {
