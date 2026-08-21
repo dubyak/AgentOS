@@ -1714,7 +1714,7 @@ describe("Worker", () => {
     },
   );
 
-  it("validates deliberate YOLO Coding output through the V3 pack contract", async () => {
+  it("validates deliberate YOLO Coding output through the V4 pack contract", async () => {
     const { repo, directory } = createStore();
     const item = repo.ingest({
       source: "test",
@@ -1725,6 +1725,8 @@ describe("Worker", () => {
       yolo: true,
       payload: {
         instructions: "Implement the approved change.",
+        repository_id: "agentos-service",
+        base_ref: "main",
         repository: "agentos/service",
         relevant_specs: ["docs/api.md"],
       },
@@ -1739,11 +1741,11 @@ describe("Worker", () => {
 
     await new Worker(repo, { adapters: [adapter], runtimeDirectory: directory }).tick();
 
-    expect(repo.listRuns(item.id)[0]).toMatchObject({ workflowVersion: "3.0.0", resolvedMode: "direct" });
+    expect(repo.listRuns(item.id)[0]).toMatchObject({ workflowVersion: "4.0.0", resolvedMode: "direct" });
     expect(repo.getWorkItem(item.id)?.state).toBe("failed");
   });
 
-  it("uses the Coding V3 pack for a non-YOLO deliberate selection", async () => {
+  it("uses the Coding V4 pack for a non-YOLO deliberate selection", async () => {
     const { database, directory } = createStore();
     const profiles = new ProfileRegistry([
       {
@@ -1776,6 +1778,8 @@ describe("Worker", () => {
       mode: "deliberate",
       payload: {
         instructions: "Implement the approved change.",
+        repository_id: "agentos-service",
+        base_ref: "main",
         repository: "agentos/service",
         relevant_specs: ["docs/api.md"],
       },
@@ -1808,7 +1812,7 @@ describe("Worker", () => {
 
     await worker().tick();
     const run = repo.listRuns(item.id)[0]!;
-    expect(run).toMatchObject({ workflowVersion: "3.0.0", selectedMode: "deliberate", resolvedMode: "deliberate" });
+    expect(run).toMatchObject({ workflowVersion: "4.0.0", selectedMode: "deliberate", resolvedMode: "deliberate" });
     expect(repo.listAgentInvocations(item.id).map(({ role, providerFamily }) => ({ role, providerFamily }))).toEqual([
       { role: "planner", providerFamily: "planner-a" },
       { role: "planner", providerFamily: "planner-b" },
@@ -2130,6 +2134,8 @@ describe("Worker", () => {
       yolo: false,
       payload: {
         instructions: "Fix the test",
+        repository_id: "agentos-tests",
+        base_ref: "main",
         repository: "agentos/tests",
         relevant_specs: ["docs/tests.md"],
       },
@@ -2175,6 +2181,8 @@ describe("Worker", () => {
       yolo: false,
       payload: {
         instructions: "Implement the selected change.",
+        repository_id: "agentos-tests",
+        base_ref: "main",
         repository: "agentos/tests",
         relevant_specs: ["docs/tests.md"],
       },
@@ -2223,6 +2231,8 @@ describe("Worker", () => {
       yolo: false,
       payload: {
         instructions: "Fix the test",
+        repository_id: "agentos-tests",
+        base_ref: "main",
         repository: "agentos/tests",
         relevant_specs: ["docs/tests.md"],
       },
@@ -2277,6 +2287,8 @@ describe("Worker", () => {
       mode: "plan",
       payload: {
         instructions: "Implement the approved change.",
+        repository_id: "agentos-service",
+        base_ref: "main",
         repository: "agentos/service Authorization: Bearer pack-secret",
         relevant_specs: ["docs/api.md Authorization: Bearer pack-secret"],
       },
@@ -2383,6 +2395,8 @@ describe("Worker", () => {
         yolo: true,
         payload: {
           instructions: "Implement the approved change.",
+          repository_id: "agentos-service",
+          base_ref: "main",
           repository: "agentos/service",
           relevant_specs: ["docs/api.md"],
         },
@@ -2418,6 +2432,8 @@ describe("Worker", () => {
       mode: "plan",
       payload: {
         instructions: "Use the durable Coding context.",
+        repository_id: "agentos-recovery-boundary",
+        base_ref: "main",
         repository: "agentos/recovery-boundary",
         relevant_specs: ["docs/recovery.md"],
       },
@@ -2469,6 +2485,8 @@ describe("Worker", () => {
       mode: "plan",
       payload: {
         instructions: "Use the durable context.",
+        repository_id: "agentos-recovery-boundary",
+        base_ref: "main",
         repository: "agentos/recovery-boundary",
         relevant_specs: ["docs/recovery.md"],
       },

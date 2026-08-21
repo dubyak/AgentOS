@@ -57,7 +57,7 @@ Claude subscription runs rely on the authentication owned by Claude Code. On mac
 
 If `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is explicitly present in the service environment, AgentOS uses that provider's API-key mode instead. API keys are passed only to the provider parent process and redacted from captured output. Do not place API keys or OAuth tokens directly in a LaunchAgent plist.
 
-Missing login, expired authentication, unsupported safety flags, and exhausted provider limits block the affected work item without automatic retry. Other adapters and queued work remain available.
+Missing login, expired authentication, and unsupported safety flags block the affected work item without automatic retry. An unpinned non-coding workflow may fall back once a provider reports usage exhaustion; a workflow explicitly pinned to Cursor remains blocked. Other adapters and queued work remain available.
 
 ## Start and stop
 
@@ -121,6 +121,53 @@ The command prints the stable work-item ID. Queue it and inspect it with:
 
 Pass the exact `payloadHash` from the same `show` output you reviewed; AgentOS rejects a stale or changed payload.
 V1 completes reviewed `agent.output` actions locally. It refuses approval for external action kinds because no trusted dispatcher is registered, so an approval cannot falsely report an undispatched side effect as complete.
+
+## Run work with Cursor
+
+Use the dedicated subscription profile, register each local coding repository once, then ingest and run work through the same AgentOS queue:
+
+```bash
+./scripts/agentos login cursor
+./scripts/agentos repository register --json -
+./scripts/agentos ingest --json -
+./scripts/agentos ready <work-item-id>
+./scripts/agentos start
+./scripts/agentos show <work-item-id>
+./scripts/agentos approve <git-apply-review-id> <payload-hash>
+./scripts/agentos workspace abandon <run-id>
+```
+
+`repository register --json -` reads a local-only policy such as:
+
+```json
+{
+  "id": "my-repository",
+  "canonicalPath": "/absolute/path/to/repository",
+  "allowedBaseBranches": ["main"],
+  "targetBranch": "main",
+  "testCommands": [["npm", "test"]]
+}
+```
+
+For coding intake, use `workflow: "coding"`, `requested_engine: "cursor"`, and include the registered `repository_id` plus an allowed `base_ref` in the payload. Cursor edits only the AgentOS-created linked worktree. AgentOS runs the registered test commands there, creates one result commit, and leaves the primary checkout unchanged until the exact `git.apply` review is approved. Approval rechecks the repository, commit, diff, tests, and payload hash, then performs a fast-forward-only merge. It never pushes.
+
+Recovery states have these meanings:
+
+- `login_required`: run `./scripts/agentos login cursor`, confirm `AGENTOS_REQUIRED_ADAPTERS=cursor ./scripts/agentos doctor`, then ready a new or reconciled item. AgentOS does not read a Cursor API key.
+- Stale base: the registered target branch moved after the run was prepared. The reviewed commit is not applied; inspect the retained worktree and start a new run from the current approved base.
+- Dirty primary checkout: `git.apply` stops without touching the checkout. Commit, move, or otherwise resolve the local changes yourself, then retry only if every reviewed binding is still exact.
+- Failed tests: no result commit or `git.apply` review is created. Inspect the immutable test evidence and start a corrected run.
+- Unexpected MCP: a repository or worktree `.cursor/mcp.json` blocks execution. AgentOS never removes or ignores it; remove it only as an explicit repository decision, then start a new run.
+- Retained worktree: pending, rejected, blocked, cancelled, or uncertain work remains available under the run directory for inspection. It is not applied to the primary checkout.
+- Explicit abandonment: after deciding the retained work is no longer needed, run `./scripts/agentos workspace abandon <run-id>`. AgentOS removes only the recognized unchanged worktree and its matching `agentos/<run-id>` branch, and records the terminal abandonment.
+
+For a harmless live check, first run:
+
+```bash
+AGENTOS_REQUIRED_ADAPTERS=cursor ./scripts/agentos doctor
+```
+
+Use a non-coding Strategy item to verify the disposable workspace and output review. For the first coding check, create a new temporary Git repository with no remote, register a trivial local test, and verify `git remote` remains empty before and after approval. Do not use the AgentOS repository for that first check. Approve only `agent.output` or `git.apply`; do not invoke Slack, Jira, GitHub, Obsidian, publishing, push, or pull-request actions during these checks.
 
 ## Install routines and the `agentos` command
 

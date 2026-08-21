@@ -1981,6 +1981,8 @@ describe("provider-neutral orchestration acceptance", () => {
         classification: "internal",
         payload: {
           instructions: "Require two provider families.",
+          repository_id: "agentos-service",
+          base_ref: "main",
           repository: "agentos/service",
           relevant_specs: ["docs/workflows.md"],
         },
@@ -1998,7 +2000,7 @@ describe("provider-neutral orchestration acceptance", () => {
       expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
       expect(repository.listRuns(item.id)[0]).toMatchObject({
         workflowId: "coding",
-        workflowVersion: "3.0.0",
+        workflowVersion: "4.0.0",
         reducedDeliberation: false,
         errorSummary: "Need two provider families [REDACTED]",
       });
@@ -2130,6 +2132,263 @@ describe("provider-neutral orchestration acceptance", () => {
         database.close();
         rmSync(runtimeDirectory, { recursive: true, force: true });
       }
+    }
+  });
+
+  it.each(["direct", "plan", "deliberate"] as const)(
+    "runs provider-neutral %s orchestration with cursor_local",
+    async (mode) => {
+      const runtimeDirectory = mkdtempSync(join(tmpdir(), `agentos-cursor-${mode}-`));
+      const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+      try {
+        const profiles = new ProfileRegistry([
+          parseAgentProfile({
+            id: "cursor_local",
+            version: "1.0.0",
+            adapter: "cursor_agent_cli",
+            providerFamily: "cursor",
+            authMode: "subscription",
+            executionLocation: "local",
+            capabilities: ["planning", "synthesis", "execution"],
+            classifications: ["internal"],
+            fixtureOnly: false,
+          }),
+          ...mode === "deliberate" ? [parseAgentProfile({
+            id: "alternate_planner",
+            version: "1.0.0",
+            adapter: "codex_cli",
+            providerFamily: "alternate",
+            authMode: "fixture",
+            executionLocation: "local",
+            capabilities: ["planning"],
+            classifications: ["internal"],
+            fixtureOnly: false,
+          })] : [],
+        ]);
+        const cursorResults = mode === "direct"
+          ? [completed("Cursor direct result")]
+          : mode === "plan"
+            ? [plannedResult("# Cursor plan"), completed("Cursor planned result")]
+            : [
+                plannedResult("# Cursor candidate"),
+                plannedResult("# Cursor synthesis"),
+                completed("Cursor deliberate result"),
+              ];
+        const cursor = new ScriptedProviderAdapter("cursor_agent_cli", "cursor", cursorResults);
+        const alternate = new ScriptedProviderAdapter("codex_cli", "codex", [
+          plannedResult("# Alternate candidate"),
+        ]);
+        const repository = new AgentRepository(database, { profileRegistry: profiles });
+        const item = repository.ingest({
+          source: "acceptance",
+          source_event_id: `cursor-${mode}`,
+          title: `Run Cursor ${mode}`,
+          workflow: "general",
+          mode,
+          classification: "internal",
+          ...mode === "deliberate" ? {} : { requested_engine: "cursor" },
+          payload: { prompt: `Exercise ${mode} without provider-specific workflow logic.` },
+        });
+        repository.transition(item.id, "ready");
+        const worker = () => new Worker(repository, {
+          adapterRegistry: new AdapterRegistry([cursor, alternate]),
+          profileRegistry: profiles,
+          profiles: profiles.profiles,
+          runtimeDirectory,
+        });
+
+        expect(await worker().tick()).toBe(true);
+        if (mode !== "direct") {
+          const planReview = repository.listReviews(item.id)[0]!;
+          expect(planReview.action).toBe("agent.plan");
+          repository.approvePlanReview(planReview.id, planReview.payloadHash, "acceptance-reviewer");
+          expect(await worker().tick()).toBe(true);
+        }
+
+        expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+        expect(repository.listReviews(item.id).at(-1)?.action).toBe("agent.output");
+        expect(repository.listAgentInvocations(item.id).at(-1)).toMatchObject({
+          role: "executor",
+          profileId: "cursor_local",
+          resultStatus: "completed",
+        });
+        expect(cursor.starts).toEqual(mode === "direct"
+          ? ["cursor_local"]
+          : mode === "plan"
+            ? ["cursor_local", "cursor_local"]
+            : ["cursor_local", "cursor_local", "cursor_local"]);
+        expect(alternate.starts).toEqual(mode === "deliberate" ? ["alternate_planner"] : []);
+      } finally {
+        database.close();
+        rmSync(runtimeDirectory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("falls back to another provider after unpinned Cursor usage exhaustion", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-cursor-fallback-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    try {
+      const profiles = new ProfileRegistry([
+        parseAgentProfile({
+          id: "cursor_local", version: "1.0.0", adapter: "cursor_agent_cli",
+          providerFamily: "cursor", authMode: "subscription", executionLocation: "local",
+          capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+        }),
+        parseAgentProfile({
+          id: "fallback_executor", version: "1.0.0", adapter: "codex_cli",
+          providerFamily: "fallback", authMode: "fixture", executionLocation: "local",
+          capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+        }),
+      ]);
+      const cursor = new ScriptedProviderAdapter("cursor_agent_cli", "cursor", [{
+        status: "unsupported",
+        output: "",
+        error: "Cursor usage limit exhausted",
+        transient: false,
+      }]);
+      const fallback = new ScriptedProviderAdapter("codex_cli", "codex", [completed("Fallback result")]);
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "cursor-usage-fallback",
+        title: "Fallback after Cursor exhaustion",
+        workflow: "general",
+        mode: "direct",
+        classification: "internal",
+        payload: { prompt: "Complete with another provider if the first is exhausted." },
+      });
+      repository.transition(item.id, "ready");
+
+      expect(await new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([cursor, fallback]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      }).tick()).toBe(true);
+
+      expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+      expect(repository.listAgentInvocations(item.id).map(({ profileId, resultStatus }) => ({
+        profileId,
+        resultStatus,
+      }))).toEqual([
+        { profileId: "cursor_local", resultStatus: "unsupported" },
+        { profileId: "fallback_executor", resultStatus: "completed" },
+      ]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("restarts a Cursor clarification without repeating the completed checkpoint", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-cursor-clarification-"));
+    const databasePath = join(runtimeDirectory, "agentos.sqlite");
+    const profiles = new ProfileRegistry([parseAgentProfile({
+      id: "cursor_local", version: "1.0.0", adapter: "cursor_agent_cli",
+      providerFamily: "cursor", authMode: "subscription", executionLocation: "local",
+      capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+    })]);
+    const cursor = new ScriptedProviderAdapter("cursor_agent_cli", "cursor", [{
+      status: "needs_input",
+      questions: [{ id: "scope", prompt: "Which scope?" }],
+      reason: "Scope is required.",
+      suggestedAssumptions: [],
+    }, completed("Clarified Cursor result")]);
+    let database = openDatabase(databasePath);
+    try {
+      let repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "cursor-clarification-restart",
+        title: "Restart Cursor clarification",
+        workflow: "general",
+        mode: "direct",
+        requested_engine: "cursor",
+        classification: "internal",
+        payload: { prompt: "Ask if scope is missing." },
+      });
+      repository.transition(item.id, "ready");
+      const worker = () => new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([cursor]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      });
+      expect(await worker().tick()).toBe(true);
+      const gate = repository.listHumanGates(item.id)[0]!;
+      database.close();
+      database = openDatabase(databasePath);
+      repository = new AgentRepository(database, { profileRegistry: profiles });
+      repository.respondToInputGate(gate.id, gate.requestHash, "Use the local fixture.", "acceptance-reviewer");
+
+      expect(await worker().tick()).toBe(true);
+      expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+      expect(repository.listAgentInvocations(item.id).map(({ sequence, profileId, resultStatus }) => ({
+        sequence, profileId, resultStatus,
+      }))).toEqual([
+        { sequence: 1, profileId: "cursor_local", resultStatus: "needs_input" },
+        { sequence: 2, profileId: "cursor_local", resultStatus: "completed" },
+      ]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("revises a Cursor plan before executing the approved revision", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-cursor-revision-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    try {
+      const profiles = new ProfileRegistry([parseAgentProfile({
+        id: "cursor_local", version: "1.0.0", adapter: "cursor_agent_cli",
+        providerFamily: "cursor", authMode: "subscription", executionLocation: "local",
+        capabilities: ["planning", "execution"], classifications: ["internal"], fixtureOnly: false,
+      })]);
+      const cursor = new ScriptedProviderAdapter("cursor_agent_cli", "cursor", [
+        plannedResult("# Cursor plan round 1"),
+        plannedResult("# Cursor plan round 2"),
+        completed("Revised Cursor result"),
+      ]);
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "cursor-plan-revision",
+        title: "Revise a Cursor plan",
+        workflow: "general",
+        mode: "plan",
+        requested_engine: "cursor",
+        classification: "internal",
+        payload: { prompt: "Plan, revise once, then execute." },
+      });
+      repository.transition(item.id, "ready");
+      const worker = () => new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([cursor]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      });
+
+      expect(await worker().tick()).toBe(true);
+      const first = repository.listReviews(item.id)[0]!;
+      repository.requestPlanRevision(first.id, first.payloadHash, "Add rollback steps.", "acceptance-reviewer");
+      expect(await worker().tick()).toBe(true);
+      const second = repository.listReviews(item.id).at(-1)!;
+      repository.approvePlanReview(second.id, second.payloadHash, "acceptance-reviewer");
+      expect(await worker().tick()).toBe(true);
+
+      const run = repository.listRuns(item.id)[0]!;
+      expect(repository.getWorkItem(item.id)?.state).toBe("needs_review");
+      expect(repository.listPlanHistory(item.id, run.id).map(({ round, revisionNotes, review }) => ({
+        round, revisionNotes, status: review.status,
+      }))).toEqual([
+        { round: 1, revisionNotes: "Add rollback steps.", status: "rejected" },
+        { round: 2, revisionNotes: undefined, status: "approved" },
+      ]);
+      expect(cursor.starts).toEqual(["cursor_local", "cursor_local", "cursor_local"]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
     }
   });
 });

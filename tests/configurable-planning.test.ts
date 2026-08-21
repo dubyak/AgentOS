@@ -91,6 +91,8 @@ function enqueue(
     payload: input.workflow === "coding"
       ? {
           instructions: input.prompt ?? "Ship the change safely.",
+          repository_id: "agentos-service",
+          base_ref: "main",
           repository: "agentos/service",
           relevant_specs: ["docs/workflows.md"],
         }
@@ -344,7 +346,7 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     const plannedRun = store.repository.listRuns(itemId)[0]!;
     expect(plannedRun).toMatchObject({
       workflowId: "coding",
-      workflowVersion: "3.0.0",
+      workflowVersion: "4.0.0",
       selectedMode: "workflow_default",
       resolvedMode: "plan",
       status: "running",
@@ -540,7 +542,7 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`]);
     expect(store.repository.getWorkItem(itemId)?.state).toBe("blocked");
     expect(run).toMatchObject({
       workflowId: "coding",
-      workflowVersion: "3.0.0",
+      workflowVersion: "4.0.0",
       selectedMode: "deliberate",
       resolvedMode: "deliberate",
       reducedDeliberation: false,

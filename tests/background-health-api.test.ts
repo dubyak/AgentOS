@@ -104,12 +104,12 @@ const readHeaders = {
 describe("background health API", () => {
   it("returns a non-stale human wait and pending attention after outbox delivery", async () => {
     const { item, repository, server } = fixture();
-    const delivered = repository.claimNotificationDelivery(new Date("2026-08-13T12:00:02.000Z"))!;
+    const delivered = repository.claimNotificationDelivery()!;
     repository.settleNotificationDelivery(
       delivered.id,
       delivered.claimToken!,
       { delivered: true },
-      new Date("2026-08-13T12:00:03.000Z"),
+      new Date(),
     );
 
     const response = await server.inject({

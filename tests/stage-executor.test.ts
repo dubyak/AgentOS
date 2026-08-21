@@ -49,6 +49,8 @@ function createClaim(
     payload: workflow === "coding"
       ? {
           instructions: "Draft an update",
+          repository_id: "agentos-service",
+          base_ref: "main",
           repository: "agentos/service",
           relevant_specs: ["docs/workflows.md"],
         }

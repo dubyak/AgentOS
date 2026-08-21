@@ -159,6 +159,13 @@ describe("AgentOS end-to-end recovery", () => {
     const generalId = generalIngest.stdout.trim();
     expect(runCli(dataDirectory, ["ready", generalId]).status).toBe(0);
     await waitForState(page, generalId, "needs_review");
+    const generalShow = runCli(dataDirectory, ["show", generalId]);
+    expect(generalShow.status, generalShow.stderr).toBe(0);
+    expect(JSON.parse(generalShow.stdout)).toMatchObject({
+      id: generalId,
+      state: "needs_review",
+      reviews: [expect.objectContaining({ action: "agent.output", status: "pending" })],
+    });
     const generalResponse = await fetch(`${origin}/api/work-items/${generalId}`, {
       headers: { authorization: `Bearer ${installSecret}` },
     });

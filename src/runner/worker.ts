@@ -288,6 +288,12 @@ function normalizedAgentResult(value: unknown): AgentResult {
   }
 }
 
+function usageLimitExhausted(result: AgentResult): boolean {
+  return result.status === "unsupported"
+    && /\busage\s+limit\s+(?:reached|exhausted)\b|\bquota\s+(?:exhausted|depleted|reached)\b|\bcredits?\s+(?:exhausted|depleted)\b/i
+      .test(result.error ?? "");
+}
+
 function invocationErrorSummary(result: AgentResult): string | undefined {
   const error = "error" in result ? result.error : undefined;
   const diagnostics = "diagnostics" in result ? result.diagnostics?.join("\n") : undefined;
@@ -1513,6 +1519,7 @@ export class Worker {
     let researchExecutionInvocationId: string | undefined;
     let workflowPackExecutionInvocationId: string | undefined;
     let codingWorkspace: CodingWorkspaceRecord | undefined;
+    const exhaustedProviderFamilies = new Set<string>();
     const activeWorkflowPack = claim.run.workflowId === claim.workItem.workflow
       ? workflowPackForDefinition(claim.run.workflowId, claim.run.workflowVersion)
       : undefined;
@@ -2043,6 +2050,39 @@ export class Worker {
               );
               if (settledInvocation.result === undefined) {
                 throw new Error("Settled agent invocation has no result checkpoint");
+              }
+              if (
+                claim.workItem.requested_engine === undefined
+                && invocation.role === "executor"
+                && codingWorkspace === undefined
+                && usageLimitExhausted(settledInvocation.result)
+              ) {
+                exhaustedProviderFamilies.add(profile.profile.providerFamily);
+                const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
+                const requiredCapabilities = activeWorkflowPack?.executorCapabilities ?? ["execution"];
+                let fallback: ResolvedAgentProfile;
+                try {
+                  fallback = this.profileRegistry.resolve({
+                    role: invocation.role,
+                    requiredCapabilities,
+                    classification: claim.workItem.classification ?? "internal",
+                  }, Object.fromEntries(this.profiles.map((candidate) => [
+                    candidate.id,
+                    exhaustedProviderFamilies.has(candidate.providerFamily)
+                      ? { status: "unavailable" as const, reason: "Provider usage exhausted" }
+                      : availability[candidate.id] ?? { status: "unavailable" as const, reason: "No availability result" },
+                  ])));
+                } catch (error) {
+                  if (error instanceof ProfileSelectionError) return settledInvocation.result;
+                  throw error;
+                }
+                const started = await this.startInvocation(claim, {
+                  stageKey: invocation.stageKey,
+                  role: invocation.role,
+                  requiredCapabilities,
+                  resolvedProfile: fallback,
+                });
+                return startProfileAdapter(prompt, started.profile, started.invocation);
               }
               if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
                 researchExecutionInvocationId = invocation.id;
