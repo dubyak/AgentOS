@@ -28,5 +28,33 @@ export const repositoryCatalogEntrySchema = z.strictObject({
   updatedAt: z.string().datetime(),
 });
 
+export const codingWorkspaceRecordSchema = z.strictObject({
+  runId: z.string().min(1),
+  workItemId: z.string().min(1),
+  repositoryId: z.string().min(1),
+  repositoryIdentity: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  baseRef: z.string().min(1),
+  baseCommit: z.string().regex(/^[0-9a-f]{40,64}$/),
+  targetBranch: z.string().min(1),
+  branchName: z.string().min(1),
+  worktreePath: z.string().min(1),
+  status: z.enum(["prepared", "review_pending", "applied", "blocked", "abandoned"]),
+  resultCommit: z.string().regex(/^[0-9a-f]{40,64}$/).optional(),
+  diffSha256: z.string().regex(/^sha256:[0-9a-f]{64}$/).optional(),
+  testEvidenceSha256: z.string().regex(/^sha256:[0-9a-f]{64}$/).optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+}).superRefine((record, context) => {
+  if (
+    ["review_pending", "applied"].includes(record.status)
+    && (record.resultCommit === undefined
+      || record.diffSha256 === undefined
+      || record.testEvidenceSha256 === undefined)
+  ) {
+    context.addIssue({ code: "custom", message: "Reviewed coding workspace requires complete evidence" });
+  }
+});
+
 export type RegisterRepositoryInput = z.infer<typeof registerRepositoryInputSchema>;
 export type RepositoryCatalogEntry = z.infer<typeof repositoryCatalogEntrySchema>;
+export type CodingWorkspaceRecord = z.infer<typeof codingWorkspaceRecordSchema>;

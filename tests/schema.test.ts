@@ -162,3 +162,41 @@ describe("repository catalog schema", () => {
     }
   });
 });
+
+describe("coding workspace schema", () => {
+  it("creates durable workspace storage with catalog, work, run, and path constraints", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-coding-workspace-schema-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    try {
+      expect(database.prepare("PRAGMA table_info(coding_workspaces)").all().map((row) => row.name)).toEqual([
+        "run_id",
+        "work_item_id",
+        "repository_id",
+        "repository_identity",
+        "base_ref",
+        "base_commit",
+        "target_branch",
+        "branch_name",
+        "worktree_path",
+        "status",
+        "result_commit",
+        "diff_sha256",
+        "test_evidence_sha256",
+        "created_at",
+        "updated_at",
+      ]);
+      expect(database.prepare("PRAGMA foreign_key_list(coding_workspaces)").all()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ table: "work_items", from: "work_item_id", on_delete: "CASCADE" }),
+        expect.objectContaining({ table: "runs", from: "run_id", on_delete: "CASCADE" }),
+        expect.objectContaining({ table: "repository_catalog", from: "repository_id" }),
+      ]));
+      expect(String(database.prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'coding_workspaces'",
+      ).get()?.sql)).toContain("worktree_path TEXT NOT NULL UNIQUE");
+      expect(database.prepare("SELECT version FROM schema_migrations WHERE version = 17").get()).toEqual({ version: 17 });
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});

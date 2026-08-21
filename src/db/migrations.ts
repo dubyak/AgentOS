@@ -744,6 +744,45 @@ const MIGRATIONS: readonly Migration[] = [
       END;
     `,
   },
+  {
+    version: 17,
+    sql: `
+      CREATE TABLE coding_workspaces (
+        run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+        work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        repository_id TEXT NOT NULL REFERENCES repository_catalog(id),
+        repository_identity TEXT NOT NULL,
+        base_ref TEXT NOT NULL,
+        base_commit TEXT NOT NULL,
+        target_branch TEXT NOT NULL,
+        branch_name TEXT NOT NULL,
+        worktree_path TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK (status IN (
+          'prepared','review_pending','applied','blocked','abandoned'
+        )),
+        result_commit TEXT,
+        diff_sha256 TEXT CHECK (diff_sha256 IS NULL OR diff_sha256 GLOB 'sha256:*'),
+        test_evidence_sha256 TEXT CHECK (
+          test_evidence_sha256 IS NULL OR test_evidence_sha256 GLOB 'sha256:*'
+        ),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK (
+          status NOT IN ('review_pending','applied')
+          OR result_commit IS NOT NULL
+            AND diff_sha256 IS NOT NULL
+            AND test_evidence_sha256 IS NOT NULL
+        )
+      );
+
+      CREATE TRIGGER coding_workspaces_terminal_immutable
+      BEFORE UPDATE ON coding_workspaces
+      WHEN OLD.status IN ('applied','abandoned')
+      BEGIN
+        SELECT RAISE(ABORT, 'terminal coding workspace provenance is immutable');
+      END;
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

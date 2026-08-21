@@ -107,4 +107,20 @@ export class RepositoryInspector {
       updatedAt: now,
     });
   }
+
+  async assertCurrent(entry: RepositoryCatalogEntry): Promise<void> {
+    const current = await this.inspectRegistration({
+      id: entry.id,
+      canonicalPath: entry.canonicalPath,
+      allowedBaseBranches: entry.allowedBaseBranches,
+      targetBranch: entry.targetBranch,
+      testCommands: entry.testCommands,
+    });
+    if (
+      current.canonicalPath !== entry.canonicalPath
+      || current.repositoryIdentity !== entry.repositoryIdentity
+    ) {
+      throw new Error("Registered repository identity changed");
+    }
+  }
 }

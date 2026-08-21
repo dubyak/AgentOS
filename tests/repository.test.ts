@@ -45,6 +45,8 @@ const codingEnvelope = {
   workflow: "coding" as const,
   payload: {
     instructions: "Draft the launch update",
+    repository_id: "agentos-test",
+    base_ref: "main",
     repository: "agentos/service",
     relevant_specs: ["docs/workflows.md"],
   },
@@ -339,6 +341,7 @@ describe("AgentRepository", () => {
     expect(tables).toEqual([
       "agent_invocations",
       "artifacts",
+      "coding_workspaces",
       "deliberation_candidates",
       "deliberation_syntheses",
       "deliberation_synthesis_candidates",
@@ -347,6 +350,7 @@ describe("AgentRepository", () => {
       "notification_outbox",
       "remote_job_observations",
       "remote_jobs",
+      "repository_catalog",
       "reviews",
       "run_stages",
       "runs",
@@ -371,6 +375,8 @@ describe("AgentRepository", () => {
       { version: 13 },
       { version: 14 },
       { version: 15 },
+      { version: 16 },
+      { version: 17 },
     ]);
     expect(database.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
@@ -454,7 +460,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 15 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 17 }, (_, index) => ({ version: index + 1 })));
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
     expect(repository.getArtifact(artifact.id)).toEqual(artifact);
@@ -558,7 +564,7 @@ describe("AgentRepository", () => {
     });
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 15 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 17 }, (_, index) => ({ version: index + 1 })));
     const repository = new AgentRepository(database);
     expect(repository.getWorkItem(item.id)).toMatchObject({ id: item.id, state: "running" });
     expect(repository.listRuns(item.id)).toEqual([expect.objectContaining({ id: claim.run.id })]);
@@ -892,6 +898,8 @@ describe("AgentRepository", () => {
       { version: 13 },
       { version: 14 },
       { version: 15 },
+      { version: 16 },
+      { version: 17 },
     ]);
     expect(repository.getWorkItem("legacy-work")).toMatchObject({ id: "legacy-work", state: "needs_review" });
     expect(repository.listRuns("legacy-work")).toEqual([
@@ -962,7 +970,7 @@ describe("AgentRepository", () => {
     const repository = new AgentRepository(database);
 
     expect(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-      .toEqual(Array.from({ length: 15 }, (_, index) => ({ version: index + 1 })));
+      .toEqual(Array.from({ length: 17 }, (_, index) => ({ version: index + 1 })));
     expect(repository.listAgentInvocations("legacy-v7-work", "legacy-v7-run")).toEqual([
       expect.objectContaining({
         id: "legacy-v7-invocation",
@@ -1069,6 +1077,8 @@ describe("AgentRepository", () => {
       { version: 13 },
       { version: 14 },
       { version: 15 },
+      { version: 16 },
+      { version: 17 },
     ]);
     expect(repository.getWorkItem("legacy-v5-work")).toMatchObject({
       id: "legacy-v5-work",
@@ -1181,6 +1191,8 @@ describe("AgentRepository", () => {
       { version: 13 },
       { version: 14 },
       { version: 15 },
+      { version: 16 },
+      { version: 17 },
     ]);
     expect(repository.getWorkItem("legacy-v6-work")).toMatchObject({ id: "legacy-v6-work" });
     expect(repository.listRuns("legacy-v6-work")).toHaveLength(1);
@@ -1665,6 +1677,8 @@ describe("AgentRepository", () => {
       yolo: false,
       payload: {
         instructions: "Continue the Coding task.",
+        repository_id: "agentos-test",
+        base_ref: "main",
         repository: "agentos/recovery",
         relevant_specs: ["docs/recovery.md"],
       },
@@ -1725,6 +1739,8 @@ describe("AgentRepository", () => {
       yolo: false,
       payload: {
         instructions: "Implement it.",
+        repository_id: "agentos-test",
+        base_ref: "main",
         repository: "agentos/service",
         relevant_specs: ["docs/implementation.md"],
       },
@@ -2257,7 +2273,7 @@ describe("AgentRepository", () => {
 
     expect(codingClaim.run).toMatchObject({
       workflowId: "coding",
-      workflowVersion: "3.0.0",
+      workflowVersion: "4.0.0",
       selectedMode: "workflow_default",
       resolvedMode: "plan",
       yolo: false,
@@ -5193,5 +5209,45 @@ describe("AgentRepository", () => {
       }),
     ).toThrow("Run does not belong to work item");
     expect(repo.listReviews(second.id)).toEqual([]);
+  });
+
+  it("persists idempotent coding workspaces and makes terminal provenance immutable", () => {
+    const { database, repository } = createRepositoryFixture();
+    const item = repository.ingest({ ...slackEnvelope, source_event_id: "coding-workspace-record" });
+    repository.transition(item.id, "ready");
+    const claim = repository.claimNext({ engine: "cursor_local" })!;
+    const now = new Date().toISOString();
+    repository.registerRepository({
+      id: "agentos-test",
+      canonicalPath: "/tmp/agentos-test",
+      repositoryIdentity: `sha256:${"1".repeat(64)}`,
+      allowedBaseBranches: ["main"],
+      targetBranch: "main",
+      testCommands: [["npm", "test"]],
+      createdAt: now,
+      updatedAt: now,
+    });
+    const record = {
+      runId: claim.run.id,
+      workItemId: item.id,
+      repositoryId: "agentos-test",
+      repositoryIdentity: `sha256:${"1".repeat(64)}`,
+      baseRef: "main",
+      baseCommit: "2".repeat(40),
+      targetBranch: "main",
+      branchName: `agentos/${claim.run.id}`,
+      worktreePath: "/tmp/agentos-test-worktree",
+      status: "prepared" as const,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    expect(repository.createCodingWorkspace(record)).toEqual(record);
+    expect(repository.createCodingWorkspace(record)).toEqual(record);
+    const abandoned = repository.settleCodingWorkspace(claim.run.id, { status: "abandoned" });
+    expect(abandoned.status).toBe("abandoned");
+    expect(() => database.prepare(
+      "UPDATE coding_workspaces SET result_commit = ? WHERE run_id = ?",
+    ).run("3".repeat(40), claim.run.id)).toThrow("terminal coding workspace provenance is immutable");
   });
 });

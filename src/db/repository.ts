@@ -64,7 +64,9 @@ import {
 import { type WorkflowPack, workflowPack, workflowPackForDefinition } from "../workflows/pack.js";
 import { classifyWorkflowPackPayload } from "../workflows/pack-context.js";
 import {
+  codingWorkspaceRecordSchema,
   repositoryCatalogEntrySchema,
+  type CodingWorkspaceRecord,
   type RepositoryCatalogEntry,
 } from "../git/contracts.js";
 import {
@@ -825,6 +827,26 @@ function mapRepositoryCatalogEntry(row: Row): RepositoryCatalogEntry {
   });
 }
 
+function mapCodingWorkspace(row: Row): CodingWorkspaceRecord {
+  return codingWorkspaceRecordSchema.parse({
+    runId: value(row, "run_id"),
+    workItemId: value(row, "work_item_id"),
+    repositoryId: value(row, "repository_id"),
+    repositoryIdentity: value(row, "repository_identity"),
+    baseRef: value(row, "base_ref"),
+    baseCommit: value(row, "base_commit"),
+    targetBranch: value(row, "target_branch"),
+    branchName: value(row, "branch_name"),
+    worktreePath: value(row, "worktree_path"),
+    status: value(row, "status"),
+    resultCommit: optionalString(row, "result_commit"),
+    diffSha256: optionalString(row, "diff_sha256"),
+    testEvidenceSha256: optionalString(row, "test_evidence_sha256"),
+    createdAt: value(row, "created_at"),
+    updatedAt: value(row, "updated_at"),
+  });
+}
+
 function parseExecutionBinding(row: Row): { binding: ExecutionBinding; bindingHash: string } {
   const bindingJson = value(row, "binding_json");
   const bindingHash = value(row, "binding_hash");
@@ -1235,6 +1257,88 @@ export class AgentRepository {
     return this.database.prepare("SELECT * FROM repository_catalog ORDER BY created_at, id")
       .all()
       .map(mapRepositoryCatalogEntry);
+  }
+
+  createCodingWorkspace(value: CodingWorkspaceRecord): CodingWorkspaceRecord {
+    const record = codingWorkspaceRecordSchema.parse(value);
+    const existing = this.getCodingWorkspaceByRun(record.runId);
+    if (existing !== undefined) {
+      if (JSON.stringify(existing) !== JSON.stringify(record)) {
+        throw new Error("Coding workspace already exists with different provenance");
+      }
+      return existing;
+    }
+    this.database.prepare(`
+      INSERT INTO coding_workspaces (
+        run_id, work_item_id, repository_id, repository_identity, base_ref, base_commit,
+        target_branch, branch_name, worktree_path, status, result_commit, diff_sha256,
+        test_evidence_sha256, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.runId,
+      record.workItemId,
+      record.repositoryId,
+      record.repositoryIdentity,
+      record.baseRef,
+      record.baseCommit,
+      record.targetBranch,
+      record.branchName,
+      record.worktreePath,
+      record.status,
+      record.resultCommit ?? null,
+      record.diffSha256 ?? null,
+      record.testEvidenceSha256 ?? null,
+      record.createdAt,
+      record.updatedAt,
+    );
+    return this.getCodingWorkspaceByRun(record.runId)!;
+  }
+
+  getCodingWorkspaceByRun(runId: string): CodingWorkspaceRecord | undefined {
+    const row = this.database.prepare("SELECT * FROM coding_workspaces WHERE run_id = ?").get(runId);
+    return row ? mapCodingWorkspace(row) : undefined;
+  }
+
+  settleCodingWorkspace(
+    runId: string,
+    update: Pick<CodingWorkspaceRecord, "status"> & Partial<Pick<
+      CodingWorkspaceRecord,
+      "resultCommit" | "diffSha256" | "testEvidenceSha256"
+    >>,
+  ): CodingWorkspaceRecord {
+    const current = this.getCodingWorkspaceByRun(runId);
+    if (current === undefined) throw new Error(`Coding workspace not found: ${runId}`);
+    if (current.status === "applied" || current.status === "abandoned") {
+      throw new Error("Terminal coding workspace cannot be changed");
+    }
+    const allowed: Record<CodingWorkspaceRecord["status"], readonly CodingWorkspaceRecord["status"][]> = {
+      prepared: ["review_pending", "blocked", "abandoned"],
+      review_pending: ["applied", "blocked", "abandoned"],
+      blocked: ["abandoned"],
+      applied: [],
+      abandoned: [],
+    };
+    if (!allowed[current.status].includes(update.status)) {
+      throw new Error(`Invalid coding workspace transition: ${current.status} -> ${update.status}`);
+    }
+    const next = codingWorkspaceRecordSchema.parse({
+      ...current,
+      ...update,
+      updatedAt: new Date().toISOString(),
+    });
+    this.database.prepare(`
+      UPDATE coding_workspaces
+      SET status = ?, result_commit = ?, diff_sha256 = ?, test_evidence_sha256 = ?, updated_at = ?
+      WHERE run_id = ?
+    `).run(
+      next.status,
+      next.resultCommit ?? null,
+      next.diffSha256 ?? null,
+      next.testEvidenceSha256 ?? null,
+      next.updatedAt,
+      runId,
+    );
+    return this.getCodingWorkspaceByRun(runId)!;
   }
 
   ingest(input: unknown): WorkItem {
