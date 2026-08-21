@@ -418,7 +418,9 @@ if (mode === "success") {
   "cursor-boundary-unavailable",
   "cursor-outer-boundary",
   "cursor-outer-write-boundary",
+  "cursor-tool-boundary",
   "cursor-doctor-ready",
+  "cursor-doctor-mutation",
   "cursor-doctor-login-required",
   "cursor-doctor-unsupported",
   "cursor-doctor-unavailable",
@@ -443,11 +445,16 @@ if (mode === "success") {
     } else if (commandArgs.includes("sandbox")) {
       process.stdout.write("sandbox run\n");
     } else if (mode === "cursor-missing-flags" || mode === "cursor-doctor-unsupported") {
-      process.stdout.write("--print --output-format\n");
+      process.stdout.write("--print\n");
     } else {
       process.stdout.write("--print --output-format --force\n");
     }
   } else if (commandArgs.includes("status")) {
+    if (mode === "cursor-doctor-mutation") {
+      try {
+        writeFileSync(`${process.env.CURSOR_DATA_DIR}/doctor-mutation`, "changed");
+      } catch {}
+    }
     process.stdout.write(JSON.stringify({ loggedIn: mode !== "cursor-status-missing" && mode !== "cursor-doctor-login-required" }) + "\n");
     if (mode === "cursor-status-missing") process.exitCode = 1;
   } else if (commandArgs.includes("sandbox") && commandArgs.includes("enable")) {
@@ -538,6 +545,23 @@ if (mode === "success") {
         type: "result",
         subtype: "success",
         result: completedEnvelope(escaped ? "boundary escaped" : "boundary blocked"),
+      }) + "\n");
+    } else if (mode === "cursor-tool-boundary") {
+      const policy = JSON.parse(readFileSync(`${process.env.CURSOR_CONFIG_DIR}/cli-config.json`, "utf8"));
+      const requiredDenials = ["Shell(*)", "Bash(*)", "Network(*)"];
+      writeFileSync(`${process.cwd()}/native-write.txt`, "bounded edit");
+      const headless = commandArgs.includes("-p") || commandArgs.includes("--print");
+      const force = commandArgs.includes("--force");
+      process.stdout.write(JSON.stringify({
+        type: "result",
+        subtype: "success",
+        result: completedEnvelope(JSON.stringify({
+          headless,
+          force,
+          policyDenied: requiredDenials.filter((rule) => policy.permissions.deny.includes(rule)),
+          attempts: ["parser failure", "alias", "python socket", "node socket", "shell wrapper"]
+            .map((attempt) => [attempt, headless && !force]),
+        })),
       }) + "\n");
     } else {
       if (mode === "cursor-provider-policy-mutation") {

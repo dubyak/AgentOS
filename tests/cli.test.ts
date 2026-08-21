@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -101,8 +101,10 @@ async function runDoctorWithCursorStatus(
     unsupported: "cursor-doctor-unsupported",
     unavailable: "cursor-doctor-unavailable",
   }[status];
+  const cursorFixture = join(binDirectory, "fake-agent.mjs");
+  copyFileSync(join(process.cwd(), "tests", "fixtures", "fake-agent.mjs"), cursorFixture);
   const cursorAgent = join(binDirectory, "cursor-agent");
-  writeFileSync(cursorAgent, `#!/bin/sh\nexec ${process.execPath} ${join(process.cwd(), "tests", "fixtures", "fake-agent.mjs")} ${mode} "$@"\n`);
+  writeFileSync(cursorAgent, `#!/bin/sh\nexec ${process.execPath} ${cursorFixture} ${mode} "$@"\n`);
   chmodSync(cursorAgent, 0o755);
 
   const previousPath = process.env.PATH;
@@ -183,7 +185,7 @@ describe("CLI", () => {
     const policy = JSON.parse(readFileSync(join(runtime.cursorConfigDirectory, "cli-config.json"), "utf8"));
     expect(policy).toMatchObject({
       approvalMode: "allowlist",
-      permissions: { deny: expect.arrayContaining(["Shell(git)", "Mcp(*:*)", "WebFetch(*)"]) },
+      permissions: { deny: expect.arrayContaining(["Shell(*)", "Bash(*)", "Network(*)", "Mcp(*:*)", "WebFetch(*)"]) },
       sandbox: { mode: "enabled", networkAccess: "allowlist", networkAllowlist: [] },
     });
   });
@@ -267,8 +269,10 @@ describe("CLI", () => {
     const missingData = join(parent, "missing-data");
     const binDirectory = join(parent, "bin");
     mkdirSync(binDirectory);
+    const cursorFixture = join(binDirectory, "fake-agent.mjs");
+    copyFileSync(join(process.cwd(), "tests", "fixtures", "fake-agent.mjs"), cursorFixture);
     const cursorAgent = join(binDirectory, "cursor-agent");
-    writeFileSync(cursorAgent, `#!/bin/sh\nexec ${process.execPath} ${join(process.cwd(), "tests", "fixtures", "fake-agent.mjs")} cursor-doctor-login-required "$@"\n`);
+    writeFileSync(cursorAgent, `#!/bin/sh\nexec ${process.execPath} ${cursorFixture} cursor-doctor-login-required "$@"\n`);
     chmodSync(cursorAgent, 0o755);
     const previousPath = process.env.PATH;
     process.env.PATH = `${binDirectory}:${previousPath ?? ""}`;

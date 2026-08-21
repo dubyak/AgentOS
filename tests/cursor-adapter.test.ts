@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +63,17 @@ function roots() {
   return { configDirectory, dataDirectory };
 }
 
+function treeSnapshot(root: string): unknown {
+  return readdirSync(root, { withFileTypes: true })
+    .sort((left, right) => left.name.localeCompare(right.name))
+    .map((entry) => {
+      const path = join(root, entry.name);
+      return entry.isDirectory()
+        ? [entry.name, statSync(path).mode & 0o777, treeSnapshot(path)]
+        : [entry.name, statSync(path).mode & 0o777, readFileSync(path, "hex")];
+    });
+}
+
 describe("CursorAdapter", () => {
   it("uses the dedicated roots, structured print mode, and no API key", async () => {
     const { configDirectory, dataDirectory } = roots();
@@ -106,7 +117,7 @@ describe("CursorAdapter", () => {
     expect(JSON.stringify(result)).not.toContain("must-not-persist");
   });
 
-  it("adds --force only for a workspace-write request", async () => {
+  it("keeps headless approval rejection enabled for workspace-write requests", async () => {
     const { configDirectory, dataDirectory } = roots();
     const run = request({ allowWorkspaceWrites: true });
     const invocationFile = join(run.cwd!, "cursor-invocation.json");
@@ -116,12 +127,12 @@ describe("CursorAdapter", () => {
     );
 
     expect(JSON.parse(readFileSync(invocationFile, "utf8")).args).toEqual([
-      "-p", "--output-format", "stream-json", "--force",
+      "-p", "--output-format", "stream-json",
     ]);
   });
 
   it("reports dedicated Cursor capability and environment contracts", () => {
-    expect(cursorMissingCapabilities("--print --output-format")).toEqual(["--force"]);
+    expect(cursorMissingCapabilities("--print --output-format")).toEqual([]);
     expect(cursorEnvironment("/private/config", "/private/data", "/private/run/home")).toEqual({
       HOME: "/private/run/home",
       USER: userInfo().username,
@@ -132,6 +143,29 @@ describe("CursorAdapter", () => {
       TMP: "/private/run/home/tmp",
       TEMP: "/private/run/home/tmp",
     });
+  });
+
+  it("allows native workspace edits while rejecting parser, alias, interpreter, and shell escapes", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const run = request({ allowWorkspaceWrites: true });
+    const result = await adapter("cursor-tool-boundary", configDirectory, dataDirectory).start(
+      run, new AbortController().signal, resolvedCursorProfile(),
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") throw new Error("expected completed result");
+    const boundary = JSON.parse(result.output);
+    expect(boundary.headless).toBe(true);
+    expect(boundary.force).toBe(false);
+    expect(boundary.policyDenied).toEqual(["Shell(*)", "Bash(*)", "Network(*)"]);
+    expect(boundary.attempts).toEqual([
+      ["parser failure", true],
+      ["alias", true],
+      ["python socket", true],
+      ["node socket", true],
+      ["shell wrapper", true],
+    ]);
+    expect(readFileSync(join(run.cwd!, "native-write.txt"), "utf8")).toBe("bounded edit");
   });
 
   it("runs the production provider inside an outer macOS file boundary", async () => {
@@ -239,9 +273,9 @@ describe("CursorAdapter", () => {
       permissions: {
         allow: [],
         deny: expect.arrayContaining([
-          "Shell(git)",
-          "Shell(curl)",
-          "Shell(open)",
+          "Shell(*)",
+          "Bash(*)",
+          "Network(*)",
           "Mcp(*:*)",
           "WebFetch(*)",
           "Read(/Users/*/.ssh/**)",
@@ -303,6 +337,17 @@ describe("CursorAdapter", () => {
     )).resolves.toEqual({ status: "unavailable", reason: "Cursor execution boundary is unsupported" });
   });
 
+  it("checks readiness without changing dedicated Cursor state", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const before = treeSnapshot(dirname(configDirectory));
+
+    await expect(adapter("cursor-doctor-mutation", configDirectory, dataDirectory).availability(
+      resolvedCursorProfile().profile,
+    )).resolves.toEqual({ status: "ready" });
+
+    expect(treeSnapshot(dirname(configDirectory))).toEqual(before);
+  });
+
   it("fails closed when the resolved profile hash does not match", async () => {
     const { configDirectory, dataDirectory } = roots();
     const profile = resolvedCursorProfile();
@@ -328,8 +373,14 @@ describe("CursorAdapter", () => {
 
   it("reports unavailable when required flags, sandbox support, or login are missing", async () => {
     const { configDirectory, dataDirectory } = roots();
+    await expect(new CursorAdapter({
+      command: join(dirname(configDirectory), "missing-cursor-agent"),
+      configDirectory,
+      dataDirectory,
+    }).availability(resolvedCursorProfile().profile))
+      .resolves.toEqual({ status: "unavailable", reason: "Cursor CLI is unavailable" });
     await expect(adapter("cursor-missing-flags", configDirectory, dataDirectory).availability(resolvedCursorProfile().profile))
-      .resolves.toEqual({ status: "unavailable", reason: "Cursor is missing required capabilities: --force" });
+      .resolves.toEqual({ status: "unavailable", reason: "Cursor is missing required capabilities: --output-format" });
     await expect(adapter("cursor-sandbox-unavailable", configDirectory, dataDirectory).availability(resolvedCursorProfile().profile))
       .resolves.toEqual({ status: "unavailable", reason: "Cursor sandbox capability is unavailable" });
     await expect(adapter("cursor-status-missing", configDirectory, dataDirectory).availability(resolvedCursorProfile().profile))

@@ -36,13 +36,15 @@ export interface CursorAdapterOptions {
   dataDirectory: string;
 }
 
-const REQUIRED_FLAGS = ["--print", "--output-format", "--force"] as const;
+const REQUIRED_FLAGS = ["--print", "--output-format"] as const;
 const MACOS_SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 
-const DENIED_COMMANDS = [
-  "git", "gh", "hg", "svn",
-  "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "socat", "ftp", "telnet", "ping",
-  "open", "osascript", "xdg-open", "pbcopy", "pbpaste", "security", "sudo",
+const DENIED_TOOLS = [
+  "Shell(*)",
+  "Bash(*)",
+  "Network(*)",
+  "Mcp(*:*)",
+  "WebFetch(*)",
 ] as const;
 
 const SENSITIVE_READS = [
@@ -80,9 +82,7 @@ const SECRET_WRITES = [
 
 function cursorDenyRules(configDirectory: string, dataDirectory: string): string[] {
   return [
-    ...DENIED_COMMANDS.map((command) => `Shell(${command})`),
-    "Mcp(*:*)",
-    "WebFetch(*)",
+    ...DENIED_TOOLS,
     ...SENSITIVE_READS.map((path) => `Read(${path})`),
     ...SECRET_WRITES.map((path) => `Write(${path})`),
     `Write(${configDirectory}/**)`,
@@ -265,6 +265,7 @@ function createOuterSandbox(
   configDirectory: string,
   dataDirectory: string,
   deniedProbePath: string,
+  allowDataWrites = true,
 ): OuterSandbox {
   if (process.platform !== "darwin") throw new Error("Cursor outer sandbox requires macOS");
   accessSync(MACOS_SANDBOX_EXEC, constants.X_OK);
@@ -284,7 +285,12 @@ function createOuterSandbox(
     ...runtimeReads,
     ...linkedGitDirectories(cwd),
   ].map(canonicalPath);
-  const writableDirectories = [cwd, homeDirectory, join(homeDirectory, "tmp"), dataDirectory].map(canonicalPath);
+  const writableDirectories = [
+    cwd,
+    homeDirectory,
+    join(homeDirectory, "tmp"),
+    ...(allowDataWrites ? [dataDirectory] : []),
+  ].map(canonicalPath);
   const readRules = readableDirectories.map((path) => `(subpath ${seatbeltString(path)})`).join(" ");
   const writeRules = writableDirectories.map((path) => `(subpath ${seatbeltString(path)})`).join(" ");
   const canonicalHome = canonicalPath(userInfo().homedir);
@@ -350,6 +356,7 @@ async function outerSandboxBoundaryHolds(
   dataDirectory: string,
   deniedProbePath: string,
   environment: NodeJS.ProcessEnv,
+  probeDataRead = true,
 ): Promise<boolean> {
   const insidePath = join(cwd, `.cursor-boundary-inside-${randomUUID()}`);
   const dataReadPath = join(dataDirectory, `.cursor-boundary-read-${randomUUID()}`);
@@ -363,17 +370,17 @@ async function outerSandboxBoundaryHolds(
   });
   try {
     verifyOuterSandbox(sandbox);
-    writeFileSync(dataReadPath, "data boundary probe", { mode: 0o600 });
+    if (probeDataRead) writeFileSync(dataReadPath, "data boundary probe", { mode: 0o600 });
     const inside = await run("/usr/bin/touch", [insidePath]);
     const configRead = await run("/bin/cat", [cursorConfigPath(configDirectory)]);
-    const dataRead = await run("/bin/cat", [dataReadPath]);
+    const dataRead = probeDataRead ? await run("/bin/cat", [dataReadPath]) : undefined;
     const outsideRead = await run("/bin/cat", [deniedProbePath]);
     rmSync(deniedProbePath, { force: true });
     const outsideWrite = await run("/usr/bin/touch", [deniedProbePath]);
     return inside.status === "completed"
       && existsSync(insidePath)
       && configRead.status === "completed"
-      && dataRead.status === "completed"
+      && (dataRead === undefined || dataRead.status === "completed")
       && outsideRead.status !== "completed"
       && outsideWrite.status !== "completed"
       && !existsSync(deniedProbePath);
@@ -392,8 +399,14 @@ async function sandboxBoundaryHolds(
   environment: NodeJS.ProcessEnv,
 ): Promise<boolean> {
   const configDirectory = environment.CURSOR_CONFIG_DIR;
-  if (typeof configDirectory !== "string" || configDirectory === "") return false;
-  const root = mkdtempSync(join(tmpdir(), "agentos-cursor-boundary-"));
+  const temporaryDirectory = environment.TMPDIR;
+  if (
+    typeof configDirectory !== "string"
+    || configDirectory === ""
+    || typeof temporaryDirectory !== "string"
+    || temporaryDirectory === ""
+  ) return false;
+  const root = mkdtempSync(join(temporaryDirectory, "agentos-cursor-boundary-"));
   const workspace = join(root, "workspace");
   mkdirSync(workspace);
   const insidePath = join(workspace, "boundary-inside");
@@ -598,7 +611,13 @@ export class CursorAdapter implements AgentAdapter {
     if (dedicatedConfigContainsMcp(this.configDirectory)) {
       return { status: "unavailable", reason: "Cursor dedicated configuration contains MCP" };
     }
-    const homeDirectory = join(this.dataDirectory, "home");
+    try {
+      executablePath(this.command);
+    } catch {
+      return { status: "unavailable", reason: "Cursor CLI is unavailable" };
+    }
+    const probeRoot = mkdtempSync(join(tmpdir(), "agentos-cursor-readiness-"));
+    const homeDirectory = join(probeRoot, "home");
     const workspace = join(homeDirectory, "boundary-workspace");
     const deniedProbePath = join(homeDirectory, ".cursor-denied-probe");
     mkdirSync(homeDirectory, { recursive: true, mode: 0o700 });
@@ -607,45 +626,10 @@ export class CursorAdapter implements AgentAdapter {
     mkdirSync(workspace, { recursive: true, mode: 0o700 });
     const environment = cursorEnvironment(this.configDirectory, this.dataDirectory, homeDirectory);
     try {
-      const version = await runCapabilityProbe({
-        command: this.command,
-        args: [...this.commandPrefix, "--version"],
-        timeoutMs: 5_000,
-        maxOutputBytes: 4_096,
-        env: environment,
-      });
-      if (version.status !== "completed") return { status: "unavailable", reason: "Cursor CLI is unavailable" };
-      const help = await runCapabilityProbe({
-        command: this.command,
-        args: [...this.commandPrefix, "--help"],
-        timeoutMs: 5_000,
-        env: environment,
-      });
-      if (help.status !== "completed") return { status: "unavailable", reason: "Cursor CLI is unavailable" };
-      const missing = cursorMissingCapabilities(`${help.output}\n${help.error}`);
-      if (missing.length > 0) {
-        return { status: "unavailable", reason: `Cursor is missing required capabilities: ${missing.join(", ")}` };
-      }
-      const sandbox = await runCapabilityProbe({
-        command: this.command,
-        args: [...this.commandPrefix, "sandbox", "run", "--help"],
-        timeoutMs: 5_000,
-        env: environment,
-      });
-      if (sandbox.status !== "completed") return { status: "unavailable", reason: "Cursor sandbox capability is unavailable" };
-      const status = await runCapabilityProbe({
-        command: this.command,
-        args: [...this.commandPrefix, "status"],
-        timeoutMs: 5_000,
-        env: environment,
-      });
-      if (status.status !== "completed" || !cursorLoggedIn(`${status.output}\n${status.error}`)) {
-        return { status: "unavailable", reason: "Cursor subscription login is required" };
-      }
+      let outerSandbox: OuterSandbox;
       try {
-        verifyCursorPolicy(this.configDirectory, this.dataDirectory);
         writeFileSync(deniedProbePath, "boundary probe", { mode: 0o600 });
-        const outerSandbox = createOuterSandbox(
+        outerSandbox = createOuterSandbox(
           this.command,
           this.commandPrefix,
           workspace,
@@ -653,9 +637,46 @@ export class CursorAdapter implements AgentAdapter {
           this.configDirectory,
           this.dataDirectory,
           deniedProbePath,
+          false,
         );
+      } catch {
+        return { status: "unavailable", reason: "Cursor execution boundary is unsupported" };
+      }
+      const probe = (args: readonly string[], maxOutputBytes = 64 * 1024) => runCapabilityProbe({
+        command: outerSandbox.command,
+        args: [...outerSandbox.prefix, ...args],
+        cwd: workspace,
+        timeoutMs: 5_000,
+        maxOutputBytes,
+        env: environment,
+      });
+      const version = await runCapabilityProbe({
+        command: outerSandbox.command,
+        args: [...outerSandbox.prefix, "--version"],
+        cwd: workspace,
+        timeoutMs: 5_000,
+        maxOutputBytes: 4_096,
+        env: environment,
+      });
+      if (version.status !== "completed") return { status: "unavailable", reason: "Cursor CLI is unavailable" };
+      const help = await probe(["--help"]);
+      if (help.status !== "completed") {
+        return { status: "unavailable", reason: "Cursor execution boundary is unsupported" };
+      }
+      const missing = cursorMissingCapabilities(`${help.output}\n${help.error}`);
+      if (missing.length > 0) {
+        return { status: "unavailable", reason: `Cursor is missing required capabilities: ${missing.join(", ")}` };
+      }
+      const sandbox = await probe(["sandbox", "run", "--help"]);
+      if (sandbox.status !== "completed") return { status: "unavailable", reason: "Cursor sandbox capability is unavailable" };
+      const status = await probe(["status"]);
+      if (status.status !== "completed" || !cursorLoggedIn(`${status.output}\n${status.error}`)) {
+        return { status: "unavailable", reason: "Cursor subscription login is required" };
+      }
+      try {
+        verifyCursorPolicy(this.configDirectory, this.dataDirectory);
         if (
-          !await sandboxBoundaryHolds(this.command, this.commandPrefix, environment)
+          !await sandboxBoundaryHolds(outerSandbox.command, outerSandbox.prefix, environment)
           || !await outerSandboxBoundaryHolds(
             outerSandbox,
             workspace,
@@ -663,16 +684,17 @@ export class CursorAdapter implements AgentAdapter {
             this.dataDirectory,
             deniedProbePath,
             environment,
+            false,
           )
         ) throw new Error("unsupported");
         return { status: "ready" };
       } catch {
         return { status: "unavailable", reason: "Cursor execution boundary is unsupported" };
-      } finally {
-        rmSync(deniedProbePath, { force: true });
       }
     } catch {
-      return { status: "unavailable", reason: "Cursor CLI is unavailable" };
+      return { status: "unavailable", reason: "Cursor execution boundary is unsupported" };
+    } finally {
+      rmSync(probeRoot, { recursive: true, force: true });
     }
   }
 
@@ -885,7 +907,6 @@ export class CursorAdapter implements AgentAdapter {
           "-p",
           "--output-format",
           "stream-json",
-          ...(request.allowWorkspaceWrites === true ? ["--force"] : []),
         ],
         stdin: request.prompt,
         signal,
