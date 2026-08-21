@@ -12,6 +12,7 @@ export interface GitCommandBufferResult {
 
 export interface GitCommandOptions {
   env?: NodeJS.ProcessEnv;
+  stdin?: string | Buffer;
   timeoutMs?: number;
 }
 
@@ -20,7 +21,7 @@ export class GitCommandRunner {
 
   run(cwd: string, args: readonly string[], options: GitCommandOptions = {}): Promise<GitCommandResult> {
     return new Promise((resolve, reject) => {
-      execFile("git", args, {
+      const child = execFile("git", args, {
         cwd,
         encoding: "utf8",
         env: options.env,
@@ -30,12 +31,13 @@ export class GitCommandRunner {
         if (error) reject(error);
         else resolve({ stdout, stderr });
       });
+      if (options.stdin !== undefined) child.stdin?.end(options.stdin);
     });
   }
 
   runBuffer(cwd: string, args: readonly string[], options: GitCommandOptions = {}): Promise<GitCommandBufferResult> {
     return new Promise((resolve, reject) => {
-      execFile("git", args, {
+      const child = execFile("git", args, {
         cwd,
         encoding: "buffer",
         env: options.env,
@@ -45,6 +47,7 @@ export class GitCommandRunner {
         if (error) reject(error);
         else resolve({ stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) });
       });
+      if (options.stdin !== undefined) child.stdin?.end(options.stdin);
     });
   }
 }

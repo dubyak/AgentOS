@@ -4280,6 +4280,14 @@ export class AgentRepository {
     return this.redact(value);
   }
 
+  bytesAreSafeForPersistence(value: Buffer): boolean {
+    if (this.sensitiveValues.some((sensitive) => (
+      sensitive.length > 0 && value.includes(Buffer.from(sensitive, "utf8"))
+    ))) return false;
+    const ascii = value.toString("latin1");
+    return redactForPersistence(ascii) === ascii;
+  }
+
   recordWorkerFailure(
     scope: string,
     error: unknown,

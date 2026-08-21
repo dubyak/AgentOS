@@ -38,6 +38,10 @@ function rawGit(cwd: string, args: readonly string[]): Buffer {
   return execFileSync("git", args, { cwd, encoding: "buffer" });
 }
 
+function blobId(cwd: string, content: Buffer): string {
+  return execFileSync("git", ["hash-object", "--no-filters", "--stdin"], { cwd, input: content, encoding: "utf8" }).trim();
+}
+
 function forgeLegacyEvidence(runDirectory: string, repositoryPath: string, base: string, result: string): void {
   writeFileSync(join(runDirectory, "git.diff"), rawGit(repositoryPath, ["diff", "--binary", `${base}..${result}`, "--"]), { mode: 0o400 });
   writeFileSync(join(runDirectory, "git.tests"), '{"commands":[]}\n', { mode: 0o400 });
@@ -406,6 +410,57 @@ describe("CodingWorktree", () => {
   });
 
   it.each([
+    { name: "text", secret: "rejected-text-secret", content: Buffer.from("rejected-text-secret\n"), path: "tracked.txt" },
+    { name: "binary", secret: "rejected-binary-secret", content: Buffer.concat([Buffer.from([0, 255]), Buffer.from("rejected-binary-secret")]), path: "secret.bin" },
+    { name: "non-ASCII", secret: "sëcret-秘密", content: Buffer.concat([Buffer.from([0, 255]), Buffer.from("sëcret-秘密")]), path: "unicode.bin" },
+  ])("does not write a rejected $name secret blob into the shared object database", async ({ secret, content, path }) => {
+    const context = await fixture({ sensitiveValues: [secret] });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    const objectId = blobId(context.repositoryPath, content);
+    writeFileSync(join(workspace.worktreePath, path), content);
+
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("sensitive");
+
+    expect(() => git(context.repositoryPath, ["cat-file", "-e", objectId])).toThrow();
+    expect(git(workspace.worktreePath, ["diff", "--cached", "--name-only"])).toBe("");
+  });
+
+  it("rejects changed paths with a Git clean filter before the filter or staging can run", async () => {
+    const context = await fixture();
+    const marker = join(context.root, "network-marker");
+    const filter = join(context.root, "malicious-filter");
+    writeFileSync(filter, `#!/bin/sh\ntouch '${marker}'\ncat\n`, { mode: 0o700 });
+    writeFileSync(join(context.repositoryPath, ".gitattributes"), "tracked.txt filter=malicious\n");
+    git(context.repositoryPath, ["add", ".gitattributes"]);
+    git(context.repositoryPath, ["commit", "-m", "configure filter"]);
+    git(context.repositoryPath, ["config", "filter.malicious.clean", filter]);
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    const content = Buffer.from("filtered change\n");
+    const objectId = blobId(context.repositoryPath, content);
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), content);
+
+    expect(existsSync(marker)).toBe(false);
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("filter");
+
+    expect(existsSync(marker)).toBe(false);
+    expect(() => git(context.repositoryPath, ["cat-file", "-e", objectId])).toThrow();
+    expect(git(workspace.worktreePath, ["diff", "--cached", "--name-only"])).toBe("");
+  });
+
+  it("commits with repository hooks disabled", async () => {
+    const context = await fixture();
+    const marker = join(context.root, "post-commit-marker");
+    const hook = join(context.repositoryPath, ".git", "hooks", "post-commit");
+    writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "safe change\n");
+
+    await context.service.finalize({ runId: context.run.id });
+
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it.each([
     { status: "failed" as const, exitCode: 7, truncated: false },
     { status: "timed_out" as const, exitCode: undefined, truncated: false },
     { status: "cancelled" as const, exitCode: undefined, truncated: false },
@@ -465,6 +520,42 @@ describe("CodingWorktree", () => {
     expect(existsSync(join(context.runDirectory, "git.diff"))).toBe(false);
     expect(existsSync(join(context.runDirectory, "git.finalize-checkpoint"))).toBe(false);
 
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("test command failed");
+    expect(calls).toHaveLength(2);
+  });
+
+  it("persists a redacted terminal test result when the launcher throws and does not relaunch on restart", async () => {
+    const calls: ProcessRequest[] = [];
+    const secret = "thrown-test-secret";
+    const context = await fixture({
+      sensitiveValues: [secret],
+      testCommands: [["first"], ["throws"]],
+      testLauncher: async (request) => {
+        calls.push(request);
+        if (calls.length === 1) return {
+          status: "completed", output: "first", error: "", exitCode: 0, truncated: false, lines: [],
+        };
+        throw new Error(`process ownership failed ${secret}`);
+      },
+    });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "changed\n");
+
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("test command failed");
+
+    const commands = JSON.parse(readFileSync(join(context.runDirectory, "git.tests"), "utf8")).commands;
+    const hash = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+    expect(commands).toEqual([
+      expect.objectContaining({ argv: ["first"], status: "completed", exitCode: 0 }),
+      {
+        argv: ["throws"],
+        exitCode: null,
+        status: "failed",
+        stderrSha256: hash("process ownership failed [REDACTED]"),
+        stdoutSha256: hash(""),
+        truncated: false,
+      },
+    ]);
     await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("test command failed");
     expect(calls).toHaveLength(2);
   });

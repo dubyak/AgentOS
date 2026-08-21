@@ -125,17 +125,28 @@ async function runTest(
   launch: (request: ProcessRequest) => Promise<ProcessResult>,
   sanitize: (value: string) => string,
 ): Promise<TestResult> {
-  const result = await launch({
-    command: "cursor-agent",
-    args: ["sandbox", "run", "--sandbox", "--allow-paths", testHome, ...argv],
-    stdin: "",
-    signal,
-    cwd,
-    env: { HOME: testHome },
-    maxOutputBytes: OUTPUT_LIMIT,
-    timeoutMs: TEST_TIMEOUT_MS,
-    killGraceMs: 100,
-  });
+  let result: ProcessResult;
+  try {
+    result = await launch({
+      command: "cursor-agent",
+      args: ["sandbox", "run", "--sandbox", "--allow-paths", testHome, ...argv],
+      stdin: "",
+      signal,
+      cwd,
+      env: { HOME: testHome },
+      maxOutputBytes: OUTPUT_LIMIT,
+      timeoutMs: TEST_TIMEOUT_MS,
+      killGraceMs: 100,
+    });
+  } catch (error) {
+    result = {
+      status: "failed",
+      output: "",
+      error: error instanceof Error ? error.message : String(error),
+      truncated: false,
+      lines: [],
+    };
+  }
   return {
     argv,
     exitCode: result.exitCode ?? null,
@@ -442,21 +453,29 @@ export class CodingWorktree {
   }
 
   private async assertChangedPaths(worktreePath: string, requireChanges: boolean): Promise<void> {
-    const outputs = await Promise.all([
-      this.git.runBuffer(worktreePath, ["diff", "--name-only", "-z", "HEAD", "--"]),
+    const [trackedOutput, untrackedOutput] = await Promise.all([
+      this.git.runBuffer(worktreePath, ["ls-files", "--cached", "-z", "--"]),
       this.git.runBuffer(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--"]),
     ]);
-    const paths = outputs.flatMap(({ stdout }) => {
-      const result: Buffer[] = [];
-      let start = 0;
-      for (let index = 0; index < stdout.length; index += 1) {
-        if (stdout[index] !== 0) continue;
-        if (index > start) result.push(stdout.subarray(start, index));
-        start = index + 1;
-      }
-      if (start < stdout.length) result.push(stdout.subarray(start));
-      return result;
-    });
+    const tracked = this.nullFields(trackedOutput.stdout);
+    const untracked = this.nullFields(untrackedOutput.stdout);
+    const externalFilters = await this.externalFilters(worktreePath, [...tracked, ...untracked]);
+    for (const path of untracked) {
+      if (externalFilters.has(path.toString("base64"))) throw new Error("Changed path uses an external Git filter");
+    }
+    const neutralFilters = [...new Set(externalFilters.values())].flatMap((filter) => [
+      "-c", `filter.${filter}.clean=cat`,
+      "-c", `filter.${filter}.smudge=cat`,
+      "-c", `filter.${filter}.process=`,
+      "-c", `filter.${filter}.required=false`,
+    ]);
+    const modified = this.nullFields((await this.git.runBuffer(worktreePath, [
+      ...neutralFilters, "diff", "--name-only", "-z", "HEAD", "--",
+    ])).stdout);
+    for (const path of modified) {
+      if (externalFilters.has(path.toString("base64"))) throw new Error("Changed path uses an external Git filter");
+    }
+    const paths = [...modified, ...untracked];
     if (requireChanges && paths.length === 0) throw new Error("Coding worktree has no changes");
     const root = realpathSync(worktreePath);
     const rootBytes = Buffer.from(root);
@@ -483,6 +502,42 @@ export class CodingWorktree {
         }
       }
     }
+  }
+
+  private nullFields(output: Buffer): Buffer[] {
+    const fields: Buffer[] = [];
+    let start = 0;
+    for (let index = 0; index < output.length; index += 1) {
+      if (output[index] !== 0) continue;
+      if (index > start) fields.push(output.subarray(start, index));
+      start = index + 1;
+    }
+    if (start < output.length) fields.push(output.subarray(start));
+    return fields;
+  }
+
+  private async externalFilters(worktreePath: string, paths: readonly Buffer[]): Promise<Map<string, string>> {
+    const external = new Map<string, string>();
+    if (paths.length === 0) return external;
+    const output = (await this.git.runBuffer(
+      worktreePath,
+      ["check-attr", "-z", "--stdin", "filter"],
+      { stdin: Buffer.concat(paths.flatMap((path) => [path, Buffer.from([0])])) },
+    )).stdout;
+    const fields = this.nullFields(output);
+    if (fields.length !== paths.length * 3) throw new Error("Git filter attribute evidence is invalid");
+    for (let index = 0; index < paths.length; index += 1) {
+      const offset = index * 3;
+      if (!fields[offset]!.equals(paths[index]!) || fields[offset + 1]!.toString("ascii") !== "filter") {
+        throw new Error("Git filter attribute evidence is invalid");
+      }
+      const value = fields[offset + 2]!.toString("ascii");
+      if (value !== "unspecified" && value !== "unset") {
+        if (!/^[A-Za-z0-9._-]+$/.test(value)) throw new Error("Git filter attribute is unsafe");
+        external.set(paths[index]!.toString("base64"), value);
+      }
+    }
+    return external;
   }
 
   private async requiredGitIdentity(worktreePath: string): Promise<void> {
@@ -534,7 +589,18 @@ export class CodingWorktree {
 
   private async unstagedDiff(workspace: CodingWorkspaceRecord): Promise<Buffer> {
     const root = mkdtempSync(join(dirname(workspace.worktreePath), ".scan-index-"));
-    const env = { ...process.env, GIT_INDEX_FILE: join(root, "index") };
+    const privateObjects = join(root, "objects");
+    mkdirSync(privateObjects, { mode: 0o700 });
+    const objectPath = realpathSync(resolve(
+      workspace.worktreePath,
+      (await this.git.run(workspace.worktreePath, ["rev-parse", "--git-path", "objects"])).stdout.trim(),
+    ));
+    const env = {
+      ...process.env,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: objectPath,
+      GIT_INDEX_FILE: join(root, "index"),
+      GIT_OBJECT_DIRECTORY: privateObjects,
+    };
     try {
       await this.git.run(workspace.worktreePath, ["read-tree", workspace.baseCommit], { env });
       await this.git.run(workspace.worktreePath, ["add", "-A", "--"], { env });
@@ -550,8 +616,7 @@ export class CodingWorktree {
   }
 
   private assertSafeEvidence(value: Buffer): void {
-    const bytes = value.toString("latin1");
-    if (this.repository.sanitizeForPersistence(bytes) !== bytes) {
+    if (!this.repository.bytesAreSafeForPersistence(value)) {
       throw new Error("Coding diff contains sensitive data");
     }
   }
@@ -737,9 +802,14 @@ export class CodingWorktree {
     if (tree !== checkpoint.resultTree || !stagedDiff.equals(diff)) {
       throw new Error("Checkpointed coding index changed before commit");
     }
-    await this.git.run(workspace.worktreePath, [
-      "commit", "-m", `AgentOS result for ${workspace.workItemId}`,
-    ]);
+    const hooks = mkdtempSync(join(dirname(workspace.worktreePath), ".empty-hooks-"));
+    try {
+      await this.git.run(workspace.worktreePath, [
+        "-c", `core.hooksPath=${hooks}`, "commit", "-m", `AgentOS result for ${workspace.workItemId}`,
+      ]);
+    } finally {
+      rmSync(hooks, { recursive: true, force: true });
+    }
     const resultCommit = (await this.git.run(workspace.worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
     await this.verifyResultCommit(workspace, resultCommit, checkpoint);
     const committedDiff = (await this.git.runBuffer(workspace.worktreePath, [
