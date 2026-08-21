@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { CodingWorktree } from "../src/git/coding-worktree.js";
-import { GitCommandRunner } from "../src/git/command.js";
+import { GitCommandRunner, type GitCommandOptions } from "../src/git/command.js";
 import { GitApplyAction } from "../src/git/git-apply.js";
 import { RepositoryInspector } from "../src/git/repository-inspector.js";
 import type { AgentAdapter, AgentRequest, AgentResult } from "../src/runner/adapter.js";
@@ -30,14 +30,14 @@ function git(cwd: string, args: readonly string[]): string {
 class RecordingGitRunner extends GitCommandRunner {
   readonly commands: string[][] = [];
 
-  override async run(cwd: string, args: readonly string[]) {
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
     this.commands.push([...args]);
-    return super.run(cwd, args);
+    return super.run(cwd, args, options);
   }
 
-  override async runBuffer(cwd: string, args: readonly string[]) {
+  override async runBuffer(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
     this.commands.push([...args]);
-    return super.runBuffer(cwd, args);
+    return super.runBuffer(cwd, args, options);
   }
 }
 
