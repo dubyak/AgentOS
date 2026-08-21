@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer as createNetServer } from "node:net";
 import { homedir } from "node:os";
@@ -29,6 +29,7 @@ import {
 import { runCapabilityProbe } from "./runner/process.js";
 import { defaultAdapterRegistry } from "./runner/adapter-registry.js";
 import { defaultProfileRegistry } from "./runner/profile-registry.js";
+import { cursorEnvironment } from "./runner/cursor-adapter.js";
 
 export interface CliIo {
   stdout: Pick<NodeJS.WriteStream, "write">;
@@ -40,6 +41,14 @@ export interface CliDependencies {
   fetch: typeof fetch;
   openUrl(url: string): Promise<void>;
   runtime(): RuntimeConfig;
+  runCommand?(request: CliCommandRequest): Promise<void>;
+}
+
+export interface CliCommandRequest {
+  command: string;
+  args: readonly string[];
+  env: NodeJS.ProcessEnv;
+  interactive: boolean;
 }
 
 export function platformOpenCommand(
@@ -64,7 +73,39 @@ const defaultCliDependencies: CliDependencies = {
   fetch: globalThis.fetch,
   openUrl,
   runtime: ensureRuntime,
+  runCommand: launchCliCommand,
 };
+
+async function launchCliCommand(request: CliCommandRequest): Promise<void> {
+  if (request.interactive) {
+    const environment: NodeJS.ProcessEnv = {};
+    for (const name of ["PATH", "TERM", "COLORTERM", "LANG", "LC_ALL", "NO_COLOR", "SHELL", "TMP", "TMPDIR", "TEMP"]) {
+      const value = process.env[name];
+      if (value !== undefined) environment[name] = value;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(request.command, request.args, {
+        env: { ...environment, ...request.env },
+        shell: false,
+        stdio: "inherit",
+      });
+      child.once("error", reject);
+      child.once("exit", (code, signal) => {
+        if (code === 0 && signal === null) resolve();
+        else reject(new Error(`${request.command} ${request.args.join(" ")} failed`));
+      });
+    });
+    return;
+  }
+  const result = await runCapabilityProbe({
+    command: request.command,
+    args: request.args,
+    timeoutMs: 5_000,
+    maxOutputBytes: 64 * 1024,
+    env: request.env,
+  });
+  if (result.status !== "completed") throw new Error(`${request.command} ${request.args.join(" ")} failed`);
+}
 
 interface DoctorCheck {
   ok: boolean;
@@ -194,6 +235,17 @@ async function adapterStatus(name: "codex" | "claude"): Promise<AdapterProbe> {
   return { ok: true, status: "ready", authMode: "subscription" };
 }
 
+function cursorDoctorStatus(availability: { status: string; reason?: string } | undefined): AdapterProbe {
+  if (availability?.status === "ready") return { ok: true, status: "ready", authMode: "subscription" };
+  if (availability?.reason === "Cursor subscription login is required") {
+    return { ok: false, status: "login_required" };
+  }
+  if (availability?.reason === "Cursor CLI is unavailable" || availability === undefined) {
+    return { ok: false, status: "unavailable" };
+  }
+  return { ok: false, status: "unsupported" };
+}
+
 async function probeAgentOS(
   secret: string | undefined,
   fetcher: typeof fetch = globalThis.fetch,
@@ -273,15 +325,20 @@ async function doctor(io: CliIo): Promise<number> {
     } catch {}
   }
   const port = await portCheck(DEFAULT_HOST, DEFAULT_PORT, installSecret);
+  const cursorProfileReadyForProbe = existsSync(paths.cursorConfigDirectory) && existsSync(paths.cursorDataDirectory);
   const [codexStatus, claudeStatus, profileAvailability] = await Promise.all([
     adapterStatus("codex"),
     adapterStatus("claude"),
-    defaultAdapterRegistry.availabilitySnapshot(defaultProfileRegistry.profiles),
+    defaultAdapterRegistry.availabilitySnapshot(defaultProfileRegistry.profiles.filter((profile) => (
+      profile.id !== "cursor_local" || cursorProfileReadyForProbe
+    ))),
   ]);
+  const cursorStatus = cursorDoctorStatus(profileAvailability.cursor_local);
   const availableAdapters: Record<string, boolean> = {
     fake: true,
     codex: codexStatus.ok,
     claude: claudeStatus.ok,
+    cursor: cursorStatus.ok,
   };
   const required = requiredAdapters();
   const missing = required.filter((name) => availableAdapters[name] !== true);
@@ -294,6 +351,7 @@ async function doctor(io: CliIo): Promise<number> {
       fake: { ok: true, status: "ready", authMode: "built_in" },
       codex: codexStatus,
       claude: claudeStatus,
+      cursor: cursorStatus,
     },
   };
   const profiles = defaultProfileRegistry.profiles.map((profile) => {
@@ -367,6 +425,15 @@ async function openAgentOS(secret: string, dependencies: CliDependencies): Promi
   await dependencies.openUrl(`${CANONICAL_ORIGIN}/#pair=${body.pairingToken}`);
 }
 
+async function loginCursor(dependencies: CliDependencies): Promise<void> {
+  const runtime = dependencies.runtime();
+  const environment = cursorEnvironment(runtime.cursorConfigDirectory, runtime.cursorDataDirectory);
+  const runCommand = dependencies.runCommand ?? launchCliCommand;
+  await runCommand({ command: "cursor-agent", args: ["login"], env: environment, interactive: true });
+  await runCommand({ command: "cursor-agent", args: ["sandbox", "enable"], env: environment, interactive: false });
+  await runCommand({ command: "cursor-agent", args: ["status"], env: environment, interactive: false });
+}
+
 export async function runCli(
   argv: readonly string[],
   io: CliIo = { stdout: process.stdout, stderr: process.stderr, readStdin: readProcessStdin },
@@ -381,6 +448,10 @@ export async function runCli(
     }
     case "start":
       await runUntilSignalled({ logger: true });
+      return 0;
+    case "login":
+      if (args.length !== 1 || args[0] !== "cursor") throw new Error("Usage: agentos login cursor");
+      await loginCursor(dependencies);
       return 0;
     case "ingest": {
       if (args[0] !== "--json" || args[1] !== "-" || args.length !== 2) {
@@ -461,7 +532,7 @@ export async function runCli(
       return doctor(io);
     default:
       io.stderr.write(
-        "Usage: agentos <start|open|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
+        "Usage: agentos <start|open|login|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
       );
       return 1;
   }

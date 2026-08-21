@@ -414,25 +414,34 @@ if (mode === "success") {
   "cursor-sandbox-unavailable",
   "cursor-enable-unavailable",
   "cursor-enable-mcp",
+  "cursor-doctor-ready",
+  "cursor-doctor-login-required",
+  "cursor-doctor-unsupported",
+  "cursor-doctor-unavailable",
 ].includes(mode)) {
   const invocationFile = process.argv[3]?.endsWith(".json") ? process.argv[3] : undefined;
   const commandArgs = process.argv.slice(invocationFile === undefined ? 3 : 4);
   if (commandArgs.includes("--version")) {
-    process.stdout.write("Cursor Agent 1.0.0\n");
+    if (mode === "cursor-doctor-unavailable") {
+      process.stderr.write("Cursor unavailable\n");
+      process.exitCode = 1;
+    } else {
+      process.stdout.write("Cursor Agent 1.0.0\n");
+    }
   } else if (commandArgs.includes("--help")) {
     if (commandArgs.includes("sandbox") && mode === "cursor-sandbox-unavailable") {
       process.stderr.write("sandbox unavailable\n");
       process.exitCode = 1;
     } else if (commandArgs.includes("sandbox")) {
       process.stdout.write("sandbox run\n");
-    } else if (mode === "cursor-missing-flags") {
+    } else if (mode === "cursor-missing-flags" || mode === "cursor-doctor-unsupported") {
       process.stdout.write("--print --output-format\n");
     } else {
       process.stdout.write("--print --output-format --force\n");
     }
   } else if (commandArgs.includes("status")) {
-    process.stdout.write(JSON.stringify({ loggedIn: mode !== "cursor-status-missing" }) + "\n");
-    if (mode === "cursor-status-missing") process.exitCode = 1;
+    process.stdout.write(JSON.stringify({ loggedIn: mode !== "cursor-status-missing" && mode !== "cursor-doctor-login-required" }) + "\n");
+    if (mode === "cursor-status-missing" || mode === "cursor-doctor-login-required") process.exitCode = 1;
   } else if (commandArgs.includes("sandbox") && commandArgs.includes("enable")) {
     if (mode === "cursor-enable-unavailable") {
       process.stderr.write("sandbox enable failed\n");

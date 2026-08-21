@@ -32,6 +32,7 @@ The Phase 7 acceptance guard fails before Node fixture code can use `fetch`, TCP
 ```bash
 ./scripts/agentos doctor
 AGENTOS_REQUIRED_ADAPTERS="codex,claude" ./scripts/agentos doctor
+AGENTOS_REQUIRED_ADAPTERS=cursor ./scripts/agentos doctor
 ```
 
 AgentOS uses provider subscription sessions by default. Check or establish them interactively before starting the service:
@@ -42,9 +43,13 @@ codex login                 # only when status reports no login
 
 claude auth status
 claude                      # then use /login when login is required
+
+./scripts/agentos login cursor
 ```
 
 `doctor` reports one of four provider states under `adapters.details`: `ready`, `login_required`, `unsupported`, or `unavailable`. A ready provider also reports `subscription` or `api_key` as its authentication mode. The command never initiates login.
+
+Cursor browser login uses AgentOS's dedicated Cursor configuration and data directories. Its browser session is separate from, and does not reuse, personal Cursor state.
 
 Codex subscription runs let the Codex parent process use the existing `CODEX_HOME`, but model-generated commands receive an isolated `HOME`, no inherited shell environment, ignored user config and rules, and a permission profile that denies reads outside the run workspace except for minimal system runtime paths. Codex runs are ephemeral.
 

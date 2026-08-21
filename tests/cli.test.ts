@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
@@ -81,7 +81,78 @@ function testIo() {
   };
 }
 
+function runDoctorWithCursorStatus(status: "ready" | "login_required" | "unsupported" | "unavailable") {
+  const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-cursor-"));
+  cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+  const dataDirectory = join(parent, "runtime");
+  const binDirectory = join(parent, "bin");
+  mkdirSync(binDirectory);
+  const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+  openDatabase(config.databasePath).close();
+
+  const mode = {
+    ready: "cursor-doctor-ready",
+    login_required: "cursor-doctor-login-required",
+    unsupported: "cursor-doctor-unsupported",
+    unavailable: "cursor-doctor-unavailable",
+  }[status];
+  const cursorAgent = join(binDirectory, "cursor-agent");
+  writeFileSync(cursorAgent, `#!/bin/sh\nexec ${process.execPath} ${join(process.cwd(), "tests", "fixtures", "fake-agent.mjs")} ${mode} "$@"\n`);
+  chmodSync(cursorAgent, 0o755);
+
+  const result = runCli(dataDirectory, ["doctor"], undefined, {
+    AGENTOS_REQUIRED_ADAPTERS: "fake",
+    PATH: binDirectory,
+  });
+  return JSON.parse(result.stdout);
+}
+
 describe("CLI", () => {
+  it("runs Cursor browser login and enables sandbox in the dedicated profile", async () => {
+    const { io } = testIo();
+    const commands: Array<{ args: readonly string[]; env: NodeJS.ProcessEnv }> = [];
+    const dedicatedCursorEnvironment = {
+      HOME: userInfo().homedir,
+      USER: userInfo().username,
+      CURSOR_CONFIG_DIR: "/private/agentos/providers/cursor/config",
+      CURSOR_DATA_DIR: "/private/agentos/providers/cursor/data",
+    };
+
+    const result = await runCliDirect(["login", "cursor"], io, {
+      runtime: () => ({
+        runtimeDirectory: "/private/agentos",
+        databasePath: "/private/agentos/agentos.sqlite",
+        secretPath: "/private/agentos/install-secret",
+        cursorConfigDirectory: "/private/agentos/providers/cursor/config",
+        cursorDataDirectory: "/private/agentos/providers/cursor/data",
+        secret: "unused",
+      }),
+      fetch: globalThis.fetch,
+      async openUrl() {},
+      async runCommand({ args, env }: { args: readonly string[]; env: NodeJS.ProcessEnv }) {
+        commands.push({ args, env });
+      },
+    });
+
+    expect(result).toBe(0);
+    expect(commands).toEqual([
+      { args: ["login"], env: dedicatedCursorEnvironment },
+      { args: ["sandbox", "enable"], env: dedicatedCursorEnvironment },
+      { args: ["status"], env: dedicatedCursorEnvironment },
+    ]);
+  });
+
+  it.each([
+    ["ready", true],
+    ["login_required", false],
+    ["unsupported", false],
+    ["unavailable", false],
+  ] as const)("reports Cursor doctor status %s without credentials", (status, ok) => {
+    const body = runDoctorWithCursorStatus(status);
+    expect(body.adapters.details.cursor).toMatchObject({ status, ok });
+    expect(JSON.stringify(body)).not.toMatch(/api.?key|access.?token|refresh.?token/i);
+  });
+
   it("opens a one-time pairing URL without putting the install secret in the URL", async () => {
     const pairingToken = "b".repeat(64);
     const installSecret = "cli-open-install-secret";
@@ -721,7 +792,7 @@ fi
         id: "cursor_local",
         version: "1.0.0",
         readiness: "unavailable",
-        reason: "Adapter cursor_agent_cli is not registered",
+        reason: "Cursor CLI is unavailable",
         capabilities: ["planning", "synthesis", "coding", "execution", "research", "public_web_read", "slack_draft", "meeting_followup", "presentation", "strategy", "article_writing", "obsidian_manifest"],
         providerFamily: "cursor",
         executionLocation: "local",
