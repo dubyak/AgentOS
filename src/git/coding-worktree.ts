@@ -6,10 +6,12 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  mkdtempSync,
   mkdirSync,
   openSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -52,9 +54,11 @@ export interface CodingEvidence {
 
 interface TestResult {
   argv: readonly string[];
-  exitCode: number;
+  exitCode: number | null;
+  status: ProcessResult["status"];
   stdoutSha256: string;
   stderrSha256: string;
+  truncated: boolean;
 }
 
 interface FinalizeCheckpoint {
@@ -119,6 +123,7 @@ async function runTest(
   argv: readonly string[],
   signal: AbortSignal,
   launch: (request: ProcessRequest) => Promise<ProcessResult>,
+  sanitize: (value: string) => string,
 ): Promise<TestResult> {
   const result = await launch({
     command: "cursor-agent",
@@ -131,15 +136,22 @@ async function runTest(
     timeoutMs: TEST_TIMEOUT_MS,
     killGraceMs: 100,
   });
-  if (result.status !== "completed" || result.exitCode !== 0 || result.truncated) {
-    throw new Error(`Repository test command failed: ${result.status}`);
-  }
   return {
     argv,
-    exitCode: 0,
-    stdoutSha256: sha256(Buffer.from(result.output)),
-    stderrSha256: sha256(Buffer.from(result.error)),
+    exitCode: result.exitCode ?? null,
+    status: result.status,
+    stdoutSha256: sha256(Buffer.from(sanitize(result.output))),
+    stderrSha256: sha256(Buffer.from(sanitize(result.error))),
+    truncated: result.truncated,
   };
+}
+
+function failedTest(result: TestResult): boolean {
+  return result.status !== "completed" || result.exitCode !== 0 || result.truncated;
+}
+
+function testEvidence(results: readonly TestResult[]): Buffer {
+  return Buffer.from(`${canonicalJson({ commands: results })}\n`);
 }
 
 export class CodingWorktree {
@@ -255,23 +267,39 @@ export class CodingWorktree {
     const checkpointPath = this.evidencePaths(workspace).checkpointPath;
     if (pathExists(checkpointPath)) return this.commitCheckpointed(workspace);
 
+    const { diffPath, testEvidencePath } = this.evidencePaths(workspace);
+    this.rejectIncompleteTestEvidence(testEvidencePath);
+
     const results: TestResult[] = [];
     const testHome = this.testHome(workspace);
     const signal = input.signal ?? new AbortController().signal;
     for (const command of registered.testCommands) {
-      results.push(await runTest(workspace.worktreePath, testHome, command, signal, this.launchTest));
+      const result = await runTest(
+        workspace.worktreePath,
+        testHome,
+        command,
+        signal,
+        this.launchTest,
+        (value) => String(this.repository.sanitizeForPersistence(value)),
+      );
+      results.push(result);
+      if (failedTest(result)) {
+        writeImmutable(testEvidencePath, testEvidence(results));
+        throw new Error(`Repository test command failed: ${result.status}`);
+      }
     }
     await this.verifyWorktree(workspace, workspace.baseCommit);
     this.assertNoMcp(workspace.worktreePath);
     await this.assertChangedPaths(workspace.worktreePath, true);
 
-    const testBytes = Buffer.from(`${canonicalJson({ commands: results })}\n`);
+    const testBytes = testEvidence(results);
+    const expectedDiff = await this.unstagedDiff(workspace);
+    if (expectedDiff.length === 0) throw new Error("Coding worktree has no changes");
     await this.git.run(workspace.worktreePath, ["add", "-A", "--"]);
     const stagedDiff = (await this.git.runBuffer(workspace.worktreePath, [
       "diff", "--cached", "--binary", workspace.baseCommit, "--",
     ])).stdout;
-    if (stagedDiff.length === 0) throw new Error("Coding worktree has no changes");
-    const { diffPath, testEvidencePath } = this.evidencePaths(workspace);
+    if (!stagedDiff.equals(expectedDiff)) throw new Error("Coding worktree changed during finalization");
     writeImmutable(diffPath, stagedDiff);
     writeImmutable(testEvidencePath, testBytes);
     const resultTree = (await this.git.run(workspace.worktreePath, ["write-tree"])).stdout.trim();
@@ -476,6 +504,80 @@ export class CodingWorktree {
       testEvidencePath: join(runRoot, "git.tests"),
       checkpointPath: join(runRoot, "git.finalize-checkpoint"),
     };
+  }
+
+  private rejectIncompleteTestEvidence(path: string): void {
+    if (!pathExists(path)) return;
+    let parsed: unknown;
+    try {
+      const content = physicalFile(path).toString("utf8");
+      parsed = JSON.parse(content);
+      if (`${canonicalJson(parsed)}\n` !== content) throw new Error();
+    } catch {
+      throw new Error("AgentOS test evidence exists without a finalize checkpoint");
+    }
+    const commands = (parsed as { commands?: unknown }).commands;
+    if (Array.isArray(commands)) {
+      const failed = commands.find((command) => (
+        command !== null
+        && typeof command === "object"
+        && (
+          (command as TestResult).status !== "completed"
+          || (command as TestResult).exitCode !== 0
+          || (command as TestResult).truncated === true
+        )
+      )) as TestResult | undefined;
+      if (failed !== undefined) throw new Error(`Repository test command failed: ${failed.status}`);
+    }
+    throw new Error("AgentOS test evidence exists without a finalize checkpoint");
+  }
+
+  private async unstagedDiff(workspace: CodingWorkspaceRecord): Promise<Buffer> {
+    const root = mkdtempSync(join(dirname(workspace.worktreePath), ".scan-index-"));
+    const env = { ...process.env, GIT_INDEX_FILE: join(root, "index") };
+    try {
+      await this.git.run(workspace.worktreePath, ["read-tree", workspace.baseCommit], { env });
+      await this.git.run(workspace.worktreePath, ["add", "-A", "--"], { env });
+      const diff = (await this.git.runBuffer(workspace.worktreePath, [
+        "diff", "--cached", "--binary", workspace.baseCommit, "--",
+      ], { env })).stdout;
+      this.assertSafeEvidence(diff);
+      await this.assertSafeChangedBlobs(workspace, env);
+      return diff;
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  private assertSafeEvidence(value: Buffer): void {
+    const bytes = value.toString("latin1");
+    if (this.repository.sanitizeForPersistence(bytes) !== bytes) {
+      throw new Error("Coding diff contains sensitive data");
+    }
+  }
+
+  private async assertSafeChangedBlobs(
+    workspace: CodingWorkspaceRecord,
+    env: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    const raw = (await this.git.runBuffer(workspace.worktreePath, [
+      "diff", "--cached", "--raw", "-z", workspace.baseCommit, "--",
+    ], { env })).stdout.toString("latin1").split("\0");
+    const blobs = new Set<string>();
+    for (let index = 0; index < raw.length - 1;) {
+      const header = raw[index++]!;
+      const match = /^:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]+) ([A-Z])\d*$/.exec(header);
+      if (match === null) throw new Error("Git changed-object evidence is invalid");
+      index += match[3] === "R" || match[3] === "C" ? 2 : 1;
+      if (match[1] !== "160000" && !/^0+$/.test(match[2]!)) blobs.add(match[2]!);
+    }
+    for (const blob of blobs) {
+      this.assertSafeEvidence((await this.git.runBuffer(
+        workspace.worktreePath,
+        ["cat-file", "blob", blob],
+        { env },
+      )).stdout);
+    }
   }
 
   private testHome(workspace: CodingWorkspaceRecord): string {

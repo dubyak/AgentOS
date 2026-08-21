@@ -11,6 +11,7 @@ export interface GitCommandBufferResult {
 }
 
 export interface GitCommandOptions {
+  env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
 }
 
@@ -22,6 +23,7 @@ export class GitCommandRunner {
       execFile("git", args, {
         cwd,
         encoding: "utf8",
+        env: options.env,
         maxBuffer: 1_048_576,
         timeout: options.timeoutMs ?? this.defaultTimeoutMs,
       }, (error, stdout, stderr) => {
@@ -36,6 +38,7 @@ export class GitCommandRunner {
       execFile("git", args, {
         cwd,
         encoding: "buffer",
+        env: options.env,
         maxBuffer: 1_048_576,
         timeout: options.timeoutMs ?? this.defaultTimeoutMs,
       }, (error, stdout, stderr) => {

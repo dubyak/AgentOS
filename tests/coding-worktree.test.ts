@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -19,7 +20,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { CodingWorktree } from "../src/git/coding-worktree.js";
-import { GitCommandRunner } from "../src/git/command.js";
+import { GitCommandRunner, type GitCommandOptions } from "../src/git/command.js";
 import { RepositoryInspector } from "../src/git/repository-inspector.js";
 import { runProcess, type ProcessRequest, type ProcessResult } from "../src/runner/process.js";
 
@@ -47,8 +48,8 @@ function forgeLegacyEvidence(runDirectory: string, repositoryPath: string, base:
 class ThrowAfterWorktreeAdd extends GitCommandRunner {
   private thrown = false;
 
-  override async run(cwd: string, args: readonly string[]) {
-    const result = await super.run(cwd, args);
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.run(cwd, args, options);
     if (!this.thrown && args[0] === "worktree" && args[1] === "add") {
       this.thrown = true;
       throw new Error("simulated post-checkout failure");
@@ -60,8 +61,8 @@ class ThrowAfterWorktreeAdd extends GitCommandRunner {
 class ThrowAfterWorktreeRemove extends GitCommandRunner {
   private thrown = false;
 
-  override async run(cwd: string, args: readonly string[]) {
-    const result = await super.run(cwd, args);
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.run(cwd, args, options);
     if (!this.thrown && args[0] === "worktree" && args[1] === "remove") {
       this.thrown = true;
       throw new Error("simulated post-removal interruption");
@@ -71,8 +72,8 @@ class ThrowAfterWorktreeRemove extends GitCommandRunner {
 }
 
 class InvalidUtfPathRunner extends GitCommandRunner {
-  override async runBuffer(cwd: string, args: readonly string[]) {
-    const result = await super.runBuffer(cwd, args);
+  override async runBuffer(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.runBuffer(cwd, args, options);
     if (args.includes("--name-only")) {
       return { ...result, stdout: Buffer.concat([result.stdout, Buffer.from([0xff, 0x2d, 0x66, 0x69, 0x6c, 0x65, 0])]) };
     }
@@ -92,6 +93,7 @@ async function passthroughSandbox(request: ProcessRequest): Promise<ProcessResul
 }
 
 async function fixture(options: {
+  sensitiveValues?: string[];
   targetBranch?: string;
   testCommands?: string[][];
   testLauncher?: (request: ProcessRequest) => Promise<ProcessResult>;
@@ -114,7 +116,7 @@ async function fixture(options: {
 
   const database = openDatabase(join(root, "agentos.sqlite"));
   cleanups.push(() => database.close());
-  const repository = new AgentRepository(database);
+  const repository = new AgentRepository(database, { sensitiveValues: options.sensitiveValues });
   const item = repository.ingest({
     source: "manual",
     source_event_id: `coding-${Date.now()}-${Math.random()}`,
@@ -372,6 +374,99 @@ describe("CodingWorktree", () => {
     const expected = rawGit(workspace.worktreePath, ["diff", "--binary", `${workspace.baseCommit}..${evidence.resultCommit}`, "--"]);
 
     expect(readFileSync(evidence.diffPath).equals(expected)).toBe(true);
+  });
+
+  it("rejects a staged diff that the persistence redactor would change before staging or committing it", async () => {
+    const context = await fixture({ sensitiveValues: ["configured-diff-secret"] });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "configured-diff-secret\n");
+
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("sensitive");
+
+    expect(git(workspace.worktreePath, ["diff", "--cached", "--name-only"])).toBe("");
+    expect(git(workspace.worktreePath, ["rev-parse", "HEAD"])).toBe(workspace.baseCommit);
+    expect(existsSync(join(context.runDirectory, "git.diff"))).toBe(false);
+    expect(existsSync(join(context.runDirectory, "git.tests"))).toBe(false);
+    expect(existsSync(join(context.runDirectory, "git.finalize-checkpoint"))).toBe(false);
+  });
+
+  it("rejects configured secrets in changed binary bytes without rejecting ordinary binary diffs", async () => {
+    const context = await fixture({ sensitiveValues: ["configured-binary-secret"] });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "secret.bin"), Buffer.concat([
+      Buffer.from([0, 255, 1]),
+      Buffer.from("configured-binary-secret"),
+    ]));
+
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("sensitive");
+
+    expect(git(workspace.worktreePath, ["diff", "--cached", "--name-only"])).toBe("");
+    expect(git(workspace.worktreePath, ["rev-parse", "HEAD"])).toBe(workspace.baseCommit);
+    expect(existsSync(join(context.runDirectory, "git.diff"))).toBe(false);
+  });
+
+  it.each([
+    { status: "failed" as const, exitCode: 7, truncated: false },
+    { status: "timed_out" as const, exitCode: undefined, truncated: false },
+    { status: "cancelled" as const, exitCode: undefined, truncated: false },
+    { status: "completed" as const, exitCode: 0, truncated: true },
+  ])("persists bounded redacted evidence before rejecting a $status test result", async (failedResult) => {
+    const calls: ProcessRequest[] = [];
+    const secret = "configured-test-secret";
+    const context = await fixture({
+      sensitiveValues: [secret],
+      testCommands: [["first"], ["second"]],
+      testLauncher: async (request) => {
+        calls.push(request);
+        if (calls.length === 1) return {
+          status: "completed",
+          output: `first ${secret}`,
+          error: "",
+          exitCode: 0,
+          truncated: false,
+          lines: [],
+        };
+        return {
+          ...failedResult,
+          output: `second ${secret}`,
+          error: `error ${secret}`,
+          lines: [],
+        };
+      },
+    });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "changed\n");
+
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("test command failed");
+
+    const evidencePath = join(context.runDirectory, "git.tests");
+    const evidence = JSON.parse(readFileSync(evidencePath, "utf8"));
+    const hash = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+    expect(evidence.commands).toEqual([
+      {
+        argv: ["first"],
+        exitCode: 0,
+        status: "completed",
+        stderrSha256: hash(""),
+        stdoutSha256: hash("first [REDACTED]"),
+        truncated: false,
+      },
+      {
+        argv: ["second"],
+        exitCode: failedResult.exitCode ?? null,
+        status: failedResult.status,
+        stderrSha256: hash("error [REDACTED]"),
+        stdoutSha256: hash("second [REDACTED]"),
+        truncated: failedResult.truncated,
+      },
+    ]);
+    expect(statSync(evidencePath).mode & 0o777).toBe(0o400);
+    expect(git(workspace.worktreePath, ["rev-parse", "HEAD"])).toBe(workspace.baseCommit);
+    expect(existsSync(join(context.runDirectory, "git.diff"))).toBe(false);
+    expect(existsSync(join(context.runDirectory, "git.finalize-checkpoint"))).toBe(false);
+
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("test command failed");
+    expect(calls).toHaveLength(2);
   });
 
   it("runs registered tests through Cursor's bounded sandbox and process-group runner with isolated HOME", async () => {
