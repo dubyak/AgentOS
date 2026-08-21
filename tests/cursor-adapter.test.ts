@@ -1,12 +1,17 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { AgentRequest } from "../src/runner/adapter.js";
-import { CursorAdapter, cursorEnvironment, cursorMissingCapabilities } from "../src/runner/cursor-adapter.js";
+import {
+  CursorAdapter,
+  cursorEnvironment,
+  cursorMissingCapabilities,
+  installCursorPolicy,
+} from "../src/runner/cursor-adapter.js";
 import { AGENT_PROFILES, profileHash } from "../src/runner/profile.js";
 import type { ResolvedAgentProfile } from "../src/runner/profile-registry.js";
 
@@ -25,7 +30,7 @@ function resolvedCursorProfile(): ResolvedAgentProfile {
 function request(overrides: Partial<AgentRequest> = {}): AgentRequest {
   const directory = mkdtempSync(join(tmpdir(), "agentos-cursor-adapter-"));
   const homeDirectory = join(directory, "home");
-  mkdirSync(homeDirectory);
+  mkdirSync(homeDirectory, { mode: 0o700 });
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   return {
     prompt: "cursor prompt",
@@ -51,8 +56,9 @@ function roots() {
   const directory = mkdtempSync(join(tmpdir(), "agentos-cursor-roots-"));
   const configDirectory = join(directory, "config");
   const dataDirectory = join(directory, "data");
-  mkdirSync(configDirectory);
-  mkdirSync(dataDirectory);
+  mkdirSync(configDirectory, { mode: 0o700 });
+  mkdirSync(dataDirectory, { mode: 0o700 });
+  installCursorPolicy(configDirectory, dataDirectory);
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   return { configDirectory, dataDirectory };
 }
@@ -62,13 +68,19 @@ describe("CursorAdapter", () => {
     const { configDirectory, dataDirectory } = roots();
     const invocationFile = join(tmpdir(), `cursor-invocation-${crypto.randomUUID()}.json`);
     cleanups.push(() => rmSync(invocationFile, { force: true }));
+    const run = request();
     const result = await adapter("cursor-success", configDirectory, dataDirectory, invocationFile)
-      .start(request(), new AbortController().signal, resolvedCursorProfile());
+      .start(run, new AbortController().signal, resolvedCursorProfile());
 
     expect(result).toMatchObject({ status: "completed", output: "cursor complete" });
     const invocation = JSON.parse(readFileSync(invocationFile, "utf8"));
     expect(invocation.args).toEqual(["-p", "--output-format", "stream-json"]);
-    expect(invocation.env).toEqual({ CURSOR_CONFIG_DIR: configDirectory, CURSOR_DATA_DIR: dataDirectory });
+    expect(invocation.env).toEqual({
+      HOME: run.homeDirectory,
+      CURSOR_CONFIG_DIR: configDirectory,
+      CURSOR_DATA_DIR: dataDirectory,
+    });
+    expect(invocation.env.HOME).not.toBe(userInfo().homedir);
     expect(invocation.env.CURSOR_API_KEY).toBeUndefined();
   });
 
@@ -108,10 +120,96 @@ describe("CursorAdapter", () => {
 
   it("reports dedicated Cursor capability and environment contracts", () => {
     expect(cursorMissingCapabilities("--print --output-format")).toEqual(["--force"]);
-    expect(cursorEnvironment("/private/config", "/private/data")).toMatchObject({
+    expect(cursorEnvironment("/private/config", "/private/data", "/private/run/home")).toEqual({
+      HOME: "/private/run/home",
+      USER: userInfo().username,
+      LOGNAME: userInfo().username,
       CURSOR_CONFIG_DIR: "/private/config",
       CURSOR_DATA_DIR: "/private/data",
     });
+  });
+
+  it("installs a private deny-first Cursor policy without discarding provider fields", () => {
+    const { configDirectory, dataDirectory } = roots();
+    const configPath = join(configDirectory, "cli-config.json");
+    chmodSync(configPath, 0o600);
+    writeFileSync(configPath, JSON.stringify({
+      version: 1,
+      authentication: { requiredProviderField: true },
+      permissions: { allow: ["Shell(git)"], deny: [] },
+      sandbox: { mode: "disabled", networkAccess: "enabled", networkAllowlist: ["example.com"] },
+    }));
+
+    installCursorPolicy(configDirectory, dataDirectory);
+
+    const policy = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(policy.authentication).toEqual({ requiredProviderField: true });
+    expect(policy).toMatchObject({
+      approvalMode: "allowlist",
+      permissions: {
+        allow: [],
+        deny: expect.arrayContaining([
+          "Shell(git)",
+          "Shell(curl)",
+          "Shell(open)",
+          "Mcp(*:*)",
+          "WebFetch(*)",
+          "Read(/Users/*/.ssh/**)",
+          "Write(**/.env*)",
+        ]),
+      },
+      sandbox: { mode: "enabled", networkAccess: "allowlist", networkAllowlist: [] },
+    });
+    expect(statSync(configPath).mode & 0o777).toBe(0o600);
+  });
+
+  it("fails closed for project Cursor policy and MCP overrides", async () => {
+    for (const filename of ["cli.json", "mcp.json"]) {
+      const { configDirectory, dataDirectory } = roots();
+      const run = request();
+      mkdirSync(join(run.cwd!, ".cursor"));
+      writeFileSync(join(run.cwd!, ".cursor", filename), "{}");
+
+      await expect(adapter("cursor-success", configDirectory, dataDirectory).start(
+        run, new AbortController().signal, resolvedCursorProfile(),
+      )).resolves.toMatchObject({
+        status: "unsupported",
+        error: "Repository Cursor configuration is not allowed",
+      });
+    }
+  });
+
+  it("fails closed when the bound policy is unsafe or changes during provider execution", async () => {
+    const unsafe = roots();
+    const unsafePath = join(unsafe.configDirectory, "cli-config.json");
+    const unsafeConfig = JSON.parse(readFileSync(unsafePath, "utf8"));
+    unsafeConfig.permissions.deny = [];
+    writeFileSync(unsafePath, JSON.stringify(unsafeConfig));
+    await expect(adapter("cursor-success", unsafe.configDirectory, unsafe.dataDirectory).availability(
+      resolvedCursorProfile().profile,
+    )).resolves.toEqual({ status: "unavailable", reason: "Cursor execution boundary is unsupported" });
+
+    const publicRoots = roots();
+    chmodSync(publicRoots.dataDirectory, 0o755);
+    await expect(adapter("cursor-success", publicRoots.configDirectory, publicRoots.dataDirectory).availability(
+      resolvedCursorProfile().profile,
+    )).resolves.toEqual({ status: "unavailable", reason: "Cursor execution boundary is unsupported" });
+
+    const changed = roots();
+    await expect(adapter("cursor-provider-policy-mutation", changed.configDirectory, changed.dataDirectory).start(
+      request(), new AbortController().signal, resolvedCursorProfile(),
+    )).resolves.toMatchObject({
+      status: "unsupported",
+      error: "Cursor execution policy changed during invocation",
+      transient: false,
+    });
+  });
+
+  it("fails readiness when the sandbox cannot prove workspace containment", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    await expect(adapter("cursor-boundary-unavailable", configDirectory, dataDirectory).availability(
+      resolvedCursorProfile().profile,
+    )).resolves.toEqual({ status: "unavailable", reason: "Cursor execution boundary is unsupported" });
   });
 
   it("fails closed when the resolved profile hash does not match", async () => {
@@ -122,6 +220,19 @@ describe("CursorAdapter", () => {
     );
 
     expect(result).toMatchObject({ status: "unsupported", transient: false });
+  });
+
+  it("rejects a real or non-private run home before launching Cursor", async () => {
+    for (const homeDirectory of [userInfo().homedir, request().homeDirectory]) {
+      const { configDirectory, dataDirectory } = roots();
+      if (homeDirectory !== userInfo().homedir) chmodSync(homeDirectory, 0o755);
+      await expect(adapter("cursor-success", configDirectory, dataDirectory).start(
+        request({ homeDirectory }), new AbortController().signal, resolvedCursorProfile(),
+      )).resolves.toMatchObject({
+        status: "unsupported",
+        error: "Cursor run home is not private",
+      });
+    }
   });
 
   it("reports unavailable when required flags, sandbox support, or login are missing", async () => {

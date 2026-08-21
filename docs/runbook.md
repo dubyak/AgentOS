@@ -49,7 +49,7 @@ claude                      # then use /login when login is required
 
 `doctor` reports one of four provider states under `adapters.details`: `ready`, `login_required`, `unsupported`, or `unavailable`. A ready provider also reports `subscription` or `api_key` as its authentication mode. The command never initiates login.
 
-Cursor browser login uses AgentOS's dedicated Cursor configuration and data directories. Its browser session is separate from, and does not reuse, personal Cursor state.
+Cursor browser login uses AgentOS's dedicated Cursor configuration, data, and home directories. Its browser session is separate from, and does not reuse, personal Cursor state. Login installs a private global Cursor policy with sandbox mode enabled, an empty network allowlist, and hard denies for Git, remote/network commands, external apps, MCP/web fetches, sensitive reads, and secret writes. `doctor` and every run verify that policy and the installed sandbox boundary; Cursor is `unsupported` if either check cannot be enforced.
 
 Codex subscription runs let the Codex parent process use the existing `CODEX_HOME`, but model-generated commands receive an isolated `HOME`, no inherited shell environment, ignored user config and rules, and a permission profile that denies reads outside the run workspace except for minimal system runtime paths. Codex runs are ephemeral.
 
@@ -157,7 +157,7 @@ Recovery states have these meanings:
 - Stale base: the registered target branch moved after the run was prepared. The reviewed commit is not applied; inspect the retained worktree and start a new run from the current approved base.
 - Dirty primary checkout: `git.apply` stops without touching the checkout. Commit, move, or otherwise resolve the local changes yourself, then retry only if every reviewed binding is still exact.
 - Failed tests: no result commit or `git.apply` review is created. Inspect the immutable test evidence and start a corrected run.
-- Unexpected MCP: a repository or worktree `.cursor/mcp.json` blocks execution. AgentOS never removes or ignores it; remove it only as an explicit repository decision, then start a new run.
+- Unexpected Cursor config: a repository or worktree `.cursor/cli.json` or `.cursor/mcp.json` blocks execution because project policy can override AgentOS's global boundary. AgentOS never removes or ignores it; remove it only as an explicit repository decision, then start a new run.
 - Retained worktree: pending, rejected, blocked, cancelled, or uncertain work remains available under the run directory for inspection. It is not applied to the primary checkout.
 - Explicit abandonment: after deciding the retained work is no longer needed, run `./scripts/agentos workspace abandon <run-id>`. AgentOS removes only the recognized unchanged worktree and its matching `agentos/<run-id>` branch, and records the terminal abandonment.
 

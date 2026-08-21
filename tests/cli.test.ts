@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -13,6 +13,7 @@ import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { startAgentOS } from "../src/main.js";
 import type { AgentAdapter } from "../src/runner/adapter.js";
+import { installCursorPolicy } from "../src/runner/cursor-adapter.js";
 
 const envelope = {
   source: "slack",
@@ -92,6 +93,7 @@ async function runDoctorWithCursorStatus(
   mkdirSync(binDirectory);
   const config = ensureRuntime({ runtimeDirectory: dataDirectory });
   openDatabase(config.databasePath).close();
+  if (status === "ready") installCursorPolicy(config.cursorConfigDirectory, config.cursorDataDirectory);
 
   const mode = {
     ready: "cursor-doctor-ready",
@@ -134,6 +136,9 @@ async function runDoctorWithCursorStatus(
 describe("CLI", () => {
   it("runs Cursor browser login and enables sandbox in the dedicated profile", async () => {
     const { io } = testIo();
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cursor-login-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const runtime = ensureRuntime({ runtimeDirectory: join(parent, "runtime") });
     const commands: Array<{
       command: string;
       args: readonly string[];
@@ -142,21 +147,15 @@ describe("CLI", () => {
       maxOutputBytes?: number;
     }> = [];
     const dedicatedCursorEnvironment = {
-      HOME: userInfo().homedir,
+      HOME: join(runtime.cursorDataDirectory, "home"),
       USER: userInfo().username,
-      CURSOR_CONFIG_DIR: "/private/agentos/providers/cursor/config",
-      CURSOR_DATA_DIR: "/private/agentos/providers/cursor/data",
+      LOGNAME: userInfo().username,
+      CURSOR_CONFIG_DIR: runtime.cursorConfigDirectory,
+      CURSOR_DATA_DIR: runtime.cursorDataDirectory,
     };
 
     const result = await runCliDirect(["login", "cursor"], io, {
-      runtime: () => ({
-        runtimeDirectory: "/private/agentos",
-        databasePath: "/private/agentos/agentos.sqlite",
-        secretPath: "/private/agentos/install-secret",
-        cursorConfigDirectory: "/private/agentos/providers/cursor/config",
-        cursorDataDirectory: "/private/agentos/providers/cursor/data",
-        secret: "unused",
-      }),
+      runtime: () => runtime,
       fetch: globalThis.fetch,
       async openUrl() {},
       async runCommand(request: {
@@ -167,6 +166,7 @@ describe("CLI", () => {
         maxOutputBytes?: number;
       }) {
         commands.push(request);
+        if (request.args[0] === "status") return { output: JSON.stringify({ loggedIn: true }), error: "" };
       },
     });
 
@@ -176,20 +176,59 @@ describe("CLI", () => {
       { command: "cursor-agent", args: ["sandbox", "enable"], env: dedicatedCursorEnvironment, io: "capture", maxOutputBytes: 64 * 1024 },
       { command: "cursor-agent", args: ["status"], env: dedicatedCursorEnvironment, io: "capture", maxOutputBytes: 64 * 1024 },
     ]);
+    const policy = JSON.parse(readFileSync(join(runtime.cursorConfigDirectory, "cli-config.json"), "utf8"));
+    expect(policy).toMatchObject({
+      approvalMode: "allowlist",
+      permissions: { deny: expect.arrayContaining(["Shell(git)", "Mcp(*:*)", "WebFetch(*)"]) },
+      sandbox: { mode: "enabled", networkAccess: "allowlist", networkAllowlist: [] },
+    });
+  });
+
+  it("fails Cursor login when status reports that the dedicated profile is signed out", async () => {
+    const { io } = testIo();
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cursor-login-status-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const runtime = ensureRuntime({ runtimeDirectory: join(parent, "runtime") });
+
+    await expect(runCliDirect(["login", "cursor"], io, {
+      runtime: () => runtime,
+      fetch: globalThis.fetch,
+      async openUrl() {},
+      async runCommand({ args }: { args: readonly string[] }) {
+        return args[0] === "status"
+          ? { output: "Not logged in", error: "" }
+          : { output: "", error: "" };
+      },
+    })).rejects.toThrow("Cursor subscription login is required");
+  });
+
+  it("rejects a symlinked dedicated Cursor home before login", async () => {
+    const { io } = testIo();
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cursor-login-home-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const runtime = ensureRuntime({ runtimeDirectory: join(parent, "runtime") });
+    const target = join(parent, "target");
+    mkdirSync(target);
+    symlinkSync(target, join(runtime.cursorDataDirectory, "home"));
+    let launched = false;
+
+    await expect(runCliDirect(["login", "cursor"], io, {
+      runtime: () => runtime,
+      fetch: globalThis.fetch,
+      async openUrl() {},
+      async runCommand() { launched = true; },
+    })).rejects.toThrow("Cursor home must not be a symlink");
+    expect(launched).toBe(false);
   });
 
   it.each([0, 1, 2])("stops Cursor login after command %i fails", async (failureIndex) => {
     const { io } = testIo();
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cursor-login-failure-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const runtime = ensureRuntime({ runtimeDirectory: join(parent, "runtime") });
     const commands: string[][] = [];
     await expect(runCliDirect(["login", "cursor"], io, {
-      runtime: () => ({
-        runtimeDirectory: "/private/agentos",
-        databasePath: "/private/agentos/agentos.sqlite",
-        secretPath: "/private/agentos/install-secret",
-        cursorConfigDirectory: "/private/agentos/providers/cursor/config",
-        cursorDataDirectory: "/private/agentos/providers/cursor/data",
-        secret: "unused",
-      }),
+      runtime: () => runtime,
       fetch: globalThis.fetch,
       async openUrl() {},
       async runCommand({ args }: { args: readonly string[] }) {
@@ -213,6 +252,47 @@ describe("CLI", () => {
     const { body } = await runDoctorWithCursorStatus(status);
     expect(body.adapters.details.cursor).toMatchObject({ status, ok });
     expect(JSON.stringify(body)).not.toMatch(/api.?key|access.?token|refresh.?token/i);
+  });
+
+  it("reports a clean dedicated Cursor profile as login_required when the CLI launches", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cursor-clean-doctor-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const config = ensureRuntime({ runtimeDirectory: join(parent, "runtime") });
+    openDatabase(config.databasePath).close();
+    const missingConfig = join(parent, "missing-config");
+    const missingData = join(parent, "missing-data");
+    const binDirectory = join(parent, "bin");
+    mkdirSync(binDirectory);
+    const cursorAgent = join(binDirectory, "cursor-agent");
+    writeFileSync(cursorAgent, `#!/bin/sh\nexec ${process.execPath} ${join(process.cwd(), "tests", "fixtures", "fake-agent.mjs")} cursor-doctor-login-required "$@"\n`);
+    chmodSync(cursorAgent, 0o755);
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${binDirectory}:${previousPath ?? ""}`;
+    try {
+      const { io, output } = testIo();
+      await runCliDirect(["doctor"], io, {
+        runtime: () => config,
+        fetch: globalThis.fetch,
+        async openUrl() {},
+        doctorPaths: () => ({
+          runtimeDirectory: config.runtimeDirectory,
+          databasePath: config.databasePath,
+          secretPath: config.secretPath,
+          cursorConfigDirectory: missingConfig,
+          cursorDataDirectory: missingData,
+        }),
+        async portCheck() { return { ok: true }; },
+      });
+      expect(JSON.parse(output().stdout).adapters.details.cursor).toMatchObject({
+        ok: false,
+        status: "login_required",
+      });
+      expect(existsSync(missingConfig)).toBe(false);
+      expect(existsSync(missingData)).toBe(false);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    }
   });
 
   it.each([

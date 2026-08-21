@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { execFile, spawn } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer as createNetServer } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -29,7 +29,12 @@ import {
 import { runCapabilityProbe } from "./runner/process.js";
 import { defaultAdapterRegistry } from "./runner/adapter-registry.js";
 import { defaultProfileRegistry, type ProfileAvailability } from "./runner/profile-registry.js";
-import { CursorAdapter, cursorEnvironment } from "./runner/cursor-adapter.js";
+import {
+  CursorAdapter,
+  cursorEnvironment,
+  cursorLoggedIn,
+  installCursorPolicy,
+} from "./runner/cursor-adapter.js";
 import { RepositoryInspector } from "./git/repository-inspector.js";
 import { CodingWorktree } from "./git/coding-worktree.js";
 import { GitApplyAction } from "./git/git-apply.js";
@@ -44,7 +49,7 @@ export interface CliDependencies {
   fetch: typeof fetch;
   openUrl(url: string): Promise<void>;
   runtime(): RuntimeConfig;
-  runCommand?(request: CliCommandRequest): Promise<void>;
+  runCommand?(request: CliCommandRequest): Promise<CliCommandResult | void>;
   doctorPaths?(): Omit<RuntimeConfig, "secret">;
   portCheck?(host: string, port: number, secret: string | undefined): Promise<DoctorCheck>;
 }
@@ -55,6 +60,11 @@ export interface CliCommandRequest {
   env: NodeJS.ProcessEnv;
   io: "inherit" | "capture";
   maxOutputBytes?: number;
+}
+
+export interface CliCommandResult {
+  output: string;
+  error: string;
 }
 
 export function platformOpenCommand(
@@ -82,7 +92,7 @@ const defaultCliDependencies: CliDependencies = {
   runCommand: launchCliCommand,
 };
 
-async function launchCliCommand(request: CliCommandRequest): Promise<void> {
+async function launchCliCommand(request: CliCommandRequest): Promise<CliCommandResult | void> {
   if (request.io === "inherit") {
     const environment: NodeJS.ProcessEnv = {};
     for (const name of ["PATH", "TERM", "COLORTERM", "LANG", "LC_ALL", "NO_COLOR", "SHELL", "TMP", "TMPDIR", "TEMP"]) {
@@ -111,6 +121,7 @@ async function launchCliCommand(request: CliCommandRequest): Promise<void> {
     env: request.env,
   });
   if (result.status !== "completed") throw new Error(`${request.command} ${request.args.join(" ")} failed`);
+  return { output: result.output, error: result.error };
 }
 
 interface DoctorCheck {
@@ -343,19 +354,35 @@ async function doctor(io: CliIo, dependencies: CliDependencies): Promise<number>
     } catch {}
   }
   const port = await (dependencies.portCheck ?? portCheck)(DEFAULT_HOST, DEFAULT_PORT, installSecret);
-  const cursorProfileReadyForProbe = existsSync(paths.cursorConfigDirectory) && existsSync(paths.cursorDataDirectory);
+  const cursorProbeRoot = existsSync(paths.cursorConfigDirectory) && existsSync(paths.cursorDataDirectory)
+    ? undefined
+    : mkdtempSync(join(tmpdir(), "agentos-cursor-doctor-"));
+  const cursorConfigDirectory = cursorProbeRoot === undefined
+    ? paths.cursorConfigDirectory
+    : join(cursorProbeRoot, "config");
+  const cursorDataDirectory = cursorProbeRoot === undefined
+    ? paths.cursorDataDirectory
+    : join(cursorProbeRoot, "data");
+  if (cursorProbeRoot !== undefined) {
+    mkdirSync(cursorConfigDirectory, { mode: 0o700 });
+    mkdirSync(cursorDataDirectory, { mode: 0o700 });
+  }
   const cursorProfile = defaultProfileRegistry.profiles.find((profile) => profile.id === "cursor_local");
-  const [codexStatus, claudeStatus, nonCursorProfileAvailability, cursorAvailability] = await Promise.all([
+  const probePromise = Promise.all([
     adapterStatus("codex"),
     adapterStatus("claude"),
     defaultAdapterRegistry.availabilitySnapshot(defaultProfileRegistry.profiles.filter((profile) => profile.id !== "cursor_local")),
-    cursorProfileReadyForProbe && cursorProfile !== undefined
-      ? new CursorAdapter({
-          configDirectory: paths.cursorConfigDirectory,
-          dataDirectory: paths.cursorDataDirectory,
-        }).availability(cursorProfile)
+    cursorProfile !== undefined
+      ? new CursorAdapter({ configDirectory: cursorConfigDirectory, dataDirectory: cursorDataDirectory }).availability(cursorProfile)
       : Promise.resolve({ status: "unavailable" as const, reason: "Cursor CLI is unavailable" }),
-  ]);
+  ] as const);
+  let probes: Awaited<typeof probePromise>;
+  try {
+    probes = await probePromise;
+  } finally {
+    if (cursorProbeRoot !== undefined) rmSync(cursorProbeRoot, { recursive: true, force: true });
+  }
+  const [codexStatus, claudeStatus, nonCursorProfileAvailability, cursorAvailability] = probes;
   const profileAvailability: Record<string, ProfileAvailability> = {
     ...nonCursorProfileAvailability,
     cursor_local: cursorAvailability,
@@ -454,11 +481,27 @@ async function openAgentOS(secret: string, dependencies: CliDependencies): Promi
 
 async function loginCursor(dependencies: CliDependencies): Promise<void> {
   const runtime = dependencies.runtime();
-  const environment = cursorEnvironment(runtime.cursorConfigDirectory, runtime.cursorDataDirectory);
+  const cursorHome = join(runtime.cursorDataDirectory, "home");
+  if (!existsSync(cursorHome)) mkdirSync(cursorHome, { mode: 0o700 });
+  const homeStatus = lstatSync(cursorHome);
+  if (homeStatus.isSymbolicLink()) throw new Error("Cursor home must not be a symlink");
+  if (!homeStatus.isDirectory()) throw new Error("Cursor home must be a directory");
+  chmodSync(cursorHome, 0o700);
+  const environment = cursorEnvironment(runtime.cursorConfigDirectory, runtime.cursorDataDirectory, cursorHome);
   const runCommand = dependencies.runCommand ?? launchCliCommand;
   await runCommand({ command: "cursor-agent", args: ["login"], env: environment, io: "inherit" });
   await runCommand({ command: "cursor-agent", args: ["sandbox", "enable"], env: environment, io: "capture", maxOutputBytes: 64 * 1024 });
-  await runCommand({ command: "cursor-agent", args: ["status"], env: environment, io: "capture", maxOutputBytes: 64 * 1024 });
+  installCursorPolicy(runtime.cursorConfigDirectory, runtime.cursorDataDirectory);
+  const status = await runCommand({
+    command: "cursor-agent",
+    args: ["status"],
+    env: environment,
+    io: "capture",
+    maxOutputBytes: 64 * 1024,
+  });
+  if (status === undefined || !cursorLoggedIn(`${status.output}\n${status.error}`)) {
+    throw new Error("Cursor subscription login is required");
+  }
 }
 
 export async function runCli(

@@ -414,6 +414,8 @@ if (mode === "success") {
   "cursor-sandbox-unavailable",
   "cursor-enable-unavailable",
   "cursor-enable-mcp",
+  "cursor-provider-policy-mutation",
+  "cursor-boundary-unavailable",
   "cursor-doctor-ready",
   "cursor-doctor-login-required",
   "cursor-doctor-unsupported",
@@ -441,13 +443,23 @@ if (mode === "success") {
     }
   } else if (commandArgs.includes("status")) {
     process.stdout.write(JSON.stringify({ loggedIn: mode !== "cursor-status-missing" && mode !== "cursor-doctor-login-required" }) + "\n");
-    if (mode === "cursor-status-missing" || mode === "cursor-doctor-login-required") process.exitCode = 1;
+    if (mode === "cursor-status-missing") process.exitCode = 1;
   } else if (commandArgs.includes("sandbox") && commandArgs.includes("enable")) {
     if (mode === "cursor-enable-unavailable") {
       process.stderr.write("sandbox enable failed\n");
       process.exitCode = 1;
     } else if (mode === "cursor-enable-mcp") {
       writeFileSync(`${process.env.CURSOR_CONFIG_DIR}/mcp.json`, "{}");
+    }
+  } else if (commandArgs[0] === "sandbox" && commandArgs[1] === "run") {
+    const destination = commandArgs.at(-1);
+    if (mode === "cursor-boundary-unavailable" || destination.includes("boundary-outside")) {
+      if (mode === "cursor-boundary-unavailable") writeFileSync(destination, "escaped");
+      if (mode !== "cursor-boundary-unavailable") {
+        process.stdout.write("=== COMMAND FAILURE ===\nOperation not permitted\n");
+      }
+    } else {
+      writeFileSync(destination, "contained");
     }
   } else {
     await readStdin();
@@ -462,6 +474,7 @@ if (mode === "success") {
       writeFileSync(invocationFile, JSON.stringify({
         args: commandArgs,
         env: {
+          HOME: process.env.HOME,
           CURSOR_CONFIG_DIR: process.env.CURSOR_CONFIG_DIR,
           CURSOR_DATA_DIR: process.env.CURSOR_DATA_DIR,
           CURSOR_API_KEY: process.env.CURSOR_API_KEY,
@@ -501,6 +514,12 @@ if (mode === "success") {
       process.stderr.write("Authorization: Bearer cursor-stderr-secret\n");
       process.exitCode = 7;
     } else {
+      if (mode === "cursor-provider-policy-mutation") {
+        const configPath = `${process.env.CURSOR_CONFIG_DIR}/cli-config.json`;
+        const config = JSON.parse(readFileSync(configPath, "utf8"));
+        config.permissions.deny = [];
+        writeFileSync(configPath, JSON.stringify(config));
+      }
       process.stdout.write(JSON.stringify({ type: "result", subtype: "success", result: completedEnvelope("cursor complete") }) + "\n");
     }
   }

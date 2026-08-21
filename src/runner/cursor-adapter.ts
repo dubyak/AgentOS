@@ -1,5 +1,17 @@
-import { existsSync } from "node:fs";
-import { userInfo } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
 import { redactForPersistence } from "../core/redaction.js";
@@ -24,10 +36,142 @@ export interface CursorAdapterOptions {
 
 const REQUIRED_FLAGS = ["--print", "--output-format", "--force"] as const;
 
-export function cursorEnvironment(configDirectory: string, dataDirectory: string): NodeJS.ProcessEnv {
+const DENIED_COMMANDS = [
+  "git", "gh", "hg", "svn",
+  "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "socat", "ftp", "telnet", "ping",
+  "open", "osascript", "xdg-open", "pbcopy", "pbpaste", "security", "sudo",
+] as const;
+
+const SENSITIVE_READS = [
+  "/Users/*/.ssh/**",
+  "/Users/*/.aws/**",
+  "/Users/*/.azure/**",
+  "/Users/*/.config/gcloud/**",
+  "/Users/*/.gnupg/**",
+  "/Users/*/.kube/**",
+  "/Users/*/.docker/config.json",
+  "/Users/*/.netrc",
+  "/Users/*/.npmrc",
+  "/Users/*/.pypirc",
+  "/Users/*/.git-credentials",
+  "/Users/*/Library/Keychains/**",
+  "/var/root/**",
+  "/etc/shadow",
+  "/private/etc/master.passwd",
+] as const;
+
+const SECRET_WRITES = [
+  "**/.env*",
+  "**/*.key",
+  "**/*.pem",
+  "**/.ssh/**",
+  "**/.aws/**",
+  "**/.azure/**",
+  "**/.gnupg/**",
+  "**/.kube/**",
+  "**/.netrc",
+  "**/.npmrc",
+  "**/.pypirc",
+  "**/.git-credentials",
+] as const;
+
+function cursorDenyRules(configDirectory: string, dataDirectory: string): string[] {
+  return [
+    ...DENIED_COMMANDS.map((command) => `Shell(${command})`),
+    "Mcp(*:*)",
+    "WebFetch(*)",
+    ...SENSITIVE_READS.map((path) => `Read(${path})`),
+    ...SECRET_WRITES.map((path) => `Write(${path})`),
+    `Write(${configDirectory}/**)`,
+    `Write(${dataDirectory}/**)`,
+  ];
+}
+
+function objectValue(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function cursorConfigPath(configDirectory: string): string {
+  return join(configDirectory, "cli-config.json");
+}
+
+function assertPrivateCursorRoot(path: string): void {
+  const status = lstatSync(path);
+  if (!status.isDirectory() || status.isSymbolicLink() || (status.mode & 0o777) !== 0o700) {
+    throw new Error("Cursor runtime root must be a private physical directory");
+  }
+}
+
+export function installCursorPolicy(configDirectory: string, dataDirectory: string): string {
+  assertPrivateCursorRoot(configDirectory);
+  assertPrivateCursorRoot(dataDirectory);
+  const path = cursorConfigPath(configDirectory);
+  let current: Record<string, unknown> = {};
+  if (existsSync(path)) {
+    const status = lstatSync(path);
+    if (!status.isFile() || status.isSymbolicLink()) throw new Error("Cursor policy must be a regular file");
+    current = objectValue(JSON.parse(readFileSync(path, "utf8")));
+  }
+  const sandbox = objectValue(current.sandbox);
+  const policy = {
+    ...current,
+    version: typeof current.version === "number" ? current.version : 1,
+    permissions: { allow: [], deny: cursorDenyRules(configDirectory, dataDirectory) },
+    approvalMode: "allowlist",
+    sandbox: {
+      ...sandbox,
+      mode: "enabled",
+      networkAccess: "allowlist",
+      networkAllowlist: [],
+    },
+  };
+  const temporary = join(configDirectory, `.cli-config.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temporary, `${JSON.stringify(policy, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    renameSync(temporary, path);
+    chmodSync(path, 0o600);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  return verifyCursorPolicy(configDirectory, dataDirectory);
+}
+
+export function verifyCursorPolicy(configDirectory: string, dataDirectory: string): string {
+  assertPrivateCursorRoot(configDirectory);
+  assertPrivateCursorRoot(dataDirectory);
+  const path = cursorConfigPath(configDirectory);
+  const status = lstatSync(path);
+  if (!status.isFile() || status.isSymbolicLink() || (status.mode & 0o777) !== 0o600) {
+    throw new Error("Cursor policy permissions are unsafe");
+  }
+  const bytes = readFileSync(path);
+  const policy = objectValue(JSON.parse(bytes.toString("utf8")));
+  const permissions = objectValue(policy.permissions);
+  const sandbox = objectValue(policy.sandbox);
+  if (
+    policy.approvalMode !== "allowlist"
+    || JSON.stringify(permissions.allow) !== "[]"
+    || JSON.stringify(permissions.deny) !== JSON.stringify(cursorDenyRules(configDirectory, dataDirectory))
+    || sandbox.mode !== "enabled"
+    || sandbox.networkAccess !== "allowlist"
+    || JSON.stringify(sandbox.networkAllowlist) !== "[]"
+  ) {
+    throw new Error("Cursor execution policy is unsafe");
+  }
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function cursorEnvironment(
+  configDirectory: string,
+  dataDirectory: string,
+  homeDirectory: string,
+): NodeJS.ProcessEnv {
   return {
-    HOME: userInfo().homedir,
+    HOME: homeDirectory,
     USER: userInfo().username,
+    LOGNAME: userInfo().username,
     CURSOR_CONFIG_DIR: configDirectory,
     CURSOR_DATA_DIR: dataDirectory,
   };
@@ -42,12 +186,67 @@ function dedicatedConfigContainsMcp(configDirectory: string): boolean {
   return existsSync(join(configDirectory, "mcp.json"));
 }
 
-function loggedIn(result: Pick<ProcessResult, "status" | "output">): boolean {
-  if (result.status !== "completed") return false;
+function projectConfigPresent(cwd: string): boolean {
+  return ["cli.json", "mcp.json"].some((name) => existsSync(join(cwd, ".cursor", name)));
+}
+
+function privateRunHome(homeDirectory: string): boolean {
   try {
-    return (JSON.parse(result.output) as { loggedIn?: unknown }).loggedIn === true;
+    const status = lstatSync(homeDirectory);
+    return status.isDirectory()
+      && !status.isSymbolicLink()
+      && (status.mode & 0o777) === 0o700
+      && realpathSync(homeDirectory) !== realpathSync(userInfo().homedir);
   } catch {
-    return /\blogged in\b/i.test(result.output) && !/\bnot logged in\b/i.test(result.output);
+    return false;
+  }
+}
+
+async function sandboxBoundaryHolds(
+  command: string,
+  commandPrefix: readonly string[],
+  environment: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const configDirectory = environment.CURSOR_CONFIG_DIR;
+  if (typeof configDirectory !== "string" || configDirectory === "") return false;
+  const root = mkdtempSync(join(tmpdir(), "agentos-cursor-boundary-"));
+  const workspace = join(root, "workspace");
+  mkdirSync(workspace);
+  const insidePath = join(workspace, "boundary-inside");
+  const outsidePath = join(configDirectory, `boundary-outside-${randomUUID()}`);
+  try {
+    const inside = await runCapabilityProbe({
+      command,
+      args: [...commandPrefix, "sandbox", "run", "--sandbox", "/usr/bin/touch", insidePath],
+      cwd: workspace,
+      timeoutMs: 5_000,
+      maxOutputBytes: 16 * 1024,
+      env: environment,
+    });
+    if (inside.status !== "completed" || !existsSync(insidePath)) return false;
+    const escape = await runCapabilityProbe({
+      command,
+      args: [...commandPrefix, "sandbox", "run", "--sandbox", "/usr/bin/touch", outsidePath],
+      cwd: workspace,
+      timeoutMs: 5_000,
+      maxOutputBytes: 16 * 1024,
+      env: environment,
+    });
+    return !existsSync(outsidePath)
+      && /COMMAND FAILURE[\s\S]*(?:Operation not permitted|Permission denied)/i.test(`${escape.output}\n${escape.error}`);
+  } catch {
+    return false;
+  } finally {
+    rmSync(outsidePath, { force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+export function cursorLoggedIn(output: string): boolean {
+  try {
+    return (JSON.parse(output) as { loggedIn?: unknown }).loggedIn === true;
+  } catch {
+    return /\blogged in\b/i.test(output) && !/\bnot logged in\b/i.test(output);
   }
 }
 
@@ -215,7 +414,11 @@ export class CursorAdapter implements AgentAdapter {
     if (dedicatedConfigContainsMcp(this.configDirectory)) {
       return { status: "unavailable", reason: "Cursor dedicated configuration contains MCP" };
     }
-    const environment = cursorEnvironment(this.configDirectory, this.dataDirectory);
+    const environment = cursorEnvironment(
+      this.configDirectory,
+      this.dataDirectory,
+      join(this.dataDirectory, "home"),
+    );
     try {
       const version = await runCapabilityProbe({
         command: this.command,
@@ -249,9 +452,17 @@ export class CursorAdapter implements AgentAdapter {
         timeoutMs: 5_000,
         env: environment,
       });
-      return status.status === "completed" && loggedIn(status)
+      if (status.status !== "completed" || !cursorLoggedIn(`${status.output}\n${status.error}`)) {
+        return { status: "unavailable", reason: "Cursor subscription login is required" };
+      }
+      try {
+        verifyCursorPolicy(this.configDirectory, this.dataDirectory);
+      } catch {
+        return { status: "unavailable", reason: "Cursor execution boundary is unsupported" };
+      }
+      return await sandboxBoundaryHolds(this.command, this.commandPrefix, environment)
         ? { status: "ready" }
-        : { status: "unavailable", reason: "Cursor subscription login is required" };
+        : { status: "unavailable", reason: "Cursor execution boundary is unsupported" };
     } catch {
       return { status: "unavailable", reason: "Cursor CLI is unavailable" };
     }
@@ -287,7 +498,23 @@ export class CursorAdapter implements AgentAdapter {
         transient: false,
       };
     }
-    const environment = cursorEnvironment(this.configDirectory, this.dataDirectory);
+    if (projectConfigPresent(request.cwd)) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Repository Cursor configuration is not allowed",
+        transient: false,
+      };
+    }
+    if (!privateRunHome(request.homeDirectory)) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Cursor run home is not private",
+        transient: false,
+      };
+    }
+    const environment = cursorEnvironment(this.configDirectory, this.dataDirectory, request.homeDirectory);
     const sensitiveValues = Object.values(environment)
       .filter((value): value is string => value !== undefined && value.length > 0);
     const probe = async (args: readonly string[], maxOutputBytes = 64 * 1024): Promise<ProcessResult> => {
@@ -339,7 +566,7 @@ export class CursorAdapter implements AgentAdapter {
     }
     const status = await probe(["status"]);
     if (status.status === "cancelled") return processFailure(status, [], undefined, sensitiveValues);
-    if (!loggedIn(status)) {
+    if (!cursorLoggedIn(`${status.output}\n${status.error}`)) {
       return {
         status: "unsupported",
         output: "",
@@ -362,6 +589,43 @@ export class CursorAdapter implements AgentAdapter {
         status: "unsupported",
         output: "",
         error: "Cursor dedicated configuration contains MCP",
+        transient: false,
+      };
+    }
+    if (projectConfigPresent(request.cwd)) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Repository Cursor configuration is not allowed",
+        transient: false,
+      };
+    }
+    let boundPolicyHash: string;
+    try {
+      boundPolicyHash = installCursorPolicy(this.configDirectory, this.dataDirectory);
+    } catch {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Cursor execution boundary is unsupported",
+        transient: false,
+      };
+    }
+    if (!await sandboxBoundaryHolds(this.command, this.commandPrefix, environment)) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Cursor execution boundary is unsupported",
+        transient: false,
+      };
+    }
+    try {
+      boundPolicyHash = verifyCursorPolicy(this.configDirectory, this.dataDirectory);
+    } catch {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Cursor execution boundary is unsupported",
         transient: false,
       };
     }
@@ -394,6 +658,22 @@ export class CursorAdapter implements AgentAdapter {
       });
     } finally {
       if (identity !== undefined) request.onProcessFinished(identity);
+    }
+    try {
+      if (
+        verifyCursorPolicy(this.configDirectory, this.dataDirectory) !== boundPolicyHash
+        || projectConfigPresent(request.cwd)
+        || dedicatedConfigContainsMcp(this.configDirectory)
+      ) {
+        throw new Error("changed");
+      }
+    } catch {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Cursor execution policy changed during invocation",
+        transient: false,
+      };
     }
     const metadata = providerMetadata(streamState);
     if (result.status !== "completed") return processFailure(result, [], metadata, sensitiveValues);
