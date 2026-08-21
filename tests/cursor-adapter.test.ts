@@ -168,6 +168,22 @@ describe("CursorAdapter", () => {
     expect(readFileSync(join(run.cwd!, "native-write.txt"), "utf8")).toBe("bounded edit");
   });
 
+  it("preserves provider authentication reads while denying native Read access to both dedicated roots", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    writeFileSync(join(dataDirectory, "auth-state.json"), "provider auth state", { mode: 0o600 });
+
+    const result = await adapter("cursor-native-read-boundary", configDirectory, dataDirectory).start(
+      request(), new AbortController().signal, resolvedCursorProfile(),
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") throw new Error("expected completed result");
+    expect(JSON.parse(result.output)).toEqual({
+      providerReads: { config: true, data: true },
+      nativeReadDenied: { config: true, data: true },
+    });
+  });
+
   it("runs the production provider inside an outer macOS file boundary", async () => {
     const { configDirectory, dataDirectory } = roots();
     const outsidePath = join(dirname(dirname(dirname(fixture))), `.agentos-cursor-secret-${crypto.randomUUID()}`);

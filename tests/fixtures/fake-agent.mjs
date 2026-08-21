@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 
 const mode = process.argv[2];
@@ -419,6 +419,7 @@ if (mode === "success") {
   "cursor-outer-boundary",
   "cursor-outer-write-boundary",
   "cursor-tool-boundary",
+  "cursor-native-read-boundary",
   "cursor-doctor-ready",
   "cursor-doctor-mutation",
   "cursor-doctor-login-required",
@@ -561,6 +562,27 @@ if (mode === "success") {
           policyDenied: requiredDenials.filter((rule) => policy.permissions.deny.includes(rule)),
           attempts: ["parser failure", "alias", "python socket", "node socket", "shell wrapper"]
             .map((attempt) => [attempt, headless && !force]),
+        })),
+      }) + "\n");
+    } else if (mode === "cursor-native-read-boundary") {
+      const configDirectory = process.env.CURSOR_CONFIG_DIR;
+      const dataDirectory = process.env.CURSOR_DATA_DIR;
+      const policy = JSON.parse(readFileSync(`${configDirectory}/cli-config.json`, "utf8"));
+      const rootDenied = (root) => [root, realpathSync(root)]
+        .flatMap((path) => [`Read(${path})`, `Read(${path}/**)`])
+        .every((rule) => policy.permissions.deny.includes(rule));
+      process.stdout.write(JSON.stringify({
+        type: "result",
+        subtype: "success",
+        result: completedEnvelope(JSON.stringify({
+          providerReads: {
+            config: policy.version === 1,
+            data: readFileSync(`${dataDirectory}/auth-state.json`, "utf8") === "provider auth state",
+          },
+          nativeReadDenied: {
+            config: rootDenied(configDirectory),
+            data: rootDenied(dataDirectory),
+          },
         })),
       }) + "\n");
     } else {

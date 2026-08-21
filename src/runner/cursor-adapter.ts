@@ -80,10 +80,17 @@ const SECRET_WRITES = [
   "**/.git-credentials",
 ] as const;
 
+function cursorRootReadRules(root: string): string[] {
+  return [...new Set([resolve(root), realpathSync(root)])]
+    .flatMap((path) => [`Read(${path})`, `Read(${path}/**)`]);
+}
+
 function cursorDenyRules(configDirectory: string, dataDirectory: string): string[] {
   return [
     ...DENIED_TOOLS,
     ...SENSITIVE_READS.map((path) => `Read(${path})`),
+    ...cursorRootReadRules(configDirectory),
+    ...cursorRootReadRules(dataDirectory),
     ...SECRET_WRITES.map((path) => `Write(${path})`),
     `Write(${configDirectory}/**)`,
     `Write(${dataDirectory}/**)`,
