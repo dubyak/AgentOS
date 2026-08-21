@@ -108,6 +108,23 @@ class MutateAfterPrivateDiff extends GitCommandRunner {
   }
 }
 
+class AfterPrivateTree extends GitCommandRunner {
+  private called = false;
+
+  constructor(private readonly callback: (cwd: string, env: NodeJS.ProcessEnv) => void) {
+    super();
+  }
+
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.run(cwd, args, options);
+    if (!this.called && options.env?.GIT_OBJECT_DIRECTORY !== undefined && args[0] === "write-tree") {
+      this.called = true;
+      this.callback(cwd, options.env);
+    }
+    return result;
+  }
+}
+
 async function passthroughSandbox(request: ProcessRequest): Promise<ProcessResult> {
   if (request.command !== "cursor-agent" || request.args[0] !== "sandbox" || request.args[1] !== "run") {
     throw new Error("Unexpected repository test sandbox invocation");
@@ -521,6 +538,72 @@ describe("CodingWorktree", () => {
     await context.service.finalize({ runId: context.run.id });
 
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it("disables checkout and index hooks for every Git operation", async () => {
+    const context = await fixture();
+    const checkoutMarker = join(context.root, "post-checkout-marker");
+    const indexMarker = join(context.root, "post-index-change-marker");
+    writeFileSync(join(context.repositoryPath, ".git", "hooks", "post-checkout"), `#!/bin/sh\ntouch '${checkoutMarker}'\n`, { mode: 0o700 });
+    writeFileSync(join(context.repositoryPath, ".git", "hooks", "post-index-change"), `#!/bin/sh\ntouch '${indexMarker}'\n`, { mode: 0o700 });
+
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "safe change\n");
+    await context.service.finalize({ runId: context.run.id });
+
+    expect(existsSync(checkoutMarker)).toBe(false);
+    expect(existsSync(indexMarker)).toBe(false);
+  });
+
+  it("does not promote an orphan secret object from the private object database", async () => {
+    const secret = "orphan-private-secret";
+    const content = Buffer.from(`${secret}\n`);
+    const context = await fixture({ sensitiveValues: [secret] });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "safe change\n");
+    const objectId = blobId(context.repositoryPath, content);
+    const service = new CodingWorktree(context.repository, new AfterPrivateTree((cwd, env) => {
+      execFileSync("git", ["hash-object", "-w", "--no-filters", "--stdin"], { cwd, env, input: content });
+    }), passthroughSandbox);
+
+    await service.finalize({ runId: context.run.id });
+
+    expect(() => git(context.repositoryPath, ["cat-file", "-e", objectId])).toThrow();
+  });
+
+  it("refuses an existing canonical index lock without changing the index", async () => {
+    const context = await fixture();
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "safe change\n");
+    const indexPath = git(workspace.worktreePath, ["rev-parse", "--git-path", "index"]);
+    const lockPath = `${indexPath}.lock`;
+    const originalIndex = readFileSync(indexPath);
+    const service = new CodingWorktree(context.repository, new AfterPrivateTree(() => {
+      writeFileSync(lockPath, "concurrent lock", { flag: "wx" });
+    }), passthroughSandbox);
+
+    await expect(service.finalize({ runId: context.run.id })).rejects.toThrow();
+
+    expect(readFileSync(indexPath).equals(originalIndex)).toBe(true);
+    expect(readFileSync(lockPath, "utf8")).toBe("concurrent lock");
+  });
+
+  it("revalidates the original index after acquiring the canonical lock", async () => {
+    const context = await fixture();
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "safe change\n");
+    const indexPath = git(workspace.worktreePath, ["rev-parse", "--git-path", "index"]);
+    const raceBlob = blobId(context.repositoryPath, Buffer.from("racing index\n"));
+    let racingIndex = Buffer.alloc(0);
+    const service = new CodingWorktree(context.repository, new AfterPrivateTree((cwd) => {
+      git(cwd, ["update-index", "--add", "--cacheinfo", "100644", raceBlob, "race.txt"]);
+      racingIndex = readFileSync(indexPath);
+    }), passthroughSandbox);
+
+    await expect(service.finalize({ runId: context.run.id })).rejects.toThrow("index changed");
+
+    expect(readFileSync(indexPath).equals(racingIndex)).toBe(true);
+    expect(existsSync(`${indexPath}.lock`)).toBe(false);
   });
 
   it.each([

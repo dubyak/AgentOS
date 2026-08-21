@@ -5,23 +5,25 @@ import {
   constants,
   existsSync,
   fstatSync,
+  fsyncSync,
   lstatSync,
   mkdtempSync,
   mkdirSync,
   openSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import type { AgentRepository } from "../db/repository.js";
 import { runProcess, type ProcessRequest, type ProcessResult } from "../runner/process.js";
 import type { CodingWorkspaceRecord, RepositoryCatalogEntry } from "./contracts.js";
-import { GitCommandRunner, type GitCommandResult } from "./command.js";
+import { GitCommandRunner, type GitCommandOptions, type GitCommandResult } from "./command.js";
 import { RepositoryInspector } from "./repository-inspector.js";
 
 const OUTPUT_LIMIT = 64 * 1024;
@@ -172,15 +174,48 @@ function testEvidence(results: readonly TestResult[]): Buffer {
   return Buffer.from(`${canonicalJson({ commands: results })}\n`);
 }
 
+class HookDisabledGitRunner extends GitCommandRunner {
+  constructor(
+    private readonly delegate: GitCommandRunner,
+    private readonly hooksPath: string,
+  ) {
+    super();
+  }
+
+  private options(options: GitCommandOptions): GitCommandOptions {
+    return {
+      ...options,
+      env: {
+        ...process.env,
+        ...options.env,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.hooksPath",
+        GIT_CONFIG_VALUE_0: this.hooksPath,
+      },
+    };
+  }
+
+  override run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    return this.delegate.run(cwd, args, this.options(options));
+  }
+
+  override runBuffer(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    return this.delegate.runBuffer(cwd, args, this.options(options));
+  }
+}
+
 export class CodingWorktree {
   private readonly inspector: RepositoryInspector;
+  private readonly git: GitCommandRunner;
 
   constructor(
     private readonly repository: AgentRepository,
-    private readonly git = new GitCommandRunner(),
+    git = new GitCommandRunner(),
     private readonly launchTest = runProcess,
   ) {
-    this.inspector = new RepositoryInspector(git);
+    const hooksPath = realpathSync(mkdtempSync(join(tmpdir(), "agentos-empty-hooks-")));
+    this.git = new HookDisabledGitRunner(git, hooksPath);
+    this.inspector = new RepositoryInspector(this.git);
   }
 
   async prepare(input: PrepareCodingWorktreeInput): Promise<CodingWorkspaceRecord> {
@@ -612,9 +647,9 @@ export class CodingWorktree {
         throw new Error("Coding worktree changed during finalization");
       }
       const resultTree = (await this.git.run(workspace.worktreePath, ["write-tree"], { env })).stdout.trim();
-      await this.promotePrivateObjects(workspace.worktreePath, privateObjects, env);
-      if (!readFileSync(indexPath).equals(originalIndex)) throw new Error("Git index changed during finalization");
-      this.installIndex(indexPath, join(root, "index"));
+      await this.installIndex(indexPath, join(root, "index"), originalIndex, async () => {
+        await this.promotePrivateObjects(workspace.worktreePath, resultTree, privateObjects, env);
+      });
       const installedDiff = (await this.git.runBuffer(workspace.worktreePath, [
         "diff", "--cached", "--binary", workspace.baseCommit, "--",
       ])).stdout;
@@ -627,17 +662,26 @@ export class CodingWorktree {
 
   private async promotePrivateObjects(
     worktreePath: string,
+    resultTree: string,
     objectDirectory: string,
     env: NodeJS.ProcessEnv,
   ): Promise<void> {
-    const objectIds = readdirSync(objectDirectory, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && /^[0-9a-f]{2}$/.test(entry.name))
-      .flatMap((directory) => readdirSync(join(objectDirectory, directory.name))
-        .filter((name) => /^[0-9a-f]+$/.test(name))
-        .map((name) => `${directory.name}${name}`));
-    for (const objectId of objectIds) {
+    const reachable = new Map<string, string>([[resultTree, "tree"]]);
+    const entries = this.nullFields((await this.git.runBuffer(worktreePath, [
+      "ls-tree", "-r", "-t", "-z", "--full-tree", resultTree,
+    ], { env })).stdout);
+    for (const entry of entries) {
+      const match = /^\d{6} (blob|tree|commit) ([0-9a-f]+)\t/.exec(entry.toString("latin1"));
+      if (match === null) throw new Error("Git result-tree evidence is invalid");
+      reachable.set(match[2]!, match[1]!);
+    }
+    for (const [objectId, expectedType] of reachable) {
+      const privatePath = join(objectDirectory, objectId.slice(0, 2), objectId.slice(2));
+      if (!pathExists(privatePath)) continue;
       const type = (await this.git.run(worktreePath, ["cat-file", "-t", objectId], { env })).stdout.trim();
+      if (type !== expectedType) throw new Error("Git result-tree object type changed");
       const content = (await this.git.runBuffer(worktreePath, ["cat-file", type, objectId], { env })).stdout;
+      if (type === "blob") this.assertSafeEvidence(content);
       const promoted = (await this.git.run(worktreePath, [
         "hash-object", "-w", "--no-filters", "-t", type, "--stdin",
       ], { stdin: content })).stdout.trim();
@@ -645,16 +689,46 @@ export class CodingWorktree {
     }
   }
 
-  private installIndex(indexPath: string, candidatePath: string): void {
+  private async installIndex(
+    indexPath: string,
+    candidatePath: string,
+    originalIndex: Buffer,
+    beforeInstall: () => Promise<void>,
+  ): Promise<void> {
     const directory = realpathSync(dirname(indexPath));
     if (dirname(indexPath) !== directory) throw new Error("Git index directory changed");
-    const staging = mkdtempSync(join(directory, ".agentos-index-"));
+    const lockPath = `${indexPath}.lock`;
+    let descriptor: number | undefined;
+    let lockIdentity: ReturnType<typeof fstatSync> | undefined;
+    let installed = false;
     try {
-      const replacement = join(staging, "index");
-      writeFileSync(replacement, readFileSync(candidatePath), { flag: "wx", mode: 0o600 });
-      renameSync(replacement, indexPath);
+      descriptor = openSync(
+        lockPath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      lockIdentity = fstatSync(descriptor);
+      const indexStatus = lstatSync(indexPath);
+      if (!indexStatus.isFile() || indexStatus.isSymbolicLink() || !readFileSync(indexPath).equals(originalIndex)) {
+        throw new Error("Git index changed during finalization");
+      }
+      await beforeInstall();
+      writeFileSync(descriptor, readFileSync(candidatePath));
+      fsyncSync(descriptor);
+      closeSync(descriptor);
+      descriptor = undefined;
+      const currentLock = lstatSync(lockPath);
+      if (currentLock.dev !== lockIdentity.dev || currentLock.ino !== lockIdentity.ino) {
+        throw new Error("Git index lock changed during finalization");
+      }
+      renameSync(lockPath, indexPath);
+      installed = true;
     } finally {
-      rmSync(staging, { recursive: true, force: true });
+      if (descriptor !== undefined) closeSync(descriptor);
+      if (!installed && lockIdentity !== undefined && pathExists(lockPath)) {
+        const currentLock = lstatSync(lockPath);
+        if (currentLock.dev === lockIdentity.dev && currentLock.ino === lockIdentity.ino) unlinkSync(lockPath);
+      }
     }
   }
 
