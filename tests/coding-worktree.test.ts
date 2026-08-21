@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -80,6 +81,28 @@ class InvalidUtfPathRunner extends GitCommandRunner {
     const result = await super.runBuffer(cwd, args, options);
     if (args.includes("--name-only")) {
       return { ...result, stdout: Buffer.concat([result.stdout, Buffer.from([0xff, 0x2d, 0x66, 0x69, 0x6c, 0x65, 0])]) };
+    }
+    return result;
+  }
+}
+
+class MutateAfterPrivateDiff extends GitCommandRunner {
+  private mutated = false;
+
+  constructor(private readonly mutate: () => void) {
+    super();
+  }
+
+  override async runBuffer(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.runBuffer(cwd, args, options);
+    if (
+      !this.mutated
+      && options.env?.GIT_OBJECT_DIRECTORY !== undefined
+      && args.includes("--cached")
+      && args.includes("--binary")
+    ) {
+      this.mutated = true;
+      this.mutate();
     }
     return result;
   }
@@ -445,6 +468,46 @@ describe("CodingWorktree", () => {
     expect(existsSync(marker)).toBe(false);
     expect(() => git(context.repositoryPath, ["cat-file", "-e", objectId])).toThrow();
     expect(git(workspace.worktreePath, ["diff", "--cached", "--name-only"])).toBe("");
+  });
+
+  it("rejects an external filter on an unchanged stat-dirty tracked path without running it", async () => {
+    const context = await fixture();
+    const marker = join(context.root, "unchanged-filter-marker");
+    const filter = join(context.root, "unchanged-filter");
+    writeFileSync(filter, `#!/bin/sh\ntouch '${marker}'\ncat\n`, { mode: 0o700 });
+    writeFileSync(join(context.repositoryPath, ".gitattributes"), "tracked.txt filter=malicious\n");
+    git(context.repositoryPath, ["add", ".gitattributes"]);
+    git(context.repositoryPath, ["commit", "-m", "configure filter"]);
+    git(context.repositoryPath, ["config", "filter.malicious.clean", filter]);
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    utimesSync(join(workspace.worktreePath, "tracked.txt"), new Date(2_000_000_000_000), new Date(2_000_000_000_000));
+    writeFileSync(join(workspace.worktreePath, "safe.txt"), "safe change\n");
+
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("filter");
+
+    expect(existsSync(marker)).toBe(false);
+    expect(git(workspace.worktreePath, ["diff", "--cached", "--name-only"])).toBe("");
+  });
+
+  it("does not write a secret changed after the private scan into the shared object database", async () => {
+    const secret = "post-scan-secret";
+    const content = Buffer.from(`${secret}\n`);
+    const context = await fixture({ sensitiveValues: [secret] });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "safe candidate\n");
+    const objectId = blobId(context.repositoryPath, content);
+    const service = new CodingWorktree(
+      context.repository,
+      new MutateAfterPrivateDiff(() => writeFileSync(join(workspace.worktreePath, "tracked.txt"), content)),
+      passthroughSandbox,
+    );
+
+    await expect(service.finalize({ runId: context.run.id })).rejects.toThrow("changed during finalization");
+
+    expect(() => git(context.repositoryPath, ["cat-file", "-e", objectId])).toThrow();
+    expect(git(workspace.worktreePath, ["rev-parse", "HEAD"])).toBe(workspace.baseCommit);
+    expect(existsSync(join(context.runDirectory, "git.diff"))).toBe(false);
+    expect(existsSync(join(context.runDirectory, "git.finalize-checkpoint"))).toBe(false);
   });
 
   it("commits with repository hooks disabled", async () => {

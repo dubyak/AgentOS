@@ -10,7 +10,9 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -69,6 +71,11 @@ interface FinalizeCheckpoint {
   runId: string;
   testEvidenceSha256: string;
   workItemId: string;
+}
+
+interface SafeStage {
+  diff: Buffer;
+  resultTree: string;
 }
 
 function sha256(value: string | Buffer): string {
@@ -304,21 +311,15 @@ export class CodingWorktree {
     await this.assertChangedPaths(workspace.worktreePath, true);
 
     const testBytes = testEvidence(results);
-    const expectedDiff = await this.unstagedDiff(workspace);
-    if (expectedDiff.length === 0) throw new Error("Coding worktree has no changes");
-    await this.git.run(workspace.worktreePath, ["add", "-A", "--"]);
-    const stagedDiff = (await this.git.runBuffer(workspace.worktreePath, [
-      "diff", "--cached", "--binary", workspace.baseCommit, "--",
-    ])).stdout;
-    if (!stagedDiff.equals(expectedDiff)) throw new Error("Coding worktree changed during finalization");
-    writeImmutable(diffPath, stagedDiff);
+    const staged = await this.stageSafeSnapshot(workspace);
+    if (staged.diff.length === 0) throw new Error("Coding worktree has no changes");
+    writeImmutable(diffPath, staged.diff);
     writeImmutable(testEvidencePath, testBytes);
-    const resultTree = (await this.git.run(workspace.worktreePath, ["write-tree"])).stdout.trim();
     this.writeFinalizeCheckpoint(workspace, {
       baseCommit: workspace.baseCommit,
       branchName: workspace.branchName,
-      diffSha256: sha256(stagedDiff),
-      resultTree,
+      diffSha256: sha256(staged.diff),
+      resultTree: staged.resultTree,
       runId: workspace.runId,
       testEvidenceSha256: sha256(testBytes),
       workItemId: workspace.workItemId,
@@ -460,21 +461,10 @@ export class CodingWorktree {
     const tracked = this.nullFields(trackedOutput.stdout);
     const untracked = this.nullFields(untrackedOutput.stdout);
     const externalFilters = await this.externalFilters(worktreePath, [...tracked, ...untracked]);
-    for (const path of untracked) {
-      if (externalFilters.has(path.toString("base64"))) throw new Error("Changed path uses an external Git filter");
-    }
-    const neutralFilters = [...new Set(externalFilters.values())].flatMap((filter) => [
-      "-c", `filter.${filter}.clean=cat`,
-      "-c", `filter.${filter}.smudge=cat`,
-      "-c", `filter.${filter}.process=`,
-      "-c", `filter.${filter}.required=false`,
-    ]);
+    if (externalFilters.size > 0) throw new Error("Repository paths use an external Git filter");
     const modified = this.nullFields((await this.git.runBuffer(worktreePath, [
-      ...neutralFilters, "diff", "--name-only", "-z", "HEAD", "--",
+      "diff", "--name-only", "-z", "HEAD", "--",
     ])).stdout);
-    for (const path of modified) {
-      if (externalFilters.has(path.toString("base64"))) throw new Error("Changed path uses an external Git filter");
-    }
     const paths = [...modified, ...untracked];
     if (requireChanges && paths.length === 0) throw new Error("Coding worktree has no changes");
     const root = realpathSync(worktreePath);
@@ -587,7 +577,7 @@ export class CodingWorktree {
     throw new Error("AgentOS test evidence exists without a finalize checkpoint");
   }
 
-  private async unstagedDiff(workspace: CodingWorkspaceRecord): Promise<Buffer> {
+  private async stageSafeSnapshot(workspace: CodingWorkspaceRecord): Promise<SafeStage> {
     const root = mkdtempSync(join(dirname(workspace.worktreePath), ".scan-index-"));
     const privateObjects = join(root, "objects");
     mkdirSync(privateObjects, { mode: 0o700 });
@@ -602,6 +592,13 @@ export class CodingWorktree {
       GIT_OBJECT_DIRECTORY: privateObjects,
     };
     try {
+      const indexPath = resolve(
+        workspace.worktreePath,
+        (await this.git.run(workspace.worktreePath, ["rev-parse", "--git-path", "index"])).stdout.trim(),
+      );
+      const indexStatus = lstatSync(indexPath);
+      if (!indexStatus.isFile() || indexStatus.isSymbolicLink()) throw new Error("Git index is not a physical file");
+      const originalIndex = readFileSync(indexPath);
       await this.git.run(workspace.worktreePath, ["read-tree", workspace.baseCommit], { env });
       await this.git.run(workspace.worktreePath, ["add", "-A", "--"], { env });
       const diff = (await this.git.runBuffer(workspace.worktreePath, [
@@ -609,9 +606,55 @@ export class CodingWorktree {
       ], { env })).stdout;
       this.assertSafeEvidence(diff);
       await this.assertSafeChangedBlobs(workspace, env);
-      return diff;
+      try {
+        await this.git.run(workspace.worktreePath, ["diff", "--quiet", "--"], { env });
+      } catch {
+        throw new Error("Coding worktree changed during finalization");
+      }
+      const resultTree = (await this.git.run(workspace.worktreePath, ["write-tree"], { env })).stdout.trim();
+      await this.promotePrivateObjects(workspace.worktreePath, privateObjects, env);
+      if (!readFileSync(indexPath).equals(originalIndex)) throw new Error("Git index changed during finalization");
+      this.installIndex(indexPath, join(root, "index"));
+      const installedDiff = (await this.git.runBuffer(workspace.worktreePath, [
+        "diff", "--cached", "--binary", workspace.baseCommit, "--",
+      ])).stdout;
+      if (!installedDiff.equals(diff)) throw new Error("Coding index changed during finalization");
+      return { diff, resultTree };
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  private async promotePrivateObjects(
+    worktreePath: string,
+    objectDirectory: string,
+    env: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    const objectIds = readdirSync(objectDirectory, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /^[0-9a-f]{2}$/.test(entry.name))
+      .flatMap((directory) => readdirSync(join(objectDirectory, directory.name))
+        .filter((name) => /^[0-9a-f]+$/.test(name))
+        .map((name) => `${directory.name}${name}`));
+    for (const objectId of objectIds) {
+      const type = (await this.git.run(worktreePath, ["cat-file", "-t", objectId], { env })).stdout.trim();
+      const content = (await this.git.runBuffer(worktreePath, ["cat-file", type, objectId], { env })).stdout;
+      const promoted = (await this.git.run(worktreePath, [
+        "hash-object", "-w", "--no-filters", "-t", type, "--stdin",
+      ], { stdin: content })).stdout.trim();
+      if (promoted !== objectId) throw new Error("Promoted Git object identity changed");
+    }
+  }
+
+  private installIndex(indexPath: string, candidatePath: string): void {
+    const directory = realpathSync(dirname(indexPath));
+    if (dirname(indexPath) !== directory) throw new Error("Git index directory changed");
+    const staging = mkdtempSync(join(directory, ".agentos-index-"));
+    try {
+      const replacement = join(staging, "index");
+      writeFileSync(replacement, readFileSync(candidatePath), { flag: "wx", mode: 0o600 });
+      renameSync(replacement, indexPath);
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
     }
   }
 
