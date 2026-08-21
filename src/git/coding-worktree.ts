@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
 import {
   chmodSync,
   closeSync,
@@ -7,14 +6,16 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readFileSync,
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import type { AgentRepository } from "../db/repository.js";
+import { runProcess, type ProcessRequest, type ProcessResult } from "../runner/process.js";
 import type { CodingWorkspaceRecord, RepositoryCatalogEntry } from "./contracts.js";
 import { GitCommandRunner, type GitCommandResult } from "./command.js";
 import { RepositoryInspector } from "./repository-inspector.js";
@@ -56,6 +57,16 @@ interface TestResult {
   stderrSha256: string;
 }
 
+interface FinalizeCheckpoint {
+  baseCommit: string;
+  branchName: string;
+  diffSha256: string;
+  resultTree: string;
+  runId: string;
+  testEvidenceSha256: string;
+  workItemId: string;
+}
+
 function sha256(value: string | Buffer): string {
   return `sha256:${createHash("sha256").update(value).digest("hex")}`;
 }
@@ -93,7 +104,7 @@ function writeImmutable(path: string, content: Buffer): void {
   chmodSync(path, 0o400);
 }
 
-function pathExists(path: string): boolean {
+function pathExists(path: string | Buffer): boolean {
   try {
     lstatSync(path);
     return true;
@@ -102,39 +113,33 @@ function pathExists(path: string): boolean {
   }
 }
 
-function testEnvironment(): NodeJS.ProcessEnv {
-  return Object.fromEntries(
-    ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CI"]
-      .flatMap((name) => process.env[name] === undefined ? [] : [[name, process.env[name]!]]),
-  );
-}
-
-function runTest(cwd: string, argv: readonly string[], signal?: AbortSignal): Promise<TestResult> {
-  return new Promise((resolvePromise, reject) => {
-    execFile(argv[0]!, argv.slice(1), {
-      cwd,
-      encoding: "buffer",
-      env: testEnvironment(),
-      maxBuffer: OUTPUT_LIMIT,
-      timeout: TEST_TIMEOUT_MS,
-      signal,
-    }, (error, stdout, stderr) => {
-      const out = Buffer.from(stdout);
-      const err = Buffer.from(stderr);
-      if (error) {
-        const exitCode = typeof error.code === "number" ? error.code : undefined;
-        if (exitCode !== undefined) reject(new Error(`Repository test command failed with exit code ${exitCode}`));
-        else reject(error);
-        return;
-      }
-      resolvePromise({
-        argv,
-        exitCode: 0,
-        stdoutSha256: sha256(out),
-        stderrSha256: sha256(err),
-      });
-    });
+async function runTest(
+  cwd: string,
+  testHome: string,
+  argv: readonly string[],
+  signal: AbortSignal,
+  launch: (request: ProcessRequest) => Promise<ProcessResult>,
+): Promise<TestResult> {
+  const result = await launch({
+    command: "cursor-agent",
+    args: ["sandbox", "run", "--sandbox", "--allow-paths", testHome, ...argv],
+    stdin: "",
+    signal,
+    cwd,
+    env: { HOME: testHome },
+    maxOutputBytes: OUTPUT_LIMIT,
+    timeoutMs: TEST_TIMEOUT_MS,
+    killGraceMs: 100,
   });
+  if (result.status !== "completed" || result.exitCode !== 0 || result.truncated) {
+    throw new Error(`Repository test command failed: ${result.status}`);
+  }
+  return {
+    argv,
+    exitCode: 0,
+    stdoutSha256: sha256(Buffer.from(result.output)),
+    stderrSha256: sha256(Buffer.from(result.error)),
+  };
 }
 
 export class CodingWorktree {
@@ -143,6 +148,7 @@ export class CodingWorktree {
   constructor(
     private readonly repository: AgentRepository,
     private readonly git = new GitCommandRunner(),
+    private readonly launchTest = runProcess,
   ) {
     this.inspector = new RepositoryInspector(git);
   }
@@ -157,49 +163,51 @@ export class CodingWorktree {
     const runRoot = realpathSync(requestedRunRoot);
     const worktreePath = join(runRoot, "worktree");
     const branchName = `agentos/${input.runId}`;
+    const registered = this.persistedRepository(input.repository);
     const existing = this.repository.getCodingWorkspaceByRun(input.runId);
     if (existing !== undefined) {
       if (
         existing.workItemId !== input.workItemId
-        || existing.repositoryId !== input.repository.id
-        || existing.repositoryIdentity !== input.repository.repositoryIdentity
+        || existing.repositoryId !== registered.id
+        || existing.repositoryIdentity !== registered.repositoryIdentity
         || existing.baseRef !== input.baseRef
         || existing.worktreePath !== worktreePath
         || !["prepared", "review_pending"].includes(existing.status)
       ) {
         throw new Error("Persisted coding workspace does not match preparation request");
       }
-      await this.assertRepository(input.repository);
+      await this.assertRepository(registered);
       await this.verifyWorktree(existing, existing.resultCommit ?? existing.baseCommit);
+      this.assertNoMcp(existing.worktreePath);
       return existing;
     }
 
-    await this.assertRepository(input.repository);
-    if (!input.repository.allowedBaseBranches.includes(input.baseRef)) {
+    await this.assertRepository(registered);
+    if (!registered.allowedBaseBranches.includes(input.baseRef)) {
       throw new Error("Coding base branch is not allowed");
     }
-    this.assertNoMcp(input.repository.canonicalPath);
+    this.assertNoMcp(registered.canonicalPath);
     if (pathExists(worktreePath)) throw new Error("Coding worktree path already exists");
-    if (await this.branchHead(input.repository.canonicalPath, branchName) !== undefined) {
+    if (await this.branchHead(registered.canonicalPath, branchName) !== undefined) {
       throw new Error("Coding worktree branch already exists");
     }
 
-    const baseCommit = (await this.git.run(input.repository.canonicalPath, [
+    const baseCommit = (await this.git.run(registered.canonicalPath, [
       "rev-parse", "--verify", `refs/heads/${input.baseRef}^{commit}`,
     ])).stdout.trim();
-    const targetCommit = (await this.git.run(input.repository.canonicalPath, [
-      "rev-parse", "--verify", `refs/heads/${input.repository.targetBranch}^{commit}`,
+    const targetCommit = (await this.git.run(registered.canonicalPath, [
+      "rev-parse", "--verify", `refs/heads/${registered.targetBranch}^{commit}`,
     ])).stdout.trim();
     if (baseCommit !== targetCommit) throw new Error("Coding base does not match target branch");
     const now = new Date().toISOString();
     const record: CodingWorkspaceRecord = {
       runId: input.runId,
       workItemId: input.workItemId,
-      repositoryId: input.repository.id,
-      repositoryIdentity: input.repository.repositoryIdentity,
+      repositoryId: registered.id,
+      repositoryIdentity: registered.repositoryIdentity,
       baseRef: input.baseRef,
       baseCommit,
-      targetBranch: input.repository.targetBranch,
+      targetBranch: registered.targetBranch,
       branchName,
       worktreePath,
       status: "prepared",
@@ -207,11 +215,12 @@ export class CodingWorktree {
       updatedAt: now,
     };
 
-    await this.git.run(input.repository.canonicalPath, [
-      "worktree", "add", "-b", branchName, worktreePath, baseCommit,
-    ]);
     try {
+      await this.git.run(registered.canonicalPath, [
+        "worktree", "add", "-b", branchName, worktreePath, baseCommit,
+      ]);
       await this.verifyWorktree(record, baseCommit);
+      this.assertNoMcp(worktreePath);
       return this.repository.createCodingWorkspace(record);
     } catch (error) {
       try {
@@ -227,7 +236,11 @@ export class CodingWorktree {
     const workspace = this.requiredWorkspace(input.runId);
     const registered = this.requiredRepository(workspace);
     await this.assertRepository(registered);
-    if (workspace.status === "review_pending") return this.persistedEvidence(workspace);
+    if (workspace.status === "review_pending") {
+      await this.verifyWorktree(workspace, workspace.resultCommit!);
+      this.assertNoMcp(workspace.worktreePath);
+      return this.persistedEvidence(workspace);
+    }
     if (workspace.status !== "prepared") throw new Error(`Coding workspace is not finalizable: ${workspace.status}`);
 
     const head = (await this.git.run(workspace.worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
@@ -239,9 +252,14 @@ export class CodingWorktree {
     await this.assertChangedPaths(workspace.worktreePath, true);
     await this.requiredGitIdentity(workspace.worktreePath);
 
+    const checkpointPath = this.evidencePaths(workspace).checkpointPath;
+    if (pathExists(checkpointPath)) return this.commitCheckpointed(workspace);
+
     const results: TestResult[] = [];
+    const testHome = this.testHome(workspace);
+    const signal = input.signal ?? new AbortController().signal;
     for (const command of registered.testCommands) {
-      results.push(await runTest(workspace.worktreePath, command, input.signal));
+      results.push(await runTest(workspace.worktreePath, testHome, command, signal, this.launchTest));
     }
     await this.verifyWorktree(workspace, workspace.baseCommit);
     this.assertNoMcp(workspace.worktreePath);
@@ -249,30 +267,24 @@ export class CodingWorktree {
 
     const testBytes = Buffer.from(`${canonicalJson({ commands: results })}\n`);
     await this.git.run(workspace.worktreePath, ["add", "-A", "--"]);
-    const stagedDiff = Buffer.from((await this.git.run(workspace.worktreePath, [
+    const stagedDiff = (await this.git.runBuffer(workspace.worktreePath, [
       "diff", "--cached", "--binary", workspace.baseCommit, "--",
-    ])).stdout);
+    ])).stdout;
     if (stagedDiff.length === 0) throw new Error("Coding worktree has no changes");
     const { diffPath, testEvidencePath } = this.evidencePaths(workspace);
     writeImmutable(diffPath, stagedDiff);
     writeImmutable(testEvidencePath, testBytes);
-
-    await this.git.run(workspace.worktreePath, [
-      "commit", "-m", `AgentOS result for ${workspace.workItemId}`,
-    ]);
-    const resultCommit = (await this.git.run(workspace.worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
-    await this.verifyResultCommit(workspace, resultCommit);
-    const committedDiff = Buffer.from((await this.git.run(workspace.worktreePath, [
-      "diff", "--binary", `${workspace.baseCommit}..${resultCommit}`, "--",
-    ])).stdout);
-    if (!committedDiff.equals(stagedDiff)) throw new Error("Result commit differs from reviewed worktree diff");
-    const settled = this.repository.settleCodingWorkspace(workspace.runId, {
-      status: "review_pending",
-      resultCommit,
-      diffSha256: sha256(committedDiff),
+    const resultTree = (await this.git.run(workspace.worktreePath, ["write-tree"])).stdout.trim();
+    this.writeFinalizeCheckpoint(workspace, {
+      baseCommit: workspace.baseCommit,
+      branchName: workspace.branchName,
+      diffSha256: sha256(stagedDiff),
+      resultTree,
+      runId: workspace.runId,
       testEvidenceSha256: sha256(testBytes),
+      workItemId: workspace.workItemId,
     });
-    return this.persistedEvidence(settled);
+    return this.commitCheckpointed(workspace);
   }
 
   async abandon(input: CodingWorktreeInput): Promise<void> {
@@ -287,8 +299,12 @@ export class CodingWorktree {
       const status = await this.status(workspace.worktreePath);
       if (status.length > 0) throw new Error("Coding worktree has changes and cannot be abandoned");
       await this.git.run(registered.canonicalPath, ["worktree", "remove", workspace.worktreePath]);
-    } else if (await this.registeredWorktree(registered.canonicalPath, workspace.worktreePath)) {
-      throw new Error("Registered coding worktree path is missing");
+      await this.recordCleanupProof(workspace, "abandon", expectedHead);
+    } else {
+      if (await this.registeredWorktree(registered.canonicalPath, workspace.worktreePath)) {
+        throw new Error("Registered coding worktree path is missing");
+      }
+      this.requireCleanupProof(workspace, "abandon", expectedHead);
     }
     await this.deleteRecognizedBranch(registered.canonicalPath, workspace.branchName, expectedHead);
     this.repository.settleCodingWorkspace(workspace.runId, { status: "abandoned" });
@@ -307,6 +323,12 @@ export class CodingWorktree {
         throw new Error("Applied coding worktree has changes and cannot be retired");
       }
       await this.git.run(registered.canonicalPath, ["worktree", "remove", workspace.worktreePath]);
+      await this.recordCleanupProof(workspace, "retire", workspace.resultCommit);
+    } else {
+      if (await this.registeredWorktree(registered.canonicalPath, workspace.worktreePath)) {
+        throw new Error("Registered applied worktree path is missing");
+      }
+      this.requireCleanupProof(workspace, "retire", workspace.resultCommit);
     }
     await this.deleteRecognizedBranch(registered.canonicalPath, workspace.branchName, workspace.resultCommit);
   }
@@ -324,6 +346,21 @@ export class CodingWorktree {
       || registered.repositoryIdentity !== workspace.repositoryIdentity
     ) {
       throw new Error("Coding workspace repository registration changed");
+    }
+    return registered;
+  }
+
+  private persistedRepository(caller: RepositoryCatalogEntry): RepositoryCatalogEntry {
+    const registered = this.repository.getRegisteredRepository(caller.id);
+    if (
+      registered === undefined
+      || registered.canonicalPath !== caller.canonicalPath
+      || registered.repositoryIdentity !== caller.repositoryIdentity
+      || registered.targetBranch !== caller.targetBranch
+      || JSON.stringify(registered.allowedBaseBranches) !== JSON.stringify(caller.allowedBaseBranches)
+      || JSON.stringify(registered.testCommands) !== JSON.stringify(caller.testCommands)
+    ) {
+      throw new Error("Caller repository catalog entry does not match persisted policy");
     }
     return registered;
   }
@@ -378,23 +415,42 @@ export class CodingWorktree {
 
   private async assertChangedPaths(worktreePath: string, requireChanges: boolean): Promise<void> {
     const outputs = await Promise.all([
-      this.git.run(worktreePath, ["diff", "--name-only", "-z", "HEAD", "--"]),
-      this.git.run(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--"]),
+      this.git.runBuffer(worktreePath, ["diff", "--name-only", "-z", "HEAD", "--"]),
+      this.git.runBuffer(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--"]),
     ]);
-    const paths = outputs.flatMap(({ stdout }) => stdout.split("\0").filter(Boolean));
+    const paths = outputs.flatMap(({ stdout }) => {
+      const result: Buffer[] = [];
+      let start = 0;
+      for (let index = 0; index < stdout.length; index += 1) {
+        if (stdout[index] !== 0) continue;
+        if (index > start) result.push(stdout.subarray(start, index));
+        start = index + 1;
+      }
+      if (start < stdout.length) result.push(stdout.subarray(start));
+      return result;
+    });
     if (requireChanges && paths.length === 0) throw new Error("Coding worktree has no changes");
     const root = realpathSync(worktreePath);
+    const rootBytes = Buffer.from(root);
     for (const changedPath of paths) {
-      if (isAbsolute(changedPath) || changedPath.split(/[\\/]/).includes("..")) {
+      const components: Buffer[] = [];
+      let start = 0;
+      for (let index = 0; index <= changedPath.length; index += 1) {
+        if (index === changedPath.length || changedPath[index] === 0x2f) {
+          components.push(changedPath.subarray(start, index));
+          start = index + 1;
+        }
+      }
+      if (
+        changedPath[0] === 0x2f
+        || components.some((component) => component.length === 0 || component.equals(Buffer.from("..")))
+      ) {
         throw new Error("Changed path escapes the coding worktree");
       }
-      const absolute = resolve(root, changedPath);
-      if (relative(root, absolute).startsWith(`..${sep}`) || relative(root, absolute) === "..") {
-        throw new Error("Changed path escapes the coding worktree");
-      }
+      const absolute = Buffer.concat([rootBytes, Buffer.from("/"), changedPath]);
       if (pathExists(absolute) && lstatSync(absolute).isSymbolicLink()) {
-        const target = realpathSync(absolute);
-        if (target !== root && !target.startsWith(`${root}${sep}`)) {
+        const target = realpathSync.native(absolute, { encoding: "buffer" });
+        if (!target.equals(rootBytes) && !target.subarray(0, rootBytes.length + 1).equals(Buffer.concat([rootBytes, Buffer.from("/")]))) {
           throw new Error("Changed path escapes the coding worktree");
         }
       }
@@ -418,7 +474,67 @@ export class CodingWorktree {
     return {
       diffPath: join(runRoot, "git.diff"),
       testEvidencePath: join(runRoot, "git.tests"),
+      checkpointPath: join(runRoot, "git.finalize-checkpoint"),
     };
+  }
+
+  private testHome(workspace: CodingWorkspaceRecord): string {
+    const path = join(dirname(workspace.worktreePath), "test-home");
+    if (!pathExists(path)) mkdirSync(path, { mode: 0o700 });
+    const status = lstatSync(path);
+    if (!status.isDirectory() || status.isSymbolicLink() || realpathSync(path) !== path) {
+      throw new Error("Repository test HOME is not a physical AgentOS directory");
+    }
+    return path;
+  }
+
+  private cleanupProofBytes(
+    workspace: CodingWorkspaceRecord,
+    action: "abandon" | "retire",
+    expectedHead: string,
+  ): Buffer {
+    return Buffer.from(`${canonicalJson({
+      action,
+      branchName: workspace.branchName,
+      expectedHead,
+      runId: workspace.runId,
+      worktreePath: workspace.worktreePath,
+    })}\n`);
+  }
+
+  private cleanupProofPath(workspace: CodingWorkspaceRecord, action: "abandon" | "retire"): string {
+    return join(dirname(workspace.worktreePath), `git.${action}-checkpoint`);
+  }
+
+  private async recordCleanupProof(
+    workspace: CodingWorkspaceRecord,
+    action: "abandon" | "retire",
+    expectedHead: string,
+  ): Promise<void> {
+    const registered = this.requiredRepository(workspace);
+    if (
+      pathExists(workspace.worktreePath)
+      || await this.registeredWorktree(registered.canonicalPath, workspace.worktreePath)
+    ) {
+      throw new Error("Coding worktree removal could not be proven");
+    }
+    writeImmutable(this.cleanupProofPath(workspace, action), this.cleanupProofBytes(workspace, action, expectedHead));
+  }
+
+  private requireCleanupProof(
+    workspace: CodingWorkspaceRecord,
+    action: "abandon" | "retire",
+    expectedHead: string,
+  ): void {
+    let proof: Buffer;
+    try {
+      proof = physicalFile(this.cleanupProofPath(workspace, action));
+    } catch {
+      throw new Error("Missing coding worktree has no durable cleanup proof");
+    }
+    if (!proof.equals(this.cleanupProofBytes(workspace, action, expectedHead))) {
+      throw new Error("Coding worktree cleanup proof does not match persisted identity");
+    }
   }
 
   private persistedEvidence(workspace: CodingWorkspaceRecord): CodingEvidence {
@@ -446,11 +562,100 @@ export class CodingWorktree {
     };
   }
 
-  private async verifyResultCommit(workspace: CodingWorkspaceRecord, resultCommit: string): Promise<void> {
-    const parent = (await this.git.run(workspace.worktreePath, ["rev-parse", `${resultCommit}^`])).stdout.trim();
-    if (parent !== workspace.baseCommit) throw new Error("Result commit is not a direct child of the coding base");
+  private readFinalizeCheckpoint(workspace: CodingWorkspaceRecord): FinalizeCheckpoint {
+    const { checkpointPath } = this.evidencePaths(workspace);
+    let content: Buffer;
+    try {
+      content = physicalFile(checkpointPath);
+    } catch {
+      throw new Error("AgentOS finalize checkpoint is missing or invalid");
+    }
+    let checkpoint: FinalizeCheckpoint;
+    try {
+      checkpoint = JSON.parse(content.toString("utf8")) as FinalizeCheckpoint;
+    } catch {
+      throw new Error("AgentOS finalize checkpoint is missing or invalid");
+    }
+    if (
+      `${canonicalJson(checkpoint)}\n` !== content.toString("utf8")
+      || checkpoint.runId !== workspace.runId
+      || checkpoint.workItemId !== workspace.workItemId
+      || checkpoint.baseCommit !== workspace.baseCommit
+      || checkpoint.branchName !== workspace.branchName
+      || !/^[0-9a-f]{40,64}$/.test(checkpoint.resultTree)
+      || !/^sha256:[0-9a-f]{64}$/.test(checkpoint.diffSha256)
+      || !/^sha256:[0-9a-f]{64}$/.test(checkpoint.testEvidenceSha256)
+    ) {
+      throw new Error("AgentOS finalize checkpoint does not match the coding workspace");
+    }
+    return checkpoint;
+  }
+
+  private writeFinalizeCheckpoint(workspace: CodingWorkspaceRecord, checkpoint: FinalizeCheckpoint): void {
+    writeImmutable(
+      this.evidencePaths(workspace).checkpointPath,
+      Buffer.from(`${canonicalJson(checkpoint)}\n`),
+    );
+  }
+
+  private async verifyCommitShape(workspace: CodingWorkspaceRecord, resultCommit: string): Promise<void> {
+    const parents = (await this.git.run(workspace.worktreePath, [
+      "rev-list", "--parents", "-n", "1", resultCommit,
+    ])).stdout.trim().split(/\s+/);
+    if (parents.length !== 2 || parents[0] !== resultCommit || parents[1] !== workspace.baseCommit) {
+      throw new Error("Result commit must have exactly one parent equal to the coding base");
+    }
     const subject = (await this.git.run(workspace.worktreePath, ["show", "-s", "--format=%s", resultCommit])).stdout.trim();
     if (subject !== `AgentOS result for ${workspace.workItemId}`) throw new Error("Result commit was not created by AgentOS");
+  }
+
+  private async verifyResultCommit(
+    workspace: CodingWorkspaceRecord,
+    resultCommit: string,
+    checkpoint: FinalizeCheckpoint,
+  ): Promise<void> {
+    await this.verifyCommitShape(workspace, resultCommit);
+    const tree = (await this.git.run(workspace.worktreePath, ["show", "-s", "--format=%T", resultCommit])).stdout.trim();
+    if (tree !== checkpoint.resultTree) throw new Error("Result commit tree does not match the AgentOS checkpoint");
+  }
+
+  private async commitCheckpointed(workspace: CodingWorkspaceRecord): Promise<CodingEvidence> {
+    const checkpoint = this.readFinalizeCheckpoint(workspace);
+    const { diffPath, testEvidencePath } = this.evidencePaths(workspace);
+    const diff = physicalFile(diffPath);
+    const tests = physicalFile(testEvidencePath);
+    if (sha256(diff) !== checkpoint.diffSha256 || sha256(tests) !== checkpoint.testEvidenceSha256) {
+      throw new Error("AgentOS finalize checkpoint evidence changed");
+    }
+    const head = (await this.git.run(workspace.worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
+    if (head !== workspace.baseCommit) return this.recoverCommittedEvidence(
+      workspace,
+      this.requiredRepository(workspace),
+      head,
+    );
+    const tree = (await this.git.run(workspace.worktreePath, ["write-tree"])).stdout.trim();
+    const stagedDiff = (await this.git.runBuffer(workspace.worktreePath, [
+      "diff", "--cached", "--binary", workspace.baseCommit, "--",
+    ])).stdout;
+    if (tree !== checkpoint.resultTree || !stagedDiff.equals(diff)) {
+      throw new Error("Checkpointed coding index changed before commit");
+    }
+    await this.git.run(workspace.worktreePath, [
+      "commit", "-m", `AgentOS result for ${workspace.workItemId}`,
+    ]);
+    const resultCommit = (await this.git.run(workspace.worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
+    await this.verifyResultCommit(workspace, resultCommit, checkpoint);
+    const committedDiff = (await this.git.runBuffer(workspace.worktreePath, [
+      "diff", "--binary", `${workspace.baseCommit}..${resultCommit}`, "--",
+    ])).stdout;
+    if (!committedDiff.equals(diff)) throw new Error("Result commit differs from reviewed worktree diff");
+    const settled = this.repository.settleCodingWorkspace(workspace.runId, {
+      status: "review_pending",
+      resultCommit,
+      diffSha256: checkpoint.diffSha256,
+      testEvidenceSha256: checkpoint.testEvidenceSha256,
+    });
+    return this.persistedEvidence(settled);
   }
 
   private async recoverCommittedEvidence(
@@ -459,15 +664,20 @@ export class CodingWorktree {
     resultCommit: string,
   ): Promise<CodingEvidence> {
     await this.verifyWorktree(workspace, resultCommit);
-    await this.verifyResultCommit(workspace, resultCommit);
+    await this.verifyCommitShape(workspace, resultCommit);
+    const checkpoint = this.readFinalizeCheckpoint(workspace);
+    await this.verifyResultCommit(workspace, resultCommit, checkpoint);
     if ((await this.status(workspace.worktreePath)).length > 0) throw new Error("Coding worktree HEAD changed");
     this.assertNoMcp(workspace.worktreePath);
     const { diffPath, testEvidencePath } = this.evidencePaths(workspace);
     const diff = physicalFile(diffPath);
     const tests = physicalFile(testEvidencePath);
-    const currentDiff = Buffer.from((await this.git.run(registered.canonicalPath, [
+    if (sha256(diff) !== checkpoint.diffSha256 || sha256(tests) !== checkpoint.testEvidenceSha256) {
+      throw new Error("Recovered evidence differs from AgentOS finalize checkpoint");
+    }
+    const currentDiff = (await this.git.runBuffer(registered.canonicalPath, [
       "diff", "--binary", `${workspace.baseCommit}..${resultCommit}`, "--",
-    ])).stdout);
+    ])).stdout;
     if (!currentDiff.equals(diff)) throw new Error("Recovered result commit differs from immutable evidence");
     const settled = this.repository.settleCodingWorkspace(workspace.runId, {
       status: "review_pending",

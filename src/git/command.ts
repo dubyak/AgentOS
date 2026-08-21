@@ -5,6 +5,11 @@ export interface GitCommandResult {
   stderr: string;
 }
 
+export interface GitCommandBufferResult {
+  stdout: Buffer;
+  stderr: Buffer;
+}
+
 export interface GitCommandOptions {
   timeoutMs?: number;
 }
@@ -22,6 +27,20 @@ export class GitCommandRunner {
       }, (error, stdout, stderr) => {
         if (error) reject(error);
         else resolve({ stdout, stderr });
+      });
+    });
+  }
+
+  runBuffer(cwd: string, args: readonly string[], options: GitCommandOptions = {}): Promise<GitCommandBufferResult> {
+    return new Promise((resolve, reject) => {
+      execFile("git", args, {
+        cwd,
+        encoding: "buffer",
+        maxBuffer: 1_048_576,
+        timeout: options.timeoutMs ?? this.defaultTimeoutMs,
+      }, (error, stdout, stderr) => {
+        if (error) reject(error);
+        else resolve({ stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) });
       });
     });
   }

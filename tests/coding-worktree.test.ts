@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -18,7 +19,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { CodingWorktree } from "../src/git/coding-worktree.js";
+import { GitCommandRunner } from "../src/git/command.js";
 import { RepositoryInspector } from "../src/git/repository-inspector.js";
+import { runProcess, type ProcessRequest, type ProcessResult } from "../src/runner/process.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -30,7 +33,56 @@ function git(cwd: string, args: readonly string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
-async function fixture(options: { testCommands?: string[][] } = {}) {
+function rawGit(cwd: string, args: readonly string[]): Buffer {
+  return execFileSync("git", args, { cwd, encoding: "buffer" });
+}
+
+function forgeLegacyEvidence(runDirectory: string, repositoryPath: string, base: string, result: string): void {
+  writeFileSync(join(runDirectory, "git.diff"), rawGit(repositoryPath, ["diff", "--binary", `${base}..${result}`, "--"]), { mode: 0o400 });
+  writeFileSync(join(runDirectory, "git.tests"), '{"commands":[]}\n', { mode: 0o400 });
+  chmodSync(join(runDirectory, "git.diff"), 0o400);
+  chmodSync(join(runDirectory, "git.tests"), 0o400);
+}
+
+class ThrowAfterWorktreeAdd extends GitCommandRunner {
+  private thrown = false;
+
+  override async run(cwd: string, args: readonly string[]) {
+    const result = await super.run(cwd, args);
+    if (!this.thrown && args[0] === "worktree" && args[1] === "add") {
+      this.thrown = true;
+      throw new Error("simulated post-checkout failure");
+    }
+    return result;
+  }
+}
+
+class InvalidUtfPathRunner extends GitCommandRunner {
+  override async runBuffer(cwd: string, args: readonly string[]) {
+    const result = await super.runBuffer(cwd, args);
+    if (args.includes("--name-only")) {
+      return { ...result, stdout: Buffer.concat([result.stdout, Buffer.from([0xff, 0x2d, 0x66, 0x69, 0x6c, 0x65, 0])]) };
+    }
+    return result;
+  }
+}
+
+async function passthroughSandbox(request: ProcessRequest): Promise<ProcessResult> {
+  if (request.command !== "cursor-agent" || request.args[0] !== "sandbox" || request.args[1] !== "run") {
+    throw new Error("Unexpected repository test sandbox invocation");
+  }
+  return runProcess({
+    ...request,
+    command: request.args[5]!,
+    args: request.args.slice(6),
+  });
+}
+
+async function fixture(options: {
+  targetBranch?: string;
+  testCommands?: string[][];
+  testLauncher?: (request: ProcessRequest) => Promise<ProcessResult>;
+} = {}) {
   const root = mkdtempSync(join(tmpdir(), "agentos-coding-worktree-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const repositoryPath = join(root, "repository");
@@ -43,6 +95,9 @@ async function fixture(options: { testCommands?: string[][] } = {}) {
   writeFileSync(join(repositoryPath, "tracked.txt"), "base\n");
   git(repositoryPath, ["add", "tracked.txt"]);
   git(repositoryPath, ["commit", "-m", "initial"]);
+  if (options.targetBranch !== undefined && options.targetBranch !== "main") {
+    git(repositoryPath, ["branch", options.targetBranch]);
+  }
 
   const database = openDatabase(join(root, "agentos.sqlite"));
   cleanups.push(() => database.close());
@@ -66,7 +121,7 @@ async function fixture(options: { testCommands?: string[][] } = {}) {
     id: "agentos-test",
     canonicalPath: repositoryPath,
     allowedBaseBranches: ["main"],
-    targetBranch: "main",
+    targetBranch: options.targetBranch ?? "main",
     testCommands: options.testCommands ?? [[process.execPath, "-e", "process.exit(0)"]],
   });
   repository.registerRepository(registeredRepository);
@@ -79,7 +134,7 @@ async function fixture(options: { testCommands?: string[][] } = {}) {
     registeredRepository,
     item,
     run: claim.run,
-    service: new CodingWorktree(repository),
+    service: new CodingWorktree(repository, undefined, options.testLauncher ?? passthroughSandbox),
   };
 }
 
@@ -124,18 +179,15 @@ describe("CodingWorktree", () => {
       runDirectory: disallowed.runDirectory,
     })).rejects.toThrow("allowed");
 
-    const divergent = await fixture();
-    git(divergent.repositoryPath, ["branch", "feature"]);
+    const divergent = await fixture({ targetBranch: "target" });
     writeFileSync(join(divergent.repositoryPath, "tracked.txt"), "target moved\n");
     git(divergent.repositoryPath, ["add", "tracked.txt"]);
     git(divergent.repositoryPath, ["commit", "-m", "move target"]);
-    git(divergent.repositoryPath, ["checkout", "--quiet", "feature"]);
-    const entry = { ...divergent.registeredRepository, allowedBaseBranches: ["feature"] };
     await expect(divergent.service.prepare({
       workItemId: divergent.item.id,
       runId: divergent.run.id,
-      repository: entry,
-      baseRef: "feature",
+      repository: divergent.registeredRepository,
+      baseRef: "main",
       runDirectory: divergent.runDirectory,
     })).rejects.toThrow("target branch");
 
@@ -149,6 +201,63 @@ describe("CodingWorktree", () => {
       baseRef: "main",
       runDirectory: mcp.runDirectory,
     })).rejects.toThrow("MCP");
+  });
+
+  it("checks MCP in the selected commit and safely removes the rejected worktree", async () => {
+    const context = await fixture();
+    mkdirSync(join(context.repositoryPath, ".cursor"));
+    writeFileSync(join(context.repositoryPath, ".cursor", "mcp.json"), "{}\n");
+    git(context.repositoryPath, ["add", ".cursor/mcp.json"]);
+    git(context.repositoryPath, ["commit", "-m", "tracked MCP"]);
+    rmSync(join(context.repositoryPath, ".cursor"), { recursive: true });
+
+    await expect(context.service.prepare({
+      workItemId: context.item.id,
+      runId: context.run.id,
+      repository: context.registeredRepository,
+      baseRef: "main",
+      runDirectory: context.runDirectory,
+    })).rejects.toThrow("MCP");
+
+    expect(existsSync(join(context.runDirectory, "worktree"))).toBe(false);
+    expect(git(context.repositoryPath, ["branch", "--list", `agentos/${context.run.id}`])).toBe("");
+    expect(context.repository.getCodingWorkspaceByRun(context.run.id)).toBeUndefined();
+
+    const recovered = await fixture();
+    const recoveredWorkspace = await recovered.service.prepare({
+      workItemId: recovered.item.id,
+      runId: recovered.run.id,
+      repository: recovered.registeredRepository,
+      baseRef: "main",
+      runDirectory: recovered.runDirectory,
+    });
+    mkdirSync(join(recoveredWorkspace.worktreePath, ".cursor"));
+    writeFileSync(join(recoveredWorkspace.worktreePath, ".cursor", "mcp.json"), "{}\n");
+
+    await expect(recovered.service.prepare({
+      workItemId: recovered.item.id,
+      runId: recovered.run.id,
+      repository: recovered.registeredRepository,
+      baseRef: "main",
+      runDirectory: recovered.runDirectory,
+    })).rejects.toThrow("MCP");
+    expect(existsSync(recoveredWorkspace.worktreePath)).toBe(true);
+  });
+
+  it("uses only persisted repository policy and rejects a forged caller catalog entry", async () => {
+    const context = await fixture();
+    await expect(context.service.prepare({
+      workItemId: context.item.id,
+      runId: context.run.id,
+      repository: {
+        ...context.registeredRepository,
+        allowedBaseBranches: ["main", "forged"],
+        testCommands: [[process.execPath, "-e", "process.exit(0)"], ["forged-test"]],
+      },
+      baseRef: "main",
+      runDirectory: context.runDirectory,
+    })).rejects.toThrow("catalog");
+    expect(existsSync(join(context.runDirectory, "worktree"))).toBe(false);
   });
 
   it("refuses pre-existing branches, paths, and symlinked worktree paths", async () => {
@@ -185,6 +294,22 @@ describe("CodingWorktree", () => {
     })).rejects.toThrow("path");
   });
 
+  it("cleans up only a fully verified worktree when add reports a late failure", async () => {
+    const context = await fixture();
+    const service = new CodingWorktree(context.repository, new ThrowAfterWorktreeAdd());
+
+    await expect(service.prepare({
+      workItemId: context.item.id,
+      runId: context.run.id,
+      repository: context.registeredRepository,
+      baseRef: "main",
+      runDirectory: context.runDirectory,
+    })).rejects.toThrow("post-checkout");
+
+    expect(existsSync(join(context.runDirectory, "worktree"))).toBe(false);
+    expect(git(context.repositoryPath, ["branch", "--list", `agentos/${context.run.id}`])).toBe("");
+  });
+
   it("finalizes text and binary changes into one direct-child result commit with immutable evidence", async () => {
     const context = await fixture({
       testCommands: [
@@ -219,6 +344,134 @@ describe("CodingWorktree", () => {
       testEvidenceSha256: evidence.testEvidenceSha256,
     });
     expect(await context.service.finalize({ runId: context.run.id })).toEqual(evidence);
+    mkdirSync(join(workspace.worktreePath, ".cursor"));
+    writeFileSync(join(workspace.worktreePath, ".cursor", "mcp.json"), "{}\n");
+    await expect(context.service.finalize({ runId: context.run.id })).rejects.toThrow("MCP");
+  });
+
+  it("handles invalid UTF-8 changed-path bytes without lossy decoding", async () => {
+    const context = await fixture();
+    const service = new CodingWorktree(context.repository, new InvalidUtfPathRunner(), passthroughSandbox);
+    const workspace = await service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "raw paths\n");
+
+    const evidence = await service.finalize({ runId: context.run.id });
+    const expected = rawGit(workspace.worktreePath, ["diff", "--binary", `${workspace.baseCommit}..${evidence.resultCommit}`, "--"]);
+
+    expect(readFileSync(evidence.diffPath).equals(expected)).toBe(true);
+  });
+
+  it("runs registered tests through Cursor's bounded sandbox and process-group runner with isolated HOME", async () => {
+    const invocations: ProcessRequest[] = [];
+    const context = await fixture({
+      testLauncher: async (request) => {
+        invocations.push(request);
+        return passthroughSandbox(request);
+      },
+      testCommands: [
+      [process.execPath, "-e", "require('fs').writeFileSync(process.env.HOME+'/home-proof','isolated')"],
+    ] });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "sandboxed\n");
+
+    await context.service.finalize({ runId: context.run.id });
+
+    const testHome = join(dirname(workspace.worktreePath), "test-home");
+    expect(readFileSync(join(testHome, "home-proof"), "utf8")).toBe("isolated");
+    expect(invocations).toHaveLength(1);
+    for (const invocation of invocations) {
+      expect(invocation).toMatchObject({
+        command: "cursor-agent",
+        cwd: workspace.worktreePath,
+        env: { HOME: testHome },
+        maxOutputBytes: 64 * 1024,
+      });
+      expect(invocation.args.slice(0, 5)).toEqual([
+        "sandbox", "run", "--sandbox", "--allow-paths", testHome,
+      ]);
+      expect(invocation.args).not.toContain("--network");
+      expect(invocation.killGraceMs).toBe(100);
+    }
+  }, 20_000);
+
+  it("does not grant registered tests write access outside the worktree and isolated HOME", async () => {
+    let invocation: ProcessRequest | undefined;
+    const context = await fixture({
+      testLauncher: async (request) => {
+        invocation = request;
+        return {
+          status: "completed",
+          output: "",
+          error: "",
+          exitCode: 0,
+          truncated: false,
+          lines: [],
+        };
+      },
+      testCommands: [[
+      process.execPath,
+      "-e",
+      "require('fs').writeFileSync('../escaped-by-test.txt','forbidden')",
+    ]] });
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "sandboxed\n");
+
+    await context.service.finalize({ runId: context.run.id });
+
+    expect(existsSync(join(context.runDirectory, "escaped-by-test.txt"))).toBe(false);
+    expect(invocation?.args).toEqual([
+      "sandbox", "run", "--sandbox", "--allow-paths", join(dirname(workspace.worktreePath), "test-home"),
+      process.execPath,
+      "-e",
+      "require('fs').writeFileSync('../escaped-by-test.txt','forbidden')",
+    ]);
+  });
+
+  it("requires an AgentOS pre-commit checkpoint and rejects exact-subject provider and merge commits", async () => {
+    const interrupted = await fixture();
+    const interruptedWorkspace = await interrupted.service.prepare({ workItemId: interrupted.item.id, runId: interrupted.run.id, repository: interrupted.registeredRepository, baseRef: "main", runDirectory: interrupted.runDirectory });
+    writeFileSync(join(interruptedWorkspace.worktreePath, "tracked.txt"), "interrupted\n");
+    const settle = interrupted.repository.settleCodingWorkspace.bind(interrupted.repository);
+    let interruptedOnce = false;
+    interrupted.repository.settleCodingWorkspace = (runId, update) => {
+      if (!interruptedOnce && update.status === "review_pending") {
+        interruptedOnce = true;
+        throw new Error("simulated settlement interruption");
+      }
+      return settle(runId, update);
+    };
+    await expect(interrupted.service.finalize({ runId: interrupted.run.id })).rejects.toThrow("settlement interruption");
+    const interruptedHead = git(interruptedWorkspace.worktreePath, ["rev-parse", "HEAD"]);
+    expect(interruptedHead).not.toBe(interruptedWorkspace.baseCommit);
+    const recovered = await interrupted.service.finalize({ runId: interrupted.run.id });
+    expect(recovered.resultCommit).toBe(interruptedHead);
+    expect(git(interruptedWorkspace.worktreePath, ["rev-list", "--parents", "-n", "1", recovered.resultCommit]).split(" ")).toHaveLength(2);
+
+    const provider = await fixture();
+    const providerWorkspace = await provider.service.prepare({ workItemId: provider.item.id, runId: provider.run.id, repository: provider.registeredRepository, baseRef: "main", runDirectory: provider.runDirectory });
+    writeFileSync(join(providerWorkspace.worktreePath, "tracked.txt"), "provider\n");
+    git(providerWorkspace.worktreePath, ["add", "tracked.txt"]);
+    git(providerWorkspace.worktreePath, ["commit", "-m", `AgentOS result for ${provider.item.id}`]);
+    const providerHead = git(providerWorkspace.worktreePath, ["rev-parse", "HEAD"]);
+    forgeLegacyEvidence(provider.runDirectory, providerWorkspace.worktreePath, providerWorkspace.baseCommit, providerHead);
+    await expect(provider.service.finalize({ runId: provider.run.id })).rejects.toThrow("checkpoint");
+    expect(provider.repository.getCodingWorkspaceByRun(provider.run.id)?.status).toBe("prepared");
+
+    const merge = await fixture();
+    const mergeWorkspace = await merge.service.prepare({ workItemId: merge.item.id, runId: merge.run.id, repository: merge.registeredRepository, baseRef: "main", runDirectory: merge.runDirectory });
+    git(mergeWorkspace.worktreePath, ["checkout", "--quiet", "-b", "provider-side"]);
+    writeFileSync(join(mergeWorkspace.worktreePath, "side.txt"), "side\n");
+    git(mergeWorkspace.worktreePath, ["add", "side.txt"]);
+    git(mergeWorkspace.worktreePath, ["commit", "-m", "side"]);
+    git(mergeWorkspace.worktreePath, ["checkout", "--quiet", mergeWorkspace.branchName]);
+    writeFileSync(join(mergeWorkspace.worktreePath, "main.txt"), "main\n");
+    git(mergeWorkspace.worktreePath, ["add", "main.txt"]);
+    git(mergeWorkspace.worktreePath, ["commit", "-m", "main"]);
+    git(mergeWorkspace.worktreePath, ["merge", "--no-ff", "provider-side", "-m", `AgentOS result for ${merge.item.id}`]);
+    const mergeHead = git(mergeWorkspace.worktreePath, ["rev-parse", "HEAD"]);
+    forgeLegacyEvidence(merge.runDirectory, mergeWorkspace.worktreePath, mergeWorkspace.baseCommit, mergeHead);
+    await expect(merge.service.finalize({ runId: merge.run.id })).rejects.toThrow("parent");
+    expect(merge.repository.getCodingWorkspaceByRun(merge.run.id)?.status).toBe("prepared");
   });
 
   it("rejects no-op, changed-HEAD, MCP, failed-test, and cancelled finalization", async () => {
@@ -291,6 +544,18 @@ describe("CodingWorktree", () => {
     await expect(replaced.service.abandon({ runId: replaced.run.id })).rejects.toThrow("registered");
     expect(readFileSync(join(replacedWorkspace.worktreePath, "keep.txt"), "utf8")).toBe("unrecognized\n");
     expect(lstatSync(dirname(replacedWorkspace.worktreePath)).isDirectory()).toBe(true);
+
+    const missing = await fixture();
+    const missingWorkspace = await missing.service.prepare({ workItemId: missing.item.id, runId: missing.run.id, repository: missing.registeredRepository, baseRef: "main", runDirectory: missing.runDirectory });
+    git(missing.repositoryPath, ["worktree", "remove", missingWorkspace.worktreePath]);
+    await expect(missing.service.abandon({ runId: missing.run.id })).rejects.toThrow("proof");
+    expect(missing.repository.getCodingWorkspaceByRun(missing.run.id)?.status).toBe("prepared");
+
+    const registeredMissing = await fixture();
+    const registeredMissingWorkspace = await registeredMissing.service.prepare({ workItemId: registeredMissing.item.id, runId: registeredMissing.run.id, repository: registeredMissing.registeredRepository, baseRef: "main", runDirectory: registeredMissing.runDirectory });
+    rmSync(registeredMissingWorkspace.worktreePath, { recursive: true });
+    await expect(registeredMissing.service.abandon({ runId: registeredMissing.run.id })).rejects.toThrow("missing");
+    expect(registeredMissing.repository.getCodingWorkspaceByRun(registeredMissing.run.id)?.status).toBe("prepared");
   });
 
   it("retires an applied worktree without changing its result provenance", async () => {
@@ -307,5 +572,15 @@ describe("CodingWorktree", () => {
       status: "applied",
       resultCommit: evidence.resultCommit,
     });
+
+    const missing = await fixture();
+    const missingWorkspace = await missing.service.prepare({ workItemId: missing.item.id, runId: missing.run.id, repository: missing.registeredRepository, baseRef: "main", runDirectory: missing.runDirectory });
+    writeFileSync(join(missingWorkspace.worktreePath, "tracked.txt"), "missing\n");
+    await missing.service.finalize({ runId: missing.run.id });
+    missing.repository.settleCodingWorkspace(missing.run.id, { status: "applied" });
+    git(missing.repositoryPath, ["worktree", "remove", missingWorkspace.worktreePath]);
+
+    await expect(missing.service.retireApplied({ runId: missing.run.id })).rejects.toThrow("proof");
+    expect(git(missing.repositoryPath, ["branch", "--list", missingWorkspace.branchName])).not.toBe("");
   });
 });
