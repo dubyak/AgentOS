@@ -25,6 +25,7 @@ import {
 import {
   collectInvocationWorkspaceArtifacts,
   prepareInvocationPackage,
+  verifyInvocationPackage,
 } from "../src/runner/invocation-package.js";
 
 function sha256(value: string | Buffer): string {
@@ -365,11 +366,52 @@ describe("Cursor invocation packages", () => {
         invocationId: "invocation-1",
         workspacePath: escaped,
         sanitizeForPersistence: (value) => value,
-      })).toThrow("physical directory");
+      })).toThrow("does not match its invocation");
     } finally {
       rmSync(runDirectory, { recursive: true, force: true });
     }
   });
+
+  it.each(["outside", "wrong-invocation"] as const)(
+    "rejects a normal physical %s workspace instead of collecting it",
+    (kind) => {
+      const runDirectory = mkdtempSync(join(tmpdir(), "agentos-invocation-wrong-root-"));
+      try {
+        const prepared = prepareInvocationPackage({
+          runDirectory,
+          invocationId: "invocation-1",
+          prompt: "bounded prompt",
+          workflowId: "general",
+          workflowVersion: "1.1.0",
+          selectedSkills: [],
+          selectedPreferences: [],
+        });
+        const wrongWorkspace = kind === "outside"
+          ? join(runDirectory, "ordinary-workspace")
+          : prepareInvocationPackage({
+              runDirectory,
+              invocationId: "invocation-2",
+              prompt: "another prompt",
+              workflowId: "general",
+              workflowVersion: "1.1.0",
+              selectedSkills: [],
+              selectedPreferences: [],
+            }).workspacePath;
+        if (kind === "outside") mkdirSync(wrongWorkspace);
+        writeFileSync(join(wrongWorkspace, "result.md"), "output");
+
+        expect(() => collectInvocationWorkspaceArtifacts({
+          runDirectory,
+          invocationId: "invocation-1",
+          workspacePath: wrongWorkspace,
+          sanitizeForPersistence: (value) => value,
+        })).toThrow("does not match its invocation");
+        expect(() => verifyInvocationPackage(prepared)).not.toThrow();
+      } finally {
+        rmSync(runDirectory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects aggregate output above four MiB before copying any artifact", () => {
     const runDirectory = mkdtempSync(join(tmpdir(), "agentos-invocation-total-limit-"));

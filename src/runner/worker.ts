@@ -51,6 +51,7 @@ import { buildInvocationContext } from "./context-pack.js";
 import {
   collectInvocationWorkspaceArtifacts,
   prepareInvocationPackage,
+  verifyInvocationPackage,
   type PreparedInvocationPackage,
 } from "./invocation-package.js";
 import { FakeAdapter } from "./fake-adapter.js";
@@ -1847,6 +1848,7 @@ export class Worker {
               }
               if (cursorInvocationPackage !== undefined) {
                 try {
+                  verifyInvocationPackage(cursorInvocationPackage);
                   const artifacts = collectInvocationWorkspaceArtifacts({
                     runDirectory,
                     invocationId: invocation.id,

@@ -292,6 +292,70 @@ describe("Worker", () => {
     expect(statSync(outputArtifact.path).mode & 0o777).toBe(0o400);
   });
 
+  it.each(["deleted", "replaced", "permissions", "content"] as const)(
+    "fails closed when Cursor leaves the immutable manifest %s",
+    async (tamper) => {
+      const { database, directory } = createStore();
+      const profiles = new ProfileRegistry([{
+        id: "cursor_local", version: "1.0.0", adapter: "cursor_agent_cli",
+        providerFamily: "cursor", authMode: "subscription", executionLocation: "local",
+        capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+      }]);
+      const repo = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repo.ingest({
+        source: "test",
+        source_event_id: crypto.randomUUID(),
+        title: "Draft in Cursor",
+        workflow: "general",
+        mode: "direct",
+        payload: { prompt: "Draft in Cursor" },
+        requested_engine: "cursor",
+        classification: "internal",
+      });
+      repo.transition(item.id, "ready");
+      const adapter: AgentAdapter = {
+        id: "cursor_agent_cli",
+        name: "cursor",
+        availability: async () => ({ status: "ready" }),
+        start: async (request) => {
+          const manifestPath = join(request.cwd, "agentos-context.json");
+          const original = readFileSync(manifestPath);
+          writeFileSync(join(request.cwd, "result.md"), "must not be accepted\n");
+          if (tamper === "deleted") {
+            unlinkSync(manifestPath);
+          } else if (tamper === "replaced") {
+            unlinkSync(manifestPath);
+            writeFileSync(manifestPath, original, { mode: 0o400 });
+          } else if (tamper === "permissions") {
+            chmodSync(manifestPath, 0o600);
+          } else {
+            chmodSync(manifestPath, 0o600);
+            writeFileSync(manifestPath, "changed manifest");
+            chmodSync(manifestPath, 0o400);
+          }
+          return { status: "completed", output: "cursor output", artifacts: [] };
+        },
+      };
+
+      await new Worker(repo, {
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        adapterRegistry: new AdapterRegistry([adapter]),
+        runtimeDirectory: directory,
+      }).tick();
+
+      expect(repo.getWorkItem(item.id)?.state).toBe("failed");
+      expect(repo.listAgentInvocations(item.id)).toEqual([
+        expect.objectContaining({
+          status: "finished",
+          resultStatus: "failed",
+          result: expect.objectContaining({ status: "failed", transient: false }),
+        }),
+      ]);
+      expect(repo.listArtifacts(item.id).map(({ kind }) => kind)).not.toContain("agent.workspace_file");
+    },
+  );
+
   it("routes planner and executor through different capability-matched profiles", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-profile-routing-"));
     const database = openDatabase(join(directory, "agentos.sqlite"));

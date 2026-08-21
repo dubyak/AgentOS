@@ -10,6 +10,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
@@ -87,6 +88,8 @@ export interface PreparedInvocationPackage {
   readonly manifestSha256: string;
   readonly storedBytes: number;
   readonly workspacePath: string;
+  readonly manifestDevice: number;
+  readonly manifestInode: number;
 }
 
 export interface CollectInvocationWorkspaceArtifactsInput {
@@ -189,13 +192,63 @@ export function prepareInvocationPackage(input: PrepareInvocationPackageInput): 
   }) as InvocationPackageManifest;
   const bytes = Buffer.from(JSON.stringify(manifest), "utf8");
   persistReadOnlyFile(paths.manifestPath, bytes);
+  const manifestStatus = lstatSync(paths.manifestPath);
   return Object.freeze({
     manifest: Object.freeze(manifest),
     manifestPath: paths.manifestPath,
     manifestSha256: sha256(bytes),
     storedBytes: bytes.byteLength,
     workspacePath: paths.workspacePath,
+    manifestDevice: manifestStatus.dev,
+    manifestInode: manifestStatus.ino,
   });
+}
+
+export function verifyInvocationPackage(prepared: PreparedInvocationPackage): void {
+  let descriptor: number | undefined;
+  try {
+    const pathStatus = lstatSync(prepared.manifestPath);
+    if (pathStatus.isSymbolicLink() || !pathStatus.isFile()) {
+      throw new Error("manifest is not a regular physical file");
+    }
+    descriptor = openSync(prepared.manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const openedStatus = fstatSync(descriptor);
+    const bytes = readFileSync(descriptor);
+    const finalStatus = fstatSync(descriptor);
+    const currentPathStatus = lstatSync(prepared.manifestPath);
+    if (
+      !openedStatus.isFile()
+      || !finalStatus.isFile()
+      || currentPathStatus.isSymbolicLink()
+      || !currentPathStatus.isFile()
+      || openedStatus.dev !== prepared.manifestDevice
+      || openedStatus.ino !== prepared.manifestInode
+      || finalStatus.dev !== prepared.manifestDevice
+      || finalStatus.ino !== prepared.manifestInode
+      || currentPathStatus.dev !== prepared.manifestDevice
+      || currentPathStatus.ino !== prepared.manifestInode
+    ) {
+      throw new Error("manifest file identity changed");
+    }
+    if ((finalStatus.mode & 0o777) !== 0o400 || (currentPathStatus.mode & 0o777) !== 0o400) {
+      throw new Error("manifest permissions changed");
+    }
+    if (
+      finalStatus.size !== prepared.storedBytes
+      || currentPathStatus.size !== prepared.storedBytes
+      || bytes.byteLength !== prepared.storedBytes
+    ) {
+      throw new Error("manifest byte count changed");
+    }
+    if (sha256(bytes) !== prepared.manifestSha256) {
+      throw new Error("manifest content changed");
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invocation package manifest integrity check failed: ${message}`);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
 }
 
 interface ValidatedWorkspaceFile {
@@ -263,10 +316,34 @@ function workspaceFiles(input: CollectInvocationWorkspaceArtifactsInput): readon
   return files;
 }
 
+function verifyInvocationWorkspacePath(input: CollectInvocationWorkspaceArtifactsInput): string {
+  const paths = invocationPaths(input.runDirectory, input.invocationId);
+  if (resolve(input.workspacePath) !== paths.workspacePath) {
+    throw new Error("Invocation workspace does not match its invocation");
+  }
+  const chain = [paths.root, paths.invocationsRoot, paths.invocationDirectory, paths.workspacePath];
+  for (const path of chain) {
+    const status = lstatSync(path);
+    if (status.isSymbolicLink() || !status.isDirectory()) {
+      throw new Error(`Invocation workspace ancestry is not physical: ${path}`);
+    }
+  }
+  let physicalParent = realpathSync(paths.root);
+  for (const path of chain.slice(1)) {
+    const physicalPath = realpathSync(path);
+    if (dirname(physicalPath) !== physicalParent) {
+      throw new Error("Invocation workspace escapes its physical ancestry");
+    }
+    physicalParent = physicalPath;
+  }
+  return paths.workspacePath;
+}
+
 export function collectInvocationWorkspaceArtifacts(
   input: CollectInvocationWorkspaceArtifactsInput,
 ): readonly CreateArtifactInput[] {
-  const files = workspaceFiles(input);
+  const workspacePath = verifyInvocationWorkspacePath(input);
+  const files = workspaceFiles({ ...input, workspacePath });
   const runRoot = resolve(input.runDirectory);
   const artifactsRoot = resolve(runRoot, "artifacts");
   const invocationArtifactsRoot = resolve(artifactsRoot, "invocations", input.invocationId);
