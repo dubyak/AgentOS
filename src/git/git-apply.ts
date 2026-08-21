@@ -1,13 +1,18 @@
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants,
   fstatSync,
   lstatSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   realpathSync,
+  rmSync,
+  writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { z } from "zod";
@@ -38,6 +43,24 @@ const resultMetadataSchema = evidenceMetadataSchema.extend({
   result_contract_version: z.string(),
   result_contract_sha256: z.string(),
 });
+
+const referenceTransactionHook = `#!/bin/sh
+expected_old=$(git config --get agentos.expectedOld) || exit 1
+expected_new=$(git config --get agentos.expectedNew) || exit 1
+expected_ref=$(git config --get agentos.expectedRef) || exit 1
+marker=$(git config --get agentos.marker) || exit 1
+while IFS=' ' read -r old new ref; do
+  case "$ref" in
+    refs/heads/*)
+      if [ "$old" != "$expected_old" ] || [ "$new" != "$expected_new" ] || [ "$ref" != "$expected_ref" ]; then
+        echo "AgentOS rejected an unexpected branch transaction" >&2
+        exit 1
+      fi
+      [ "$1" != committed ] || printf 'accepted\n' > "$marker"
+      ;;
+  esac
+done
+`;
 
 function sha256(value: Buffer): string {
   return `sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -332,7 +355,7 @@ export class GitApplyAction {
         validated.databaseSnapshot,
       );
       mutationStarted = true;
-      await this.git.run(validated.registered.canonicalPath, ["merge", "--ff-only", validated.payload.result_commit]);
+      await this.mergeReviewedCommit(validated);
       try {
         validated = await this.validator.validate({
           reviewId,
@@ -391,6 +414,34 @@ export class GitApplyAction {
         runId: review?.runId,
       });
       throw error;
+    }
+  }
+
+  private async mergeReviewedCommit(validated: ValidatedGitApplyBinding): Promise<void> {
+    const hookDirectory = mkdtempSync(join(tmpdir(), "agentos-git-apply-hook-"));
+    const hookPath = join(hookDirectory, "reference-transaction");
+    const markerPath = join(hookDirectory, "accepted");
+    try {
+      chmodSync(hookDirectory, 0o700);
+      writeFileSync(hookPath, referenceTransactionHook, { encoding: "utf8", flag: "wx", mode: 0o500 });
+      await this.git.run(validated.registered.canonicalPath, [
+        "-c", `core.hooksPath=${hookDirectory}`,
+        "-c", `agentos.expectedOld=${validated.payload.base_commit}`,
+        "-c", `agentos.expectedNew=${validated.payload.result_commit}`,
+        "-c", `agentos.expectedRef=refs/heads/${validated.payload.target_branch}`,
+        "-c", `agentos.marker=${markerPath}`,
+        "merge", "--ff-only", validated.payload.result_commit,
+      ]);
+      if (readFileSync(markerPath, "utf8") !== "accepted\n") {
+        throw new Error("Git apply target transaction was not observed");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error("Git apply target transaction was not observed", { cause: error });
+      }
+      throw error;
+    } finally {
+      rmSync(hookDirectory, { recursive: true, force: true });
     }
   }
 }

@@ -50,7 +50,7 @@ class FailedPostMergeVerification extends GitCommandRunner {
 
   override async run(cwd: string, args: readonly string[]) {
     const result = await super.run(cwd, args);
-    if (args[0] === "merge") this.merged = true;
+    if (args.includes("merge")) this.merged = true;
     if (this.merged && args[0] === "rev-parse" && args[1] === "HEAD") {
       return { ...result, stdout: `${"0".repeat(40)}\n` };
     }
@@ -75,7 +75,7 @@ class MergeBarrier extends GitCommandRunner {
   }
 
   override async run(cwd: string, args: readonly string[]) {
-    if (args[0] === "merge") {
+    if (args.includes("merge")) {
       this.enter();
       await this.barrier;
     }
@@ -830,6 +830,56 @@ describe("GitApplyAction", () => {
     expect(git(context.primaryPath, ["rev-parse", "HEAD"])).toBe(context.payload.result_commit);
     expect(context.repository.getReview(context.review.id)?.status).toBe("approved");
     expect(context.repository.getWorkItem(context.item.id)?.state).toBe("completed");
+  });
+
+  it("fences a primary branch switch after final validation without advancing the wrong branch", async () => {
+    const context = await fixture();
+    git(context.primaryPath, ["branch", "other", context.payload.base_commit]);
+    const barrier = new MergeBarrier();
+    const approval = new GitApplyAction(context.repository, context.codingWorktree, barrier).approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    );
+    await barrier.entered;
+
+    git(context.primaryPath, ["checkout", "other"]);
+    barrier.release();
+
+    await expect(approval).rejects.toThrow();
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/other"])).toBe(context.payload.base_commit);
+    expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
+    expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("review_pending");
+    expect(context.repository.getWorkItem(context.item.id)?.state).toBe("needs_review");
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([
+      expect.objectContaining({ reviewId: context.review.id, mutationStartedAt: expect.any(String) }),
+    ]);
+  });
+
+  it("does not settle when another process advances the target during the final merge window", async () => {
+    const context = await fixture();
+    const barrier = new MergeBarrier();
+    const approval = new GitApplyAction(context.repository, context.codingWorktree, barrier).approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    );
+    await barrier.entered;
+
+    git(context.primaryPath, ["merge", "--ff-only", context.payload.result_commit]);
+    barrier.release();
+
+    await expect(approval).rejects.toThrow();
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.result_commit);
+    expect(git(context.primaryPath, ["symbolic-ref", "--short", "HEAD"])).toBe("main");
+    expect(git(context.primaryPath, ["status", "--porcelain=v2", "--untracked-files=all"])).toBe("");
+    expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
+    expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("review_pending");
+    expect(context.repository.getWorkItem(context.item.id)?.state).toBe("needs_review");
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([
+      expect.objectContaining({ reviewId: context.review.id, mutationStartedAt: expect.any(String) }),
+    ]);
   });
 
   it("keeps protected apply approvable when YOLO skipped only the output-review stage", async () => {
