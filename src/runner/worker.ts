@@ -1336,14 +1336,19 @@ export class Worker {
         const review = this.repository.getReview(claim.reviewId);
         try {
           if (review === undefined) throw new Error("Git apply recovery review is missing");
-          await this.gitApplyBindingValidator.validate({
+          const validated = await this.gitApplyBindingValidator.validate({
             reviewId: claim.reviewId,
             payloadHash: review.payloadHash,
             claimToken: claim.token,
             mutationStarted: false,
             primary: "base",
           });
-          this.repository.releaseGitApplyMutationClaim(claim.reviewId, claim.token);
+          this.repository.releaseGitApplyMutationClaim(
+            claim.reviewId,
+            review.payloadHash,
+            claim.token,
+            validated.databaseSnapshot,
+          );
           return true;
         } catch (error) {
           this.reconciledCodingRuns.add(claim.reviewId);
@@ -1370,6 +1375,7 @@ export class Worker {
           validated.review.id,
           validated.review.payloadHash,
           claim.token,
+          validated.databaseSnapshot,
           "startup-recovery",
           validated.review.binding,
         );

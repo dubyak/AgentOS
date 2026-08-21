@@ -557,13 +557,16 @@ describe("Worker", () => {
     await harness.worker().tick();
     const review = harness.repo.listReviews(harness.item.id)[0]!;
     const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
-    harness.repo.markGitApplyMutationStarted(review.id, claim.token);
+    const base = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, false);
+    harness.repo.markGitApplyMutationStarted(review.id, review.payloadHash, claim.token, base.databaseSnapshot);
+    const started = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, true);
     const gitApplyBindingValidator = {
       async validate() {
         return {
           review: review as typeof review & { runId: string },
           payload: review.payload as never,
           registered: harness.repo.getRegisteredRepository("agentos-test")!,
+          databaseSnapshot: started.databaseSnapshot,
         };
       },
     };
@@ -583,7 +586,8 @@ describe("Worker", () => {
     await harness.worker().tick();
     const review = harness.repo.listReviews(harness.item.id)[0]!;
     const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
-    harness.repo.markGitApplyMutationStarted(review.id, claim.token);
+    const base = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, false);
+    harness.repo.markGitApplyMutationStarted(review.id, review.payloadHash, claim.token, base.databaseSnapshot);
     let validations = 0;
     const gitApplyBindingValidator = {
       async validate() {
@@ -607,8 +611,17 @@ describe("Worker", () => {
     await harness.worker().tick();
     const review = harness.repo.listReviews(harness.item.id)[0]!;
     const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
-    harness.repo.markGitApplyMutationStarted(review.id, claim.token);
-    harness.repo.settleGitApplyReview(review.id, review.payloadHash, claim.token, "test", review.binding);
+    const base = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, false);
+    harness.repo.markGitApplyMutationStarted(review.id, review.payloadHash, claim.token, base.databaseSnapshot);
+    const started = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, true);
+    harness.repo.settleGitApplyReview(
+      review.id,
+      review.payloadHash,
+      claim.token,
+      started.databaseSnapshot,
+      "test",
+      review.binding,
+    );
 
     expect(await harness.worker().tick()).toBe(true);
 
@@ -626,10 +639,17 @@ describe("Worker", () => {
       .run("2000-01-01T00:00:00.000Z", review.id);
     const gitApplyBindingValidator = {
       async validate() {
+        const currentClaim = harness.repo.listGitApplyMutationClaims()[0]!;
         return {
           review: review as typeof review & { runId: string },
           payload: review.payload as never,
           registered: harness.repo.getRegisteredRepository("agentos-test")!,
+          databaseSnapshot: harness.repo.requireGitApplyRecoveryClaim(
+            review.id,
+            review.payloadHash,
+            currentClaim.token,
+            false,
+          ).databaseSnapshot,
         };
       },
     };
@@ -648,7 +668,8 @@ describe("Worker", () => {
     const review = harness.repo.listReviews(harness.item.id)[0]!;
     const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
     if (started) {
-      harness.repo.markGitApplyMutationStarted(review.id, claim.token);
+      const base = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, false);
+      harness.repo.markGitApplyMutationStarted(review.id, review.payloadHash, claim.token, base.databaseSnapshot);
     } else {
       harness.database.prepare("UPDATE reviews SET mutation_claimed_at = ? WHERE id = ?")
         .run("2000-01-01T00:00:00.000Z", review.id);

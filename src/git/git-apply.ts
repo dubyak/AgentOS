@@ -12,7 +12,12 @@ import { dirname, join } from "node:path";
 
 import { z } from "zod";
 
-import type { AgentRepository, ArtifactRecord, ReviewRecord } from "../db/repository.js";
+import type {
+  AgentRepository,
+  ArtifactRecord,
+  GitApplyDatabaseSnapshot,
+  ReviewRecord,
+} from "../db/repository.js";
 import { workflowPackForDefinition } from "../workflows/pack.js";
 import { parseWorkflowPackResultArtifact } from "../workflows/pack-result.js";
 import { CodingWorktree } from "./coding-worktree.js";
@@ -65,6 +70,7 @@ export interface ValidatedGitApplyBinding {
   review: ReviewRecord & { runId: string };
   payload: GitApplyPayload;
   registered: RepositoryCatalogEntry;
+  databaseSnapshot: GitApplyDatabaseSnapshot;
 }
 
 export class GitApplyBindingValidator {
@@ -78,7 +84,7 @@ export class GitApplyBindingValidator {
   }
 
   async validate(input: GitApplyBindingValidationInput): Promise<ValidatedGitApplyBinding> {
-    const { review, payload } = this.repository.requireGitApplyRecoveryClaim(
+    const { review, payload, databaseSnapshot } = this.repository.requireGitApplyRecoveryClaim(
       input.reviewId,
       input.payloadHash,
       input.claimToken,
@@ -233,7 +239,7 @@ export class GitApplyBindingValidator {
       throw new Error("Git apply worktree identity changed");
     }
     await this.assertPrimary(registered.canonicalPath, payload, input.primary);
-    return { review, payload, registered };
+    return { review, payload, registered, databaseSnapshot };
   }
 
   private async assertPrimary(
@@ -299,13 +305,13 @@ export class GitApplyAction {
     let review: ReviewRecord | undefined;
     let claimToken: string | undefined;
     let mutationStarted = false;
+    let validated: ValidatedGitApplyBinding | undefined;
     try {
       review = this.repository.getReview(reviewId);
       if (review === undefined) throw new Error(`Review not found: ${reviewId}`);
       const claimed = this.repository.claimGitApplyReview(reviewId, payloadHash, review.binding);
       review = claimed.review;
       claimToken = claimed.claim.token;
-      let validated: ValidatedGitApplyBinding;
       try {
         validated = await this.validator.validate({
           reviewId,
@@ -319,11 +325,16 @@ export class GitApplyAction {
           cause: error,
         });
       }
-      this.repository.markGitApplyMutationStarted(reviewId, claimToken);
+      this.repository.markGitApplyMutationStarted(
+        reviewId,
+        payloadHash,
+        claimToken,
+        validated.databaseSnapshot,
+      );
       mutationStarted = true;
       await this.git.run(validated.registered.canonicalPath, ["merge", "--ff-only", validated.payload.result_commit]);
       try {
-        await this.validator.validate({
+        validated = await this.validator.validate({
           reviewId,
           payloadHash,
           claimToken,
@@ -339,8 +350,9 @@ export class GitApplyAction {
         reviewId,
         payloadHash,
         claimToken,
+        validated.databaseSnapshot,
         decidedBy,
-        review.binding,
+        validated.review.binding,
       );
       try {
         await this.codingWorktree.retireApplied({ runId: review.runId! });
@@ -354,7 +366,19 @@ export class GitApplyAction {
     } catch (error) {
       if (claimToken !== undefined && !mutationStarted) {
         try {
-          this.repository.releaseGitApplyMutationClaim(reviewId, claimToken);
+          const databaseSnapshot = validated?.databaseSnapshot
+            ?? this.repository.requireGitApplyRecoveryClaim(
+              reviewId,
+              payloadHash,
+              claimToken,
+              false,
+            ).databaseSnapshot;
+          this.repository.releaseGitApplyMutationClaim(
+            reviewId,
+            payloadHash,
+            claimToken,
+            databaseSnapshot,
+          );
         } catch (releaseError) {
           this.repository.recordWorkerFailure("git.apply.claim_release", releaseError, {
             workItemId: review?.workItemId,

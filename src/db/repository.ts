@@ -674,6 +674,11 @@ export interface GitApplyMutationClaim {
   mutationStartedAt?: string;
 }
 
+declare const gitApplyDatabaseSnapshotBrand: unique symbol;
+export type GitApplyDatabaseSnapshot = string & {
+  readonly [gitApplyDatabaseSnapshotBrand]: true;
+};
+
 export type PersistedRemoteJobStatus = "pending_dispatch" | RemoteJobStatus;
 
 export interface RemoteJobRecord {
@@ -3724,8 +3729,20 @@ export class AgentRepository {
     });
   }
 
-  markGitApplyMutationStarted(id: string, token: string): GitApplyMutationClaim {
+  markGitApplyMutationStarted(
+    id: string,
+    expectedPayloadHash: string,
+    token: string,
+    expectedDatabaseSnapshot: GitApplyDatabaseSnapshot,
+  ): GitApplyMutationClaim {
     return transaction(this.database, () => {
+      this.assertGitApplyDatabaseSnapshot(
+        id,
+        expectedPayloadHash,
+        token,
+        false,
+        expectedDatabaseSnapshot,
+      );
       const timestamp = new Date().toISOString();
       const marked = this.database.prepare(`
         UPDATE reviews SET mutation_started_at = ?
@@ -3737,8 +3754,20 @@ export class AgentRepository {
     });
   }
 
-  releaseGitApplyMutationClaim(id: string, token: string): void {
+  releaseGitApplyMutationClaim(
+    id: string,
+    expectedPayloadHash: string,
+    token: string,
+    expectedDatabaseSnapshot: GitApplyDatabaseSnapshot,
+  ): void {
     transaction(this.database, () => {
+      this.assertGitApplyDatabaseSnapshot(
+        id,
+        expectedPayloadHash,
+        token,
+        false,
+        expectedDatabaseSnapshot,
+      );
       const released = this.database.prepare(`
         UPDATE reviews SET mutation_claim_token = NULL, mutation_claimed_at = NULL
         WHERE id = ? AND status = 'pending' AND mutation_claim_token = ?
@@ -3767,25 +3796,83 @@ export class AgentRepository {
     expectedPayloadHash: string,
     token: string,
     mutationStarted: boolean,
-  ): { review: ReviewRecord & { runId: string }; payload: GitApplyPayload; claim: GitApplyMutationClaim } {
+  ): {
+    review: ReviewRecord & { runId: string };
+    payload: GitApplyPayload;
+    claim: GitApplyMutationClaim;
+    databaseSnapshot: GitApplyDatabaseSnapshot;
+  } {
+    return transaction(
+      this.database,
+      () => this.captureGitApplyDatabaseSnapshot(id, expectedPayloadHash, token, mutationStarted),
+    );
+  }
+
+  private captureGitApplyDatabaseSnapshot(
+    id: string,
+    expectedPayloadHash: string,
+    token: string,
+    mutationStarted: boolean,
+  ) {
     const { review, payload } = this.requireGitApplyReview(id, expectedPayloadHash);
     const claim = this.requireGitApplyMutationClaim(id, token);
     if ((claim.mutationStartedAt !== undefined) !== mutationStarted) {
       throw new Error("Git apply mutation claim state changed");
     }
-    return { review, payload, claim };
+    const run = this.requireRun(review.runId);
+    const databaseSnapshot = this.hashPayload(JSON.stringify({
+      review,
+      claim,
+      workItem: this.requireWorkItem(review.workItemId),
+      run,
+      runStages: this.listRunStages(run.id),
+      workspace: this.getCodingWorkspaceByRun(run.id),
+      repository: this.getRegisteredRepository(payload.repository_id),
+      invocations: this.listAgentInvocations(review.workItemId, run.id),
+      artifacts: this.listArtifacts(review.workItemId)
+        .filter(({ runId }) => runId === run.id),
+    })) as GitApplyDatabaseSnapshot;
+    return { review, payload, claim, databaseSnapshot };
+  }
+
+  private assertGitApplyDatabaseSnapshot(
+    id: string,
+    expectedPayloadHash: string,
+    token: string,
+    mutationStarted: boolean,
+    expected: GitApplyDatabaseSnapshot,
+  ) {
+    try {
+      const current = this.captureGitApplyDatabaseSnapshot(
+        id,
+        expectedPayloadHash,
+        token,
+        mutationStarted,
+      );
+      if (current.databaseSnapshot !== expected) throw new Error("changed");
+      return current;
+    } catch {
+      throw new Error("Git apply database binding changed");
+    }
   }
 
   settleGitApplyReview(
     id: string,
     expectedPayloadHash: string,
     claimToken: string,
+    expectedDatabaseSnapshot: GitApplyDatabaseSnapshot,
     decidedBy?: string,
     expectedBinding?: ExecutionBinding,
   ): ReviewRecord {
     return transaction(this.database, () => {
-      const { review, payload } = this.requireGitApplyReview(id, expectedPayloadHash, expectedBinding);
-      this.requireGitApplyMutationClaim(id, claimToken, true);
+      const { review, payload } = this.assertGitApplyDatabaseSnapshot(
+        id,
+        expectedPayloadHash,
+        claimToken,
+        true,
+        expectedDatabaseSnapshot,
+      );
+      this.assertReviewConsumptionBinding(review, expectedBinding);
       const item = this.requireWorkItem(review.workItemId);
       const run = this.requireRun(review.runId);
       const workspace = this.getCodingWorkspaceByRun(run.id);

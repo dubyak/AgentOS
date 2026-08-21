@@ -547,8 +547,21 @@ describe("GitApplyAction", () => {
         context.review.payloadHash,
         context.review.binding,
       ).claim;
+      const validator = new GitApplyBindingValidator(context.repository);
       if (primary === "result") {
-        context.repository.markGitApplyMutationStarted(context.review.id, claim.token);
+        const base = await validator.validate({
+          reviewId: context.review.id,
+          payloadHash: context.review.payloadHash,
+          claimToken: claim.token,
+          mutationStarted: false,
+          primary: "base",
+        });
+        context.repository.markGitApplyMutationStarted(
+          context.review.id,
+          context.review.payloadHash,
+          claim.token,
+          base.databaseSnapshot,
+        );
         git(context.primaryPath, ["merge", "--ff-only", context.payload.result_commit]);
       }
       await mutate(context, primary);
@@ -556,7 +569,7 @@ describe("GitApplyAction", () => {
         expect.objectContaining({ reviewId: context.review.id }),
       ]);
 
-      await expect(new GitApplyBindingValidator(context.repository).validate({
+      await expect(validator.validate({
         reviewId: context.review.id,
         payloadHash: context.repository.getReview(context.review.id)?.payloadHash ?? context.review.payloadHash,
         claimToken: claim.token,
@@ -573,18 +586,163 @@ describe("GitApplyAction", () => {
       context.review.payloadHash,
       context.review.binding,
     ).claim;
+    const validator = new GitApplyBindingValidator(context.repository);
     if (primary === "result") {
-      context.repository.markGitApplyMutationStarted(context.review.id, claim.token);
+      const base = await validator.validate({
+        reviewId: context.review.id,
+        payloadHash: context.review.payloadHash,
+        claimToken: claim.token,
+        mutationStarted: false,
+        primary: "base",
+      });
+      context.repository.markGitApplyMutationStarted(
+        context.review.id,
+        context.review.payloadHash,
+        claim.token,
+        base.databaseSnapshot,
+      );
       git(context.primaryPath, ["merge", "--ff-only", context.payload.result_commit]);
     }
 
-    await expect(new GitApplyBindingValidator(context.repository).validate({
+    await expect(validator.validate({
       reviewId: context.review.id,
       payloadHash: context.review.payloadHash,
       claimToken: claim.token,
       mutationStarted: primary === "result",
       primary,
     })).resolves.toMatchObject({ review: { id: context.review.id }, payload: context.payload });
+  });
+
+  it.each([
+    {
+      name: "workspace",
+      mutate(database: Fixture["database"], context: Fixture) {
+        database.prepare("UPDATE coding_workspaces SET base_ref = 'other' WHERE run_id = ?")
+          .run(context.run.id);
+      },
+    },
+    {
+      name: "catalog",
+      mutate(database: Fixture["database"], context: Fixture) {
+        database.prepare("UPDATE repository_catalog SET target_branch = 'other' WHERE id = ?")
+          .run(context.payload.repository_id);
+      },
+    },
+    {
+      name: "artifact",
+      mutate(database: Fixture["database"], context: Fixture) {
+        const artifact = context.repository.listArtifacts(context.item.id).find(({ kind }) => kind === "git.tests")!;
+        const metadata = artifact.metadata as { bytes: number; sha256: string };
+        database.prepare("UPDATE artifacts SET metadata_json = ? WHERE id = ?")
+          .run(JSON.stringify({ ...metadata, bytes: metadata.bytes + 1 }), artifact.id);
+      },
+    },
+    {
+      name: "invocation",
+      mutate(database: Fixture["database"], context: Fixture) {
+        database.prepare("UPDATE agent_invocations SET role = 'reviewer' WHERE id = ?")
+          .run(context.payload.invocation_id);
+      },
+    },
+    {
+      name: "workflow pack",
+      mutate(database: Fixture["database"], context: Fixture) {
+        database.prepare("UPDATE runs SET workflow_version = '3.0.0' WHERE id = ?").run(context.run.id);
+      },
+    },
+  ])("transactionally refuses a post-validation $name change", async ({ mutate }) => {
+    for (const primary of ["base", "result"] as const) {
+      const context = await fixture();
+      const secondDatabase = openDatabase(context.databasePath);
+      cleanups.push(() => secondDatabase.close());
+      const claim = context.repository.claimGitApplyReview(
+        context.review.id,
+        context.review.payloadHash,
+        context.review.binding,
+      ).claim;
+      const validator = new GitApplyBindingValidator(context.repository);
+      const base = await validator.validate({
+        reviewId: context.review.id,
+        payloadHash: context.review.payloadHash,
+        claimToken: claim.token,
+        mutationStarted: false,
+        primary: "base",
+      });
+      let validated = base;
+      if (primary === "result") {
+        context.repository.markGitApplyMutationStarted(
+          context.review.id,
+          context.review.payloadHash,
+          claim.token,
+          base.databaseSnapshot,
+        );
+        git(context.primaryPath, ["merge", "--ff-only", context.payload.result_commit]);
+        validated = await validator.validate({
+          reviewId: context.review.id,
+          payloadHash: context.review.payloadHash,
+          claimToken: claim.token,
+          mutationStarted: true,
+          primary: "result",
+        });
+      }
+      mutate(secondDatabase, context);
+
+      if (primary === "base") {
+        expect(() => context.repository.releaseGitApplyMutationClaim(
+          context.review.id,
+          context.review.payloadHash,
+          claim.token,
+          validated.databaseSnapshot,
+        )).toThrow(/database binding changed/i);
+      } else {
+        expect(() => context.repository.settleGitApplyReview(
+          context.review.id,
+          context.review.payloadHash,
+          claim.token,
+          validated.databaseSnapshot,
+          "test",
+          context.review.binding,
+        )).toThrow(/database binding changed/i);
+      }
+      expect(context.repository.listGitApplyMutationClaims()).toEqual([
+        expect.objectContaining({ reviewId: context.review.id }),
+      ]);
+      expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
+      expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("review_pending");
+    }
+  });
+
+  it("refuses a normal apply when the catalog changes after validation but before mutation starts", async () => {
+    const context = await fixture();
+    const secondDatabase = openDatabase(context.databasePath);
+    cleanups.push(() => secondDatabase.close());
+    class CatalogBarrier extends GitCommandRunner {
+      mutated = false;
+
+      override async run(cwd: string, args: readonly string[]) {
+        const result = await super.run(cwd, args);
+        if (!this.mutated && args[0] === "rev-parse" && args[1]?.startsWith("refs/heads/")) {
+          this.mutated = true;
+          secondDatabase.prepare("UPDATE repository_catalog SET target_branch = 'other' WHERE id = ?")
+            .run(context.payload.repository_id);
+        }
+        return result;
+      }
+    }
+    const barrier = new CatalogBarrier();
+
+    await expect(new GitApplyAction(context.repository, context.codingWorktree, barrier).approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/database binding changed/i);
+
+    expect(barrier.mutated).toBe(true);
+    expect(git(context.primaryPath, ["rev-parse", "HEAD"])).toBe(context.payload.base_commit);
+    expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([
+      expect.objectContaining({ reviewId: context.review.id, mutationStartedAt: undefined }),
+    ]);
   });
 
   it("applies only the exact reviewed direct-child commit and settles all bound state", async () => {
