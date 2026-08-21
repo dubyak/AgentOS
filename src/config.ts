@@ -93,14 +93,26 @@ export function runtimePaths(options: RuntimeOptions = {}): Omit<RuntimeConfig, 
   };
 }
 
+function ensurePrivateDirectory(directory: string, description: string): void {
+  try {
+    const status = lstatSync(directory);
+    if (status.isSymbolicLink()) throw new Error(`${description} must not be a symlink`);
+    if (!status.isDirectory()) throw new Error(`${description} must be a directory`);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    mkdirSync(directory, { mode: 0o700 });
+  }
+  chmodSync(directory, 0o700);
+}
+
 export function ensureRuntime(options: RuntimeOptions = {}): RuntimeConfig {
   const paths = runtimePaths(options);
   mkdirSync(paths.runtimeDirectory, { recursive: true, mode: 0o700 });
-  chmodSync(paths.runtimeDirectory, 0o700);
-  mkdirSync(paths.cursorConfigDirectory, { recursive: true, mode: 0o700 });
-  chmodSync(paths.cursorConfigDirectory, 0o700);
-  mkdirSync(paths.cursorDataDirectory, { recursive: true, mode: 0o700 });
-  chmodSync(paths.cursorDataDirectory, 0o700);
+  ensurePrivateDirectory(paths.runtimeDirectory, "Runtime directory");
+  ensurePrivateDirectory(join(paths.runtimeDirectory, "providers"), "Cursor runtime directory");
+  ensurePrivateDirectory(join(paths.runtimeDirectory, "providers", "cursor"), "Cursor runtime directory");
+  ensurePrivateDirectory(paths.cursorConfigDirectory, "Cursor runtime directory");
+  ensurePrivateDirectory(paths.cursorDataDirectory, "Cursor runtime directory");
 
   if (options.secret !== undefined) {
     writeFileSync(paths.secretPath, options.secret, { mode: 0o600 });

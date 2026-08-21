@@ -718,6 +718,18 @@ fi
         fixtureOnly: false,
       },
       {
+        id: "cursor_local",
+        version: "1.0.0",
+        readiness: "unavailable",
+        reason: "Adapter cursor_agent_cli is not registered",
+        capabilities: ["planning", "synthesis", "coding", "execution", "research", "public_web_read", "slack_draft", "meeting_followup", "presentation", "strategy", "article_writing", "obsidian_manifest"],
+        providerFamily: "cursor",
+        executionLocation: "local",
+        adapter: "cursor_agent_cli",
+        authMode: "subscription",
+        fixtureOnly: false,
+      },
+      {
         id: "cursor_fixture",
         version: "1.0.0",
         readiness: "unavailable",
