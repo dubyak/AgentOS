@@ -74,6 +74,9 @@ function codingCursorHarness(options: {
   sensitiveValues?: readonly string[];
   yolo?: boolean;
   mode?: "direct" | "plan";
+  beforeFinalize?: (call: number) => Promise<void>;
+  heartbeatMs?: number;
+  leaseMs?: number;
 } = {}) {
   const { database, directory } = createStore(options.sensitiveValues);
   const profiles = new ProfileRegistry([{
@@ -161,6 +164,7 @@ function codingCursorHarness(options: {
     },
     async finalize(): Promise<CodingEvidence> {
       finalizeCalls += 1;
+      await options.beforeFinalize?.(finalizeCalls);
       if (options.finalizeError !== undefined) throw new Error(options.finalizeError);
       if (workspace!.status === "prepared") {
         workspace = repo.settleCodingWorkspace(workspace!.runId, {
@@ -187,7 +191,9 @@ function codingCursorHarness(options: {
     adapterRegistry: new AdapterRegistry([adapter]),
     codingWorktree,
     runtimeDirectory: directory,
-    heartbeatMs: 60_000,
+    heartbeatMs: options.heartbeatMs ?? 60_000,
+    leaseMs: options.leaseMs,
+    recoverProcess: async () => "not_running",
   });
   return {
     database,
@@ -520,6 +526,43 @@ describe("Worker", () => {
     expect(harness.finalizeCalls).toBe(2);
     expect(harness.repo.listRuns(harness.item.id)[0]?.errorSummary).toBeUndefined();
     expect(harness.repo.getWorkItem(harness.item.id)?.state).toBe("needs_review");
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([
+      expect.objectContaining({ action: "git.apply", status: "pending" }),
+    ]);
+  });
+
+  it("keeps the run lease while a slow coding finalizer settles the protected review", async () => {
+    let releaseFinalizer!: () => void;
+    const finalizerGate = new Promise<void>((resolve) => {
+      releaseFinalizer = resolve;
+    });
+    const harness = codingCursorHarness({
+      heartbeatMs: 5,
+      leaseMs: 100,
+      beforeFinalize: (call) => call === 1 ? finalizerGate : Promise.resolve(),
+    });
+    const firstTick = harness.worker().tick();
+    const deadline = Date.now() + 1_000;
+    while (harness.finalizeCalls === 0) {
+      if (Date.now() > deadline) throw new Error("Coding finalizer did not start");
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
+    const leaseExpiresAt = harness.repo.listRuns(harness.item.id)[0]!.leaseExpiresAt!;
+    await new Promise<void>((resolve) => setTimeout(
+      resolve,
+      Math.max(1, Date.parse(leaseExpiresAt) - Date.now() + 10),
+    ));
+
+    const secondTickResult = await harness.worker().tick();
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.finalizeCalls).toBe(1);
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([]);
+    expect(secondTickResult).toBe(false);
+
+    releaseFinalizer();
+    expect(await firstTick).toBe(true);
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.finalizeCalls).toBe(1);
     expect(harness.repo.listReviews(harness.item.id)).toEqual([
       expect.objectContaining({ action: "git.apply", status: "pending" }),
     ]);

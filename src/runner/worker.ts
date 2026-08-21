@@ -2215,12 +2215,6 @@ export class Worker {
           );
         }
       }
-    } finally {
-      heartbeatController.abort();
-      await heartbeat;
-    }
-
-    try {
       if (fenced) return true;
       if (remoteDeferred) return true;
       if (this.stopping) {
@@ -2507,6 +2501,8 @@ export class Worker {
       }
       return true;
     } finally {
+      heartbeatController.abort();
+      await heartbeat;
       if (this.activeController === controller) {
         this.activeController = undefined;
         this.activeWorkItemId = undefined;
