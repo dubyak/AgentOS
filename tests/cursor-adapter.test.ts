@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,6 +72,18 @@ describe("CursorAdapter", () => {
     expect(invocation.env.CURSOR_API_KEY).toBeUndefined();
   });
 
+  it("records bounded redacted Cursor version provenance on completed results", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const result = await adapter("cursor-success", configDirectory, dataDirectory).start(
+      request(), new AbortController().signal, resolvedCursorProfile(),
+    );
+
+    expect(result).toMatchObject({
+      status: "completed",
+      diagnostics: ["Cursor CLI version: Cursor Agent 1.0.0"],
+    });
+  });
+
   it("adds --force only for a workspace-write request", async () => {
     const { configDirectory, dataDirectory } = roots();
     const invocationFile = join(tmpdir(), `cursor-invocation-${crypto.randomUUID()}.json`);
@@ -125,6 +137,17 @@ describe("CursorAdapter", () => {
       .resolves.toMatchObject({ status: "unsupported", error: "Cursor dedicated configuration contains MCP" });
   });
 
+  it("rechecks dedicated MCP configuration immediately before provider execution", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const invocationFile = join(tmpdir(), `cursor-invocation-${crypto.randomUUID()}.json`);
+    cleanups.push(() => rmSync(invocationFile, { force: true }));
+
+    await expect(adapter("cursor-enable-mcp", configDirectory, dataDirectory, invocationFile).start(
+      request(), new AbortController().signal, resolvedCursorProfile(),
+    )).resolves.toMatchObject({ status: "unsupported", error: "Cursor dedicated configuration contains MCP" });
+    expect(existsSync(invocationFile)).toBe(false);
+  });
+
   it("returns needs-input envelopes from a terminal success result", async () => {
     const { configDirectory, dataDirectory } = roots();
     await expect(adapter("cursor-needs-input", configDirectory, dataDirectory).start(
@@ -142,7 +165,11 @@ describe("CursorAdapter", () => {
     const result = await adapter("cursor-malformed-stream", configDirectory, dataDirectory).start(
       request(), new AbortController().signal, resolvedCursorProfile(),
     );
-    expect(result).toMatchObject({ status: "completed", output: "cursor complete", diagnostics: ["not-json"] });
+    expect(result).toMatchObject({
+      status: "completed",
+      output: "cursor complete",
+      diagnostics: ["Cursor CLI version: Cursor Agent 1.0.0", "not-json"],
+    });
   });
 
   it("fails closed for a missing final result or invalid AgentOS envelope", async () => {
@@ -194,6 +221,11 @@ describe("CursorAdapter", () => {
     const truncated = await adapter("cursor-success", configDirectory, dataDirectory).start(
       request({ maxOutputBytes: 32 }), new AbortController().signal, resolvedCursorProfile(),
     );
-    expect(truncated).toMatchObject({ status: "failed", error: "Agent result protocol error" });
+    expect(truncated).toMatchObject({
+      status: "failed",
+      output: "",
+      error: "Cursor output was truncated",
+      transient: false,
+    });
   });
 });

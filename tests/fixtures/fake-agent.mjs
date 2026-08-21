@@ -413,6 +413,7 @@ if (mode === "success") {
   "cursor-missing-flags",
   "cursor-sandbox-unavailable",
   "cursor-enable-unavailable",
+  "cursor-enable-mcp",
 ].includes(mode)) {
   const invocationFile = process.argv[3]?.endsWith(".json") ? process.argv[3] : undefined;
   const commandArgs = process.argv.slice(invocationFile === undefined ? 3 : 4);
@@ -436,6 +437,8 @@ if (mode === "success") {
     if (mode === "cursor-enable-unavailable") {
       process.stderr.write("sandbox enable failed\n");
       process.exitCode = 1;
+    } else if (mode === "cursor-enable-mcp") {
+      writeFileSync(`${process.env.CURSOR_CONFIG_DIR}/mcp.json`, "{}");
     }
   } else {
     await readStdin();
