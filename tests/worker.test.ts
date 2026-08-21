@@ -560,8 +560,8 @@ describe("Worker", () => {
     const base = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, false);
     harness.repo.markGitApplyMutationStarted(review.id, review.payloadHash, claim.token, base.databaseSnapshot);
     const started = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, true);
-    const gitApplyBindingValidator = {
-      async validate() {
+    const gitApplyRecovery = {
+      async repair() {
         return {
           review: review as typeof review & { runId: string },
           payload: review.payload as never,
@@ -569,9 +569,10 @@ describe("Worker", () => {
           databaseSnapshot: started.databaseSnapshot,
         };
       },
+      async complete() {},
     };
 
-    expect(await harness.worker({ gitApplyBindingValidator }).tick()).toBe(true);
+    expect(await harness.worker({ gitApplyRecovery }).tick()).toBe(true);
 
     expect(harness.repo.getReview(review.id)?.status).toBe("approved");
     expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("applied");
@@ -588,17 +589,18 @@ describe("Worker", () => {
     const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
     const base = harness.repo.requireGitApplyRecoveryClaim(review.id, review.payloadHash, claim.token, false);
     harness.repo.markGitApplyMutationStarted(review.id, review.payloadHash, claim.token, base.databaseSnapshot);
-    let validations = 0;
-    const gitApplyBindingValidator = {
-      async validate() {
-        validations += 1;
+    let repairs = 0;
+    const gitApplyRecovery = {
+      async repair(): Promise<never> {
+        repairs += 1;
         throw new Error("Git apply mutation outcome is uncertain");
       },
+      async complete() {},
     };
 
-    await harness.worker({ gitApplyBindingValidator }).tick();
+    await harness.worker({ gitApplyRecovery }).tick();
 
-    expect(validations).toBe(1);
+    expect(repairs).toBe(1);
     expect(harness.repo.getReview(review.id)?.status).toBe("pending");
     expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("review_pending");
     expect(harness.repo.listGitApplyMutationClaims()).toEqual([

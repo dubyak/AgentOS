@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -61,8 +60,8 @@ class FailedPostMergeVerification extends GitCommandRunner {
 
   override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
     const result = await super.run(cwd, args, options);
-    if (args[0] === "read-tree" && args.includes("-m")) this.synchronized = true;
-    if (this.synchronized && args[0] === "rev-parse" && args[1] === "HEAD") {
+    if (args.includes("read-tree") && args.includes("-m")) this.synchronized = true;
+    if (this.synchronized && args.includes("rev-list")) {
       return { ...result, stdout: `${"0".repeat(40)}\n` };
     }
     return result;
@@ -86,7 +85,7 @@ class MergeBarrier extends GitCommandRunner {
   }
 
   override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
-    if (args[0] === "rev-parse" && args.includes("--git-path") && args.at(-1) === "index") {
+    if (args.includes("rev-parse") && args.includes("--git-path") && args.at(-1) === "index") {
       this.enter();
       await this.barrier;
     }
@@ -111,7 +110,7 @@ class CheckoutSyncBarrier extends GitCommandRunner {
   }
 
   override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
-    if (args[0] === "read-tree" && args.includes("-m")) {
+    if (args.includes("read-tree") && args.includes("-m")) {
       this.enter();
       await this.barrier;
     }
@@ -122,24 +121,47 @@ class CheckoutSyncBarrier extends GitCommandRunner {
 class CrashAfterTargetRefAdvance extends GitCommandRunner {
   private merged = false;
   private interrupted = false;
-  readonly backupIndex: string;
-  readonly backupProof: string;
-
-  constructor(private readonly primaryPath: string, backupDirectory: string) {
-    super();
-    this.backupIndex = join(backupDirectory, "crash-index");
-    this.backupProof = join(backupDirectory, "crash-proof");
-  }
 
   override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
     const result = await super.run(cwd, args, options);
     if (args.includes("merge")) this.merged = true;
-    if (this.merged && !this.interrupted && args[0] === "symbolic-ref") {
+    if (this.merged && !this.interrupted && args.includes("symbolic-ref")) {
       this.interrupted = true;
-      const index = join(this.primaryPath, ".git", "index.lock");
-      copyFileSync(index, this.backupIndex);
-      copyFileSync(`${index}.agentos-proof`, this.backupProof);
       throw new Error("simulated process interruption after target ref advance");
+    }
+    return result;
+  }
+}
+
+class CrashAfterCheckoutMaterialization extends GitCommandRunner {
+  private materialized = false;
+  private interrupted = false;
+
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.run(cwd, args, options);
+    if (args.includes("read-tree") && args.includes("-m")) this.materialized = true;
+    if (this.materialized && !this.interrupted && args.includes("symbolic-ref")) {
+      this.interrupted = true;
+      throw new Error("simulated process interruption after checkout materialization");
+    }
+    return result;
+  }
+}
+
+class CrashAfterPrimaryIndexInstall extends GitCommandRunner {
+  private materialized = false;
+  private interrupted = false;
+
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.run(cwd, args, options);
+    if (args.includes("read-tree") && args.includes("-m")) this.materialized = true;
+    if (
+      this.materialized
+      && !this.interrupted
+      && args.includes("rev-list")
+    ) {
+      this.interrupted = true;
+      throw new Error("simulated process interruption after primary index install");
     }
     return result;
   }
@@ -793,7 +815,7 @@ describe("GitApplyAction", () => {
 
       override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
         const result = await super.run(cwd, args, options);
-        if (!this.mutated && args[0] === "rev-parse" && args[1]?.startsWith("refs/heads/")) {
+        if (!this.mutated && args.includes("rev-parse") && args.at(-1)?.startsWith("refs/heads/")) {
           this.mutated = true;
           secondDatabase.prepare("UPDATE repository_catalog SET target_branch = 'other' WHERE id = ?")
             .run(context.payload.repository_id);
@@ -889,6 +911,21 @@ describe("GitApplyAction", () => {
     expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
     expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
   });
+
+  it.each(["post-index-change", "post-checkout"])(
+    "does not execute the repository %s hook during protected apply",
+    async (hookName) => {
+      const context = await fixture();
+      const marker = join(context.runDirectory, `${hookName}-marker`);
+      const hook = join(context.primaryPath, ".git", "hooks", hookName);
+      writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 });
+
+      await context.action.approve(context.review.id, context.review.payloadHash, "local-user");
+
+      expect(existsSync(marker)).toBe(false);
+      expect(context.repository.getReview(context.review.id)?.status).toBe("approved");
+    },
+  );
 
   it("fences a concurrent rejection once approval enters the mutation window", async () => {
     const context = await fixture();
@@ -1122,10 +1159,32 @@ describe("GitApplyAction", () => {
     ]);
   });
 
-  it("repairs and settles the exact ref-advanced index-base checkpoint after restart", async () => {
+  it.each([
+    {
+      checkpoint: "target ref advanced",
+      runner: () => new CrashAfterTargetRefAdvance(),
+      lockPersists: true,
+      phase: undefined,
+    },
+    {
+      checkpoint: "checkout materialized",
+      runner: () => new CrashAfterCheckoutMaterialization(),
+      lockPersists: true,
+      phase: "materialized",
+    },
+    {
+      checkpoint: "primary index installed",
+      runner: () => new CrashAfterPrimaryIndexInstall(),
+      lockPersists: false,
+      phase: "installed",
+    },
+  ])("repairs and settles the persisted $checkpoint checkpoint after restart", async ({
+    runner,
+    lockPersists,
+    phase,
+  }) => {
     const context = await fixture();
-    const crash = new CrashAfterTargetRefAdvance(context.primaryPath, context.runDirectory);
-    const action = new GitApplyAction(context.repository, context.codingWorktree, crash);
+    const action = new GitApplyAction(context.repository, context.codingWorktree, runner());
 
     await expect(action.approve(
       context.review.id,
@@ -1135,38 +1194,15 @@ describe("GitApplyAction", () => {
 
     const index = join(context.primaryPath, ".git", "index");
     const proof = `${index}.lock.agentos-proof`;
-    copyFileSync(crash.backupIndex, `${index}.lock`);
-    copyFileSync(crash.backupProof, proof);
+    expect(existsSync(`${index}.lock`)).toBe(lockPersists);
+    expect(existsSync(proof)).toBe(true);
+    if (phase !== undefined) expect(existsSync(`${proof}.${phase}`)).toBe(true);
     expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.result_commit);
-    expect(git(context.primaryPath, ["diff", "--cached", "--name-only", context.payload.base_commit, "--"])).toBe("");
-    expect(git(context.primaryPath, ["diff", "--name-only", "--"])).toBe("");
-    expect(readFileSync(join(context.primaryPath, "tracked.txt"), "utf8")).toBe("base\n");
 
     const restartedDatabase = openDatabase(context.databasePath);
     cleanups.push(() => restartedDatabase.close());
     const restartedRepository = new AgentRepository(restartedDatabase);
     const restartedWorktree = new CodingWorktree(restartedRepository);
-    chmodSync(proof, 0o600);
-    writeFileSync(proof, "{}\n");
-    chmodSync(proof, 0o400);
-    await new Worker(restartedRepository, {
-      codingWorktree: restartedWorktree,
-      runtimeDirectory: join(context.runDirectory, "proof-mismatch-runtime"),
-    }).tick();
-    expect(restartedRepository.getReview(context.review.id)?.status).toBe("pending");
-    expect(existsSync(`${index}.lock`)).toBe(true);
-
-    rmSync(proof);
-    copyFileSync(crash.backupProof, proof);
-    writeFileSync(join(context.primaryPath, "tracked.txt"), "uncertain local change\n");
-    await new Worker(restartedRepository, {
-      codingWorktree: restartedWorktree,
-      runtimeDirectory: join(context.runDirectory, "dirty-runtime"),
-    }).tick();
-    expect(restartedRepository.getReview(context.review.id)?.status).toBe("pending");
-    expect(existsSync(`${index}.lock`)).toBe(true);
-
-    writeFileSync(join(context.primaryPath, "tracked.txt"), "base\n");
     await new Worker(restartedRepository, {
       codingWorktree: restartedWorktree,
       runtimeDirectory: join(context.runDirectory, "restarted-runtime"),
@@ -1180,6 +1216,69 @@ describe("GitApplyAction", () => {
     expect(existsSync(`${index}.lock.agentos-proof`)).toBe(false);
     expect(restartedRepository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("applied");
     expect(restartedRepository.getWorkItem(context.item.id)?.state).toBe("completed");
+  });
+
+  it.each([
+    {
+      uncertainty: "tampered proof",
+      runner: () => new CrashAfterTargetRefAdvance(),
+      mutate(primaryPath: string) {
+        const proof = join(primaryPath, ".git", "index.lock.agentos-proof");
+        chmodSync(proof, 0o600);
+        writeFileSync(proof, "{}\n");
+        chmodSync(proof, 0o400);
+      },
+    },
+    {
+      uncertainty: "tampered synchronization phase",
+      runner: () => new CrashAfterCheckoutMaterialization(),
+      mutate(primaryPath: string) {
+        const phase = join(primaryPath, ".git", "index.lock.agentos-proof.materialized");
+        chmodSync(phase, 0o600);
+        writeFileSync(phase, "{}\n");
+        chmodSync(phase, 0o400);
+      },
+    },
+    {
+      uncertainty: "tampered index lock",
+      runner: () => new CrashAfterTargetRefAdvance(),
+      mutate(primaryPath: string) {
+        writeFileSync(join(primaryPath, ".git", "index.lock"), "changed\n");
+      },
+    },
+    {
+      uncertainty: "dirty checkout",
+      runner: () => new CrashAfterTargetRefAdvance(),
+      mutate(primaryPath: string) {
+        writeFileSync(join(primaryPath, "tracked.txt"), "uncertain local change\n");
+      },
+    },
+  ])("fences a persisted ref-advanced checkpoint with a $uncertainty", async ({ runner, mutate }) => {
+    const context = await fixture();
+    const action = new GitApplyAction(
+      context.repository,
+      context.codingWorktree,
+      runner(),
+    );
+    await expect(action.approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/simulated process interruption/i);
+    mutate(context.primaryPath);
+
+    const restartedDatabase = openDatabase(context.databasePath);
+    cleanups.push(() => restartedDatabase.close());
+    const restartedRepository = new AgentRepository(restartedDatabase);
+    await new Worker(restartedRepository, {
+      codingWorktree: new CodingWorktree(restartedRepository),
+      runtimeDirectory: join(context.runDirectory, "uncertain-runtime"),
+    }).tick();
+
+    expect(restartedRepository.getReview(context.review.id)?.status).toBe("pending");
+    expect(restartedRepository.listGitApplyMutationClaims()).toEqual([
+      expect.objectContaining({ reviewId: context.review.id }),
+    ]);
   });
 
   it.each([

@@ -112,7 +112,7 @@ export interface WorkerOptions {
   recoverProcess?: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   codingWorktree?: CodingWorktree;
   gitApplyBindingValidator?: Pick<GitApplyBindingValidator, "validate">;
-  gitApplyRecovery?: Pick<GitApplyRecovery, "repair">;
+  gitApplyRecovery?: Pick<GitApplyRecovery, "repair" | "complete">;
   onError?: (message: string) => void;
 }
 
@@ -567,7 +567,7 @@ export class Worker {
   private readonly articleWorkflow: ArticleWorkflow;
   private readonly codingWorktree: CodingWorktree | undefined;
   private readonly gitApplyBindingValidator: Pick<GitApplyBindingValidator, "validate">;
-  private readonly gitApplyRecovery: Pick<GitApplyRecovery, "repair">;
+  private readonly gitApplyRecovery: Pick<GitApplyRecovery, "repair" | "complete">;
   private readonly recoverProcess: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   private readonly onError: ((message: string) => void) | undefined;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -1373,22 +1373,11 @@ export class Worker {
       const review = this.repository.getReview(claim.reviewId);
       try {
         if (review === undefined) throw new Error("Git apply recovery review is missing");
-        let validated;
-        try {
-          validated = await this.gitApplyBindingValidator.validate({
-            reviewId: claim.reviewId,
-            payloadHash: review.payloadHash,
-            claimToken: claim.token,
-            mutationStarted: true,
-            primary: "result",
-          });
-        } catch {
-          validated = await this.gitApplyRecovery.repair({
-            reviewId: claim.reviewId,
-            payloadHash: review.payloadHash,
-            claimToken: claim.token,
-          });
-        }
+        const validated = await this.gitApplyRecovery.repair({
+          reviewId: claim.reviewId,
+          payloadHash: review.payloadHash,
+          claimToken: claim.token,
+        });
         this.repository.settleGitApplyReview(
           validated.review.id,
           validated.review.payloadHash,
@@ -1397,6 +1386,7 @@ export class Worker {
           "startup-recovery",
           validated.review.binding,
         );
+        await this.gitApplyRecovery.complete(validated, claim.token);
         try {
           await this.codingWorktree?.retireApplied({ runId: validated.review.runId });
         } catch (error) {
