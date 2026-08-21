@@ -32,6 +32,8 @@ export interface RuntimeConfig {
   runtimeDirectory: string;
   databasePath: string;
   secretPath: string;
+  cursorConfigDirectory: string;
+  cursorDataDirectory: string;
   secret: string;
 }
 
@@ -86,6 +88,8 @@ export function runtimePaths(options: RuntimeOptions = {}): Omit<RuntimeConfig, 
     runtimeDirectory: directory,
     databasePath: join(directory, "agentos.sqlite"),
     secretPath: join(directory, "install-secret"),
+    cursorConfigDirectory: join(directory, "providers", "cursor", "config"),
+    cursorDataDirectory: join(directory, "providers", "cursor", "data"),
   };
 }
 
@@ -93,6 +97,10 @@ export function ensureRuntime(options: RuntimeOptions = {}): RuntimeConfig {
   const paths = runtimePaths(options);
   mkdirSync(paths.runtimeDirectory, { recursive: true, mode: 0o700 });
   chmodSync(paths.runtimeDirectory, 0o700);
+  mkdirSync(paths.cursorConfigDirectory, { recursive: true, mode: 0o700 });
+  chmodSync(paths.cursorConfigDirectory, 0o700);
+  mkdirSync(paths.cursorDataDirectory, { recursive: true, mode: 0o700 });
+  chmodSync(paths.cursorDataDirectory, 0o700);
 
   if (options.secret !== undefined) {
     writeFileSync(paths.secretPath, options.secret, { mode: 0o600 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { CLASSIFICATIONS } from "../src/core/schema.js";
 import {
   AGENT_PROFILES,
   canonicalProfileBytes,
@@ -110,6 +111,7 @@ describe("agent profiles", () => {
       "fake",
       "codex_local",
       "claude_local",
+      "cursor_local",
       "cursor_fixture",
       "cursor_cloud_fixture",
       "openrouter_fixture",
@@ -125,6 +127,20 @@ describe("agent profiles", () => {
       classifications: ["internal"],
       executionLocation: "remote",
       fixtureOnly: true,
+    });
+  });
+
+  it("registers Cursor as a production subscription profile for every local capability", () => {
+    expect(AGENT_PROFILES.find(({ id }) => id === "cursor_local")).toEqual({
+      id: "cursor_local",
+      version: "1.0.0",
+      adapter: "cursor_agent_cli",
+      providerFamily: "cursor",
+      authMode: "subscription",
+      executionLocation: "local",
+      capabilities: AGENT_PROFILES.find(({ id }) => id === "codex_local")!.capabilities,
+      classifications: CLASSIFICATIONS,
+      fixtureOnly: false,
     });
   });
 });

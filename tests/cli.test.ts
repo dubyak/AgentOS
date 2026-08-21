@@ -93,6 +93,8 @@ describe("CLI", () => {
         runtimeDirectory: "/private/agentos",
         databasePath: "/private/agentos/agentos.sqlite",
         secretPath: "/private/agentos/install-secret",
+        cursorConfigDirectory: "/private/agentos/providers/cursor/config",
+        cursorDataDirectory: "/private/agentos/providers/cursor/data",
         secret: installSecret,
       }),
       fetch: async (input, init) => {
@@ -148,6 +150,8 @@ describe("CLI", () => {
           runtimeDirectory: "/private/agentos",
           databasePath: "/private/agentos/agentos.sqlite",
           secretPath: "/private/agentos/install-secret",
+          cursorConfigDirectory: "/private/agentos/providers/cursor/config",
+          cursorDataDirectory: "/private/agentos/providers/cursor/data",
           secret: installSecret,
         }),
         fetch: async (input, init) => {
@@ -188,6 +192,8 @@ describe("CLI", () => {
         runtimeDirectory: "/private/agentos",
         databasePath: "/private/agentos/agentos.sqlite",
         secretPath: "/private/agentos/install-secret",
+        cursorConfigDirectory: "/private/agentos/providers/cursor/config",
+        cursorDataDirectory: "/private/agentos/providers/cursor/data",
         secret: "unavailable-secret",
       }),
       fetch: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:4310"); },

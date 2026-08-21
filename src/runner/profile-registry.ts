@@ -57,6 +57,7 @@ const aliases: Readonly<Record<string, string>> = {
   fake: "fake",
   codex: "codex_local",
   claude: "claude_local",
+  cursor: "cursor_local",
 };
 
 function matches(profile: AgentProfile, request: ProfileSelectionRequest): boolean {

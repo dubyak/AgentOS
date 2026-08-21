@@ -12,6 +12,7 @@ const ready: ProfileAvailabilitySnapshot = {
   fake: { status: "ready" },
   codex_local: { status: "ready" },
   claude_local: { status: "ready" },
+  cursor_local: { status: "ready" },
   cursor_fixture: { status: "ready" },
   cursor_cloud_fixture: { status: "ready" },
   openrouter_fixture: { status: "ready" },
@@ -22,6 +23,7 @@ describe("profile registry", () => {
     expect(defaultProfileRegistry.resolve({ role: "executor", requiredCapabilities: ["testing"], classification: "internal", requestedEngine: "fake" }, ready).profile.id).toBe("fake");
     expect(defaultProfileRegistry.resolve({ role: "executor", requiredCapabilities: ["coding"], classification: "internal", requestedEngine: "codex" }, ready).profile.id).toBe("codex_local");
     expect(defaultProfileRegistry.resolve({ role: "executor", requiredCapabilities: ["coding"], classification: "internal", requestedEngine: "claude" }, ready).profile.id).toBe("claude_local");
+    expect(defaultProfileRegistry.resolve({ role: "executor", requiredCapabilities: ["coding"], classification: "internal", requestedEngine: "cursor" }, ready).profile.id).toBe("cursor_local");
   });
 
   it("selects the first ready production profile that matches all capabilities and classification", () => {

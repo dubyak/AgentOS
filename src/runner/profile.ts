@@ -165,6 +165,17 @@ export const AGENT_PROFILES: readonly AgentProfile[] = deepFreeze([
     fixtureOnly: false,
   }),
   parseAgentProfile({
+    id: "cursor_local",
+    version: "1.0.0",
+    adapter: "cursor_agent_cli",
+    providerFamily: "cursor",
+    authMode: "subscription",
+    executionLocation: "local",
+    capabilities: ["planning", "synthesis", "coding", "execution", "research", "public_web_read", "slack_draft", "meeting_followup", "presentation", "strategy", "article_writing", "obsidian_manifest"],
+    classifications: allClassifications,
+    fixtureOnly: false,
+  }),
+  parseAgentProfile({
     id: "cursor_fixture",
     version: "1.0.0",
     adapter: "cursor_fixture",

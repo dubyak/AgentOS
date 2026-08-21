@@ -4,8 +4,8 @@ import type { AgentProfile } from "./profile.js";
 import type { ResolvedAgentProfile } from "./profile-registry.js";
 import { agentResultSchema } from "./result-contract.js";
 
-export type AgentName = "fake" | "codex" | "claude" | "cursor_fixture" | "openrouter_fixture";
-export type AdapterId = "fake" | "codex_cli" | "claude_code_cli" | "cursor_fixture" | "openrouter_fixture";
+export type AgentName = "fake" | "codex" | "claude" | "cursor" | "cursor_fixture" | "openrouter_fixture";
+export type AdapterId = "fake" | "codex_cli" | "claude_code_cli" | "cursor_agent_cli" | "cursor_fixture" | "openrouter_fixture";
 
 export type AdapterAvailability =
   | Readonly<{ status: "ready" }>
@@ -26,6 +26,7 @@ export interface AgentRequest {
   onProcessFinished(identity: ProcessIdentity): void;
   timeoutMs?: number;
   maxOutputBytes?: number;
+  allowWorkspaceWrites?: boolean;
 }
 
 export interface AgentQuestion {
