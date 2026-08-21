@@ -416,13 +416,19 @@ if (mode === "success") {
   "cursor-enable-mcp",
   "cursor-provider-policy-mutation",
   "cursor-boundary-unavailable",
+  "cursor-outer-boundary",
+  "cursor-outer-write-boundary",
   "cursor-doctor-ready",
   "cursor-doctor-login-required",
   "cursor-doctor-unsupported",
   "cursor-doctor-unavailable",
 ].includes(mode)) {
-  const invocationFile = process.argv[3]?.endsWith(".json") ? process.argv[3] : undefined;
-  const commandArgs = process.argv.slice(invocationFile === undefined ? 3 : 4);
+  const boundaryTarget = mode === "cursor-outer-boundary" || mode === "cursor-outer-write-boundary"
+    ? process.argv[3]
+    : undefined;
+  const optionOffset = boundaryTarget === undefined ? 3 : 4;
+  const invocationFile = process.argv[optionOffset]?.endsWith(".json") ? process.argv[optionOffset] : undefined;
+  const commandArgs = process.argv.slice(invocationFile === undefined ? optionOffset : optionOffset + 1);
   if (commandArgs.includes("--version")) {
     if (mode === "cursor-doctor-unavailable") {
       process.stderr.write("Cursor unavailable\n");
@@ -478,6 +484,9 @@ if (mode === "success") {
           CURSOR_CONFIG_DIR: process.env.CURSOR_CONFIG_DIR,
           CURSOR_DATA_DIR: process.env.CURSOR_DATA_DIR,
           CURSOR_API_KEY: process.env.CURSOR_API_KEY,
+          TMPDIR: process.env.TMPDIR,
+          TMP: process.env.TMP,
+          TEMP: process.env.TEMP,
         },
       }));
     }
@@ -513,6 +522,23 @@ if (mode === "success") {
     } else if (mode === "cursor-secret-stderr") {
       process.stderr.write("Authorization: Bearer cursor-stderr-secret\n");
       process.exitCode = 7;
+    } else if (mode === "cursor-outer-boundary" || mode === "cursor-outer-write-boundary") {
+      let escaped = false;
+      if (mode === "cursor-outer-boundary") {
+        try {
+          readFileSync(boundaryTarget, "utf8");
+          escaped = true;
+        } catch {}
+      }
+      try {
+        writeFileSync(boundaryTarget, "escaped");
+        escaped = true;
+      } catch {}
+      process.stdout.write(JSON.stringify({
+        type: "result",
+        subtype: "success",
+        result: completedEnvelope(escaped ? "boundary escaped" : "boundary blocked"),
+      }) + "\n");
     } else {
       if (mode === "cursor-provider-policy-mutation") {
         const configPath = `${process.env.CURSOR_CONFIG_DIR}/cli-config.json`;

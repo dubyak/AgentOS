@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -152,6 +152,9 @@ describe("CLI", () => {
       LOGNAME: userInfo().username,
       CURSOR_CONFIG_DIR: runtime.cursorConfigDirectory,
       CURSOR_DATA_DIR: runtime.cursorDataDirectory,
+      TMPDIR: join(runtime.cursorDataDirectory, "home", "tmp"),
+      TMP: join(runtime.cursorDataDirectory, "home", "tmp"),
+      TEMP: join(runtime.cursorDataDirectory, "home", "tmp"),
     };
 
     const result = await runCliDirect(["login", "cursor"], io, {
@@ -176,6 +179,7 @@ describe("CLI", () => {
       { command: "cursor-agent", args: ["sandbox", "enable"], env: dedicatedCursorEnvironment, io: "capture", maxOutputBytes: 64 * 1024 },
       { command: "cursor-agent", args: ["status"], env: dedicatedCursorEnvironment, io: "capture", maxOutputBytes: 64 * 1024 },
     ]);
+    expect(statSync(join(runtime.cursorDataDirectory, "home", "tmp")).mode & 0o777).toBe(0o700);
     const policy = JSON.parse(readFileSync(join(runtime.cursorConfigDirectory, "cli-config.json"), "utf8"));
     expect(policy).toMatchObject({
       approvalMode: "allowlist",

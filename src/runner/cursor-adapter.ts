@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -12,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { redactForPersistence } from "../core/redaction.js";
 import type {
@@ -35,6 +37,7 @@ export interface CursorAdapterOptions {
 }
 
 const REQUIRED_FLAGS = ["--print", "--output-format", "--force"] as const;
+const MACOS_SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 
 const DENIED_COMMANDS = [
   "git", "gh", "hg", "svn",
@@ -168,12 +171,16 @@ export function cursorEnvironment(
   dataDirectory: string,
   homeDirectory: string,
 ): NodeJS.ProcessEnv {
+  const temporaryDirectory = join(homeDirectory, "tmp");
   return {
     HOME: homeDirectory,
     USER: userInfo().username,
     LOGNAME: userInfo().username,
     CURSOR_CONFIG_DIR: configDirectory,
     CURSOR_DATA_DIR: dataDirectory,
+    TMPDIR: temporaryDirectory,
+    TMP: temporaryDirectory,
+    TEMP: temporaryDirectory,
   };
 }
 
@@ -199,6 +206,183 @@ function privateRunHome(homeDirectory: string): boolean {
       && realpathSync(homeDirectory) !== realpathSync(userInfo().homedir);
   } catch {
     return false;
+  }
+}
+
+function executablePath(command: string): string {
+  const candidates = command.includes("/")
+    ? [resolve(command)]
+    : (process.env.PATH ?? "").split(delimiter).filter(Boolean).map((directory) => join(directory, command));
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return realpathSync(candidate);
+    } catch {}
+  }
+  throw new Error("Cursor executable is unavailable");
+}
+
+function seatbeltString(value: string): string {
+  return JSON.stringify(value);
+}
+
+function canonicalPath(path: string): string {
+  if (existsSync(path)) return realpathSync(path);
+  return join(realpathSync(dirname(path)), basename(path));
+}
+
+function linkedGitDirectories(cwd: string): string[] {
+  const dotGit = join(cwd, ".git");
+  try {
+    if (!lstatSync(dotGit).isFile()) return [];
+    const match = /^gitdir:\s*(.+)\s*$/m.exec(readFileSync(dotGit, "utf8"));
+    if (match === null) return [];
+    const gitDirectory = realpathSync(isAbsolute(match[1]) ? match[1] : resolve(cwd, match[1]));
+    const result = [gitDirectory];
+    const commonFile = join(gitDirectory, "commondir");
+    if (existsSync(commonFile)) {
+      const common = readFileSync(commonFile, "utf8").trim();
+      if (common !== "") result.push(realpathSync(isAbsolute(common) ? common : resolve(gitDirectory, common)));
+    }
+    return [...new Set(result)];
+  } catch {
+    return [];
+  }
+}
+
+interface OuterSandbox {
+  command: string;
+  prefix: readonly string[];
+  profilePath: string;
+  profileHash: string;
+}
+
+function createOuterSandbox(
+  command: string,
+  commandPrefix: readonly string[],
+  cwd: string,
+  homeDirectory: string,
+  configDirectory: string,
+  dataDirectory: string,
+  deniedProbePath: string,
+): OuterSandbox {
+  if (process.platform !== "darwin") throw new Error("Cursor outer sandbox requires macOS");
+  accessSync(MACOS_SANDBOX_EXEC, constants.X_OK);
+  const resolvedCommand = executablePath(command);
+  const runtimeReads = [dirname(resolvedCommand)];
+  const prefixExecutable = commandPrefix[0];
+  if (prefixExecutable !== undefined && isAbsolute(prefixExecutable) && existsSync(prefixExecutable)) {
+    runtimeReads.push(dirname(realpathSync(prefixExecutable)));
+  }
+  const agentOSRuntime = process.env.AGENTOS_DATA_DIR
+    ?? join(userInfo().homedir, "Library", "Application Support", "AgentOS");
+  const readableDirectories = [
+    cwd,
+    homeDirectory,
+    configDirectory,
+    dataDirectory,
+    ...runtimeReads,
+    ...linkedGitDirectories(cwd),
+  ].map(canonicalPath);
+  const writableDirectories = [cwd, homeDirectory, join(homeDirectory, "tmp"), dataDirectory].map(canonicalPath);
+  const readRules = readableDirectories.map((path) => `(subpath ${seatbeltString(path)})`).join(" ");
+  const writeRules = writableDirectories.map((path) => `(subpath ${seatbeltString(path)})`).join(" ");
+  const canonicalHome = canonicalPath(userInfo().homedir);
+  const canonicalRuntime = canonicalPath(agentOSRuntime);
+  const canonicalDeniedProbe = canonicalPath(deniedProbePath);
+  const protectedRuntimeRules = [
+    "install-secret",
+    "agentos.sqlite",
+    "agentos.sqlite-wal",
+    "agentos.sqlite-shm",
+  ].map((name) => `(literal ${seatbeltString(join(canonicalRuntime, name))})`).join(" ");
+  const protectedRuntimePaths = `${protectedRuntimeRules} (subpath ${seatbeltString(join(canonicalRuntime, "backups"))})`;
+  const canonicalWorkspace = canonicalPath(cwd);
+  const protectedProjectPaths = ["cli.json", "mcp.json"]
+    .map((name) => `(literal ${seatbeltString(join(canonicalWorkspace, ".cursor", name))})`)
+    .join(" ");
+  const profile = [
+    "(version 1)",
+    "(allow default)",
+    "(allow network-outbound)",
+    `(deny file-read* (subpath ${seatbeltString(canonicalHome)}) (subpath "/Volumes"))`,
+    `(deny file-read* (subpath ${seatbeltString(canonicalRuntime)}))`,
+    "(allow file-read-metadata)",
+    `(allow file-read* ${readRules})`,
+    `(deny file-read* ${protectedRuntimePaths} (literal ${seatbeltString(canonicalDeniedProbe)}))`,
+    "(deny file-write*)",
+    `(allow file-write* ${writeRules} (literal "/dev/null") (literal "/dev/tty"))`,
+    `(deny file-write* ${protectedRuntimePaths} ${protectedProjectPaths} (literal ${seatbeltString(canonicalDeniedProbe)}))`,
+    "",
+  ].join("\n");
+  const profilePath = join(homeDirectory, "cursor-provider.sb");
+  const temporaryProfilePath = join(homeDirectory, `.cursor-provider.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temporaryProfilePath, profile, { flag: "wx", mode: 0o600 });
+    renameSync(temporaryProfilePath, profilePath);
+    chmodSync(profilePath, 0o600);
+  } finally {
+    rmSync(temporaryProfilePath, { force: true });
+  }
+  return {
+    command: MACOS_SANDBOX_EXEC,
+    prefix: ["-f", profilePath, resolvedCommand, ...commandPrefix],
+    profilePath,
+    profileHash: createHash("sha256").update(profile).digest("hex"),
+  };
+}
+
+function verifyOuterSandbox(sandbox: OuterSandbox): void {
+  const status = lstatSync(sandbox.profilePath);
+  const bytes = readFileSync(sandbox.profilePath);
+  if (
+    !status.isFile()
+    || status.isSymbolicLink()
+    || (status.mode & 0o777) !== 0o600
+    || createHash("sha256").update(bytes).digest("hex") !== sandbox.profileHash
+  ) throw new Error("Cursor outer sandbox changed");
+}
+
+async function outerSandboxBoundaryHolds(
+  sandbox: OuterSandbox,
+  cwd: string,
+  configDirectory: string,
+  dataDirectory: string,
+  deniedProbePath: string,
+  environment: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const insidePath = join(cwd, `.cursor-boundary-inside-${randomUUID()}`);
+  const dataReadPath = join(dataDirectory, `.cursor-boundary-read-${randomUUID()}`);
+  const run = (command: string, args: readonly string[]) => runCapabilityProbe({
+    command: sandbox.command,
+    args: ["-f", sandbox.profilePath, command, ...args],
+    cwd,
+    timeoutMs: 5_000,
+    maxOutputBytes: 16 * 1024,
+    env: environment,
+  });
+  try {
+    verifyOuterSandbox(sandbox);
+    writeFileSync(dataReadPath, "data boundary probe", { mode: 0o600 });
+    const inside = await run("/usr/bin/touch", [insidePath]);
+    const configRead = await run("/bin/cat", [cursorConfigPath(configDirectory)]);
+    const dataRead = await run("/bin/cat", [dataReadPath]);
+    const outsideRead = await run("/bin/cat", [deniedProbePath]);
+    rmSync(deniedProbePath, { force: true });
+    const outsideWrite = await run("/usr/bin/touch", [deniedProbePath]);
+    return inside.status === "completed"
+      && existsSync(insidePath)
+      && configRead.status === "completed"
+      && dataRead.status === "completed"
+      && outsideRead.status !== "completed"
+      && outsideWrite.status !== "completed"
+      && !existsSync(deniedProbePath);
+  } catch {
+    return false;
+  } finally {
+    rmSync(insidePath, { force: true });
+    rmSync(dataReadPath, { force: true });
+    rmSync(deniedProbePath, { force: true });
   }
 }
 
@@ -414,11 +598,14 @@ export class CursorAdapter implements AgentAdapter {
     if (dedicatedConfigContainsMcp(this.configDirectory)) {
       return { status: "unavailable", reason: "Cursor dedicated configuration contains MCP" };
     }
-    const environment = cursorEnvironment(
-      this.configDirectory,
-      this.dataDirectory,
-      join(this.dataDirectory, "home"),
-    );
+    const homeDirectory = join(this.dataDirectory, "home");
+    const workspace = join(homeDirectory, "boundary-workspace");
+    const deniedProbePath = join(homeDirectory, ".cursor-denied-probe");
+    mkdirSync(homeDirectory, { recursive: true, mode: 0o700 });
+    chmodSync(homeDirectory, 0o700);
+    mkdirSync(join(homeDirectory, "tmp"), { recursive: true, mode: 0o700 });
+    mkdirSync(workspace, { recursive: true, mode: 0o700 });
+    const environment = cursorEnvironment(this.configDirectory, this.dataDirectory, homeDirectory);
     try {
       const version = await runCapabilityProbe({
         command: this.command,
@@ -457,12 +644,33 @@ export class CursorAdapter implements AgentAdapter {
       }
       try {
         verifyCursorPolicy(this.configDirectory, this.dataDirectory);
+        writeFileSync(deniedProbePath, "boundary probe", { mode: 0o600 });
+        const outerSandbox = createOuterSandbox(
+          this.command,
+          this.commandPrefix,
+          workspace,
+          homeDirectory,
+          this.configDirectory,
+          this.dataDirectory,
+          deniedProbePath,
+        );
+        if (
+          !await sandboxBoundaryHolds(this.command, this.commandPrefix, environment)
+          || !await outerSandboxBoundaryHolds(
+            outerSandbox,
+            workspace,
+            this.configDirectory,
+            this.dataDirectory,
+            deniedProbePath,
+            environment,
+          )
+        ) throw new Error("unsupported");
+        return { status: "ready" };
       } catch {
         return { status: "unavailable", reason: "Cursor execution boundary is unsupported" };
+      } finally {
+        rmSync(deniedProbePath, { force: true });
       }
-      return await sandboxBoundaryHolds(this.command, this.commandPrefix, environment)
-        ? { status: "ready" }
-        : { status: "unavailable", reason: "Cursor execution boundary is unsupported" };
     } catch {
       return { status: "unavailable", reason: "Cursor CLI is unavailable" };
     }
@@ -514,6 +722,9 @@ export class CursorAdapter implements AgentAdapter {
         transient: false,
       };
     }
+    const temporaryDirectory = join(request.homeDirectory, "tmp");
+    mkdirSync(temporaryDirectory, { recursive: true, mode: 0o700 });
+    chmodSync(temporaryDirectory, 0o700);
     const environment = cursorEnvironment(this.configDirectory, this.dataDirectory, request.homeDirectory);
     const sensitiveValues = Object.values(environment)
       .filter((value): value is string => value !== undefined && value.length > 0);
@@ -630,14 +841,47 @@ export class CursorAdapter implements AgentAdapter {
       };
     }
 
+    const deniedProbePath = join(request.homeDirectory, ".cursor-denied-probe");
+    let outerSandbox: OuterSandbox;
+    try {
+      writeFileSync(deniedProbePath, "boundary probe", { mode: 0o600 });
+      outerSandbox = createOuterSandbox(
+        this.command,
+        this.commandPrefix,
+        request.cwd,
+        request.homeDirectory,
+        this.configDirectory,
+        this.dataDirectory,
+        deniedProbePath,
+      );
+      if (!await outerSandboxBoundaryHolds(
+        outerSandbox,
+        request.cwd,
+        this.configDirectory,
+        this.dataDirectory,
+        deniedProbePath,
+        environment,
+      )) throw new Error("unsupported");
+      verifyOuterSandbox(outerSandbox);
+    } catch {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Cursor execution boundary is unsupported",
+        transient: false,
+      };
+    } finally {
+      rmSync(deniedProbePath, { force: true });
+    }
+
     let identity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
     const streamState: CursorStreamState = {};
     let result: ProcessResult;
     try {
       result = await runProcess({
-        command: this.command,
+        command: outerSandbox.command,
         args: [
-          ...this.commandPrefix,
+          ...outerSandbox.prefix,
           "-p",
           "--output-format",
           "stream-json",
@@ -660,6 +904,7 @@ export class CursorAdapter implements AgentAdapter {
       if (identity !== undefined) request.onProcessFinished(identity);
     }
     try {
+      verifyOuterSandbox(outerSandbox);
       if (
         verifyCursorPolicy(this.configDirectory, this.dataDirectory) !== boundPolicyHash
         || projectConfigPresent(request.cwd)

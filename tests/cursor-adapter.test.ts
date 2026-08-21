@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,9 +66,8 @@ function roots() {
 describe("CursorAdapter", () => {
   it("uses the dedicated roots, structured print mode, and no API key", async () => {
     const { configDirectory, dataDirectory } = roots();
-    const invocationFile = join(tmpdir(), `cursor-invocation-${crypto.randomUUID()}.json`);
-    cleanups.push(() => rmSync(invocationFile, { force: true }));
     const run = request();
+    const invocationFile = join(run.cwd!, "cursor-invocation.json");
     const result = await adapter("cursor-success", configDirectory, dataDirectory, invocationFile)
       .start(run, new AbortController().signal, resolvedCursorProfile());
 
@@ -79,6 +78,9 @@ describe("CursorAdapter", () => {
       HOME: run.homeDirectory,
       CURSOR_CONFIG_DIR: configDirectory,
       CURSOR_DATA_DIR: dataDirectory,
+      TMPDIR: join(run.homeDirectory, "tmp"),
+      TMP: join(run.homeDirectory, "tmp"),
+      TEMP: join(run.homeDirectory, "tmp"),
     });
     expect(invocation.env.HOME).not.toBe(userInfo().homedir);
     expect(invocation.env.CURSOR_API_KEY).toBeUndefined();
@@ -106,11 +108,11 @@ describe("CursorAdapter", () => {
 
   it("adds --force only for a workspace-write request", async () => {
     const { configDirectory, dataDirectory } = roots();
-    const invocationFile = join(tmpdir(), `cursor-invocation-${crypto.randomUUID()}.json`);
-    cleanups.push(() => rmSync(invocationFile, { force: true }));
+    const run = request({ allowWorkspaceWrites: true });
+    const invocationFile = join(run.cwd!, "cursor-invocation.json");
 
     await adapter("cursor-success", configDirectory, dataDirectory, invocationFile).start(
-      request({ allowWorkspaceWrites: true }), new AbortController().signal, resolvedCursorProfile(),
+      run, new AbortController().signal, resolvedCursorProfile(),
     );
 
     expect(JSON.parse(readFileSync(invocationFile, "utf8")).args).toEqual([
@@ -126,7 +128,95 @@ describe("CursorAdapter", () => {
       LOGNAME: userInfo().username,
       CURSOR_CONFIG_DIR: "/private/config",
       CURSOR_DATA_DIR: "/private/data",
+      TMPDIR: "/private/run/home/tmp",
+      TMP: "/private/run/home/tmp",
+      TEMP: "/private/run/home/tmp",
     });
+  });
+
+  it("runs the production provider inside an outer macOS file boundary", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const outsidePath = join(dirname(dirname(dirname(fixture))), `.agentos-cursor-secret-${crypto.randomUUID()}`);
+    writeFileSync(outsidePath, "must-not-read");
+    cleanups.push(() => rmSync(outsidePath, { force: true }));
+
+    const result = await adapter("cursor-outer-boundary", configDirectory, dataDirectory, outsidePath).start(
+      request(), new AbortController().signal, resolvedCursorProfile(),
+    );
+
+    expect(result).toMatchObject({ status: "completed", output: "boundary blocked" });
+    expect(readFileSync(outsidePath, "utf8")).toBe("must-not-read");
+  });
+
+  it("denies the AgentOS install secret even when the workspace is inside its runtime", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-cursor-runtime-"));
+    const workspace = join(runtimeDirectory, "workspace");
+    const homeDirectory = join(workspace, "home");
+    mkdirSync(homeDirectory, { recursive: true, mode: 0o700 });
+    const secretPath = join(runtimeDirectory, "install-secret");
+    writeFileSync(secretPath, "must-not-read", { mode: 0o600 });
+    const previousRuntime = process.env.AGENTOS_DATA_DIR;
+    process.env.AGENTOS_DATA_DIR = runtimeDirectory;
+    cleanups.push(() => {
+      if (previousRuntime === undefined) delete process.env.AGENTOS_DATA_DIR;
+      else process.env.AGENTOS_DATA_DIR = previousRuntime;
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    });
+
+    const result = await adapter("cursor-outer-boundary", configDirectory, dataDirectory, secretPath).start(
+      request({ cwd: workspace, homeDirectory }), new AbortController().signal, resolvedCursorProfile(),
+    );
+
+    expect(result).toMatchObject({ status: "completed", output: "boundary blocked" });
+    expect(readFileSync(secretPath, "utf8")).toBe("must-not-read");
+  });
+
+  it("keeps a linked worktree common Git directory read-only to the provider", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const run = request();
+    const gitDirectory = join(dirname(run.cwd!), `git-common-${crypto.randomUUID()}`);
+    mkdirSync(gitDirectory);
+    const commonConfig = join(gitDirectory, "config");
+    writeFileSync(commonConfig, "original");
+    writeFileSync(join(run.cwd!, ".git"), `gitdir: ${gitDirectory}\n`);
+    cleanups.push(() => rmSync(gitDirectory, { recursive: true, force: true }));
+
+    const result = await adapter("cursor-outer-write-boundary", configDirectory, dataDirectory, commonConfig).start(
+      run, new AbortController().signal, resolvedCursorProfile(),
+    );
+
+    expect(result).toMatchObject({ status: "completed", output: "boundary blocked" });
+    expect(readFileSync(commonConfig, "utf8")).toBe("original");
+  });
+
+  it("atomically replaces a stale profile symlink without following it", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const run = request();
+    const target = join(run.cwd!, "profile-target");
+    writeFileSync(target, "original");
+    symlinkSync(target, join(run.homeDirectory, "cursor-provider.sb"));
+
+    const result = await adapter("cursor-success", configDirectory, dataDirectory).start(
+      run, new AbortController().signal, resolvedCursorProfile(),
+    );
+
+    expect(result).toMatchObject({ status: "completed", output: "cursor complete" });
+    expect(readFileSync(target, "utf8")).toBe("original");
+  });
+
+  it("prevents the provider from creating a project Cursor override", async () => {
+    const { configDirectory, dataDirectory } = roots();
+    const run = request();
+    mkdirSync(join(run.cwd!, ".cursor"));
+    const projectPolicy = join(run.cwd!, ".cursor", "cli.json");
+
+    const result = await adapter("cursor-outer-write-boundary", configDirectory, dataDirectory, projectPolicy).start(
+      run, new AbortController().signal, resolvedCursorProfile(),
+    );
+
+    expect(result).toMatchObject({ status: "completed", output: "boundary blocked" });
+    expect(existsSync(projectPolicy)).toBe(false);
   });
 
   it("installs a private deny-first Cursor policy without discarding provider fields", () => {
@@ -199,10 +289,11 @@ describe("CursorAdapter", () => {
     await expect(adapter("cursor-provider-policy-mutation", changed.configDirectory, changed.dataDirectory).start(
       request(), new AbortController().signal, resolvedCursorProfile(),
     )).resolves.toMatchObject({
-      status: "unsupported",
-      error: "Cursor execution policy changed during invocation",
-      transient: false,
+      status: "failed",
+      error: expect.stringContaining("operation not permitted"),
     });
+    expect(JSON.parse(readFileSync(join(changed.configDirectory, "cli-config.json"), "utf8")))
+      .toMatchObject({ approvalMode: "allowlist", permissions: { allow: [], deny: expect.any(Array) } });
   });
 
   it("fails readiness when the sandbox cannot prove workspace containment", async () => {

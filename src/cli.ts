@@ -487,6 +487,9 @@ async function loginCursor(dependencies: CliDependencies): Promise<void> {
   if (homeStatus.isSymbolicLink()) throw new Error("Cursor home must not be a symlink");
   if (!homeStatus.isDirectory()) throw new Error("Cursor home must be a directory");
   chmodSync(cursorHome, 0o700);
+  const cursorTemporaryDirectory = join(cursorHome, "tmp");
+  mkdirSync(cursorTemporaryDirectory, { recursive: true, mode: 0o700 });
+  chmodSync(cursorTemporaryDirectory, 0o700);
   const environment = cursorEnvironment(runtime.cursorConfigDirectory, runtime.cursorDataDirectory, cursorHome);
   const runCommand = dependencies.runCommand ?? launchCliCommand;
   await runCommand({ command: "cursor-agent", args: ["login"], env: environment, io: "inherit" });
