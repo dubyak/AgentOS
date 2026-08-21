@@ -22,6 +22,7 @@ import {
 import {
   ARTICLE_WORKFLOW_PACK,
   CODING_WORKFLOW_PACK,
+  CODING_WORKFLOW_PACK_V3,
   MEETING_FOLLOWUP_WORKFLOW_PACK,
   MEETING_FOLLOWUP_RESULT_SHAPE,
   MEETING_RESULT_CONTRACT_DESCRIPTOR,
@@ -594,8 +595,25 @@ describe("Coding workflow pack", () => {
     })).not.toContain(expected);
     expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V1.version)).toBeUndefined();
     expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V2.version)).toBeUndefined();
-    expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V3.version)).not.toBe(CODING_WORKFLOW_PACK);
-    expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V3.version)?.definitionVersion).toBe("3.0.0");
+    const persistedCompletedRun = { workflowId: "coding", workflowVersion: "3.0.0" } as const;
+    const resolved = workflowPackForDefinition(
+      persistedCompletedRun.workflowId,
+      persistedCompletedRun.workflowVersion,
+    );
+
+    expect(resolved).toBe(CODING_WORKFLOW_PACK_V3);
+    expect(resolved).not.toBe(CODING_WORKFLOW_PACK);
+    expect(resolved).toMatchObject({
+      definitionVersion: "3.0.0",
+      contextSources: ["repository", "relevant_specs", "approved_plan"],
+      protectedActions: [],
+      resultContractVersion: "coding-result@1",
+      rolePrompts: {
+        executor: `Execute only the approved plan and repository boundary. The completed output must use exactly ${expected}.`,
+      },
+    });
+    expect(resolved?.contractHash).toBe("cf351ee9b191844c7de581fcb8a9bf4afdc1158569e4d225e273e7356f7abd27");
+    expect(Object.isFrozen(resolved)).toBe(true);
     expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V4.version)).toBe(CODING_WORKFLOW_PACK);
   });
 
@@ -603,6 +621,34 @@ describe("Coding workflow pack", () => {
     expect(classifyWorkflowPackPayload("coding", payload)).toBe("pack");
     expect(classifyWorkflowPackPayload("coding", { ...payload, base_ref: "" })).toBe("invalid");
   });
+
+  it.each(["workflow_default", "direct", "plan", "deliberate"] as const)(
+    "assigns new Coding %s intake to the V4 contract",
+    (mode) => {
+      const directory = mkdtempSync(join(tmpdir(), "agentos-coding-v4-"));
+      const database = openDatabase(join(directory, "agentos.sqlite"));
+      const repository = new AgentRepository(database);
+      try {
+        const item = repository.ingest({
+          source: "test",
+          source_event_id: `coding-v4-${mode}`,
+          title: "Coding V4 intake",
+          workflow: "coding",
+          mode,
+          payload,
+          requested_engine: "fake",
+        });
+        repository.transition(item.id, "ready");
+        expect(repository.claimNext({ engine: "fake" })?.run).toMatchObject({
+          workflowId: "coding",
+          workflowVersion: "4.0.0",
+        });
+      } finally {
+        database.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects a substituted canonical manifest when its recorded artifact hash does not match", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-workflow-pack-"));
