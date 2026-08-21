@@ -3752,9 +3752,28 @@ export class AgentRepository {
     return this.database.prepare(`
       SELECT id, mutation_claim_token, mutation_claimed_at, mutation_started_at
       FROM reviews
-      WHERE action = 'git.apply' AND status = 'pending' AND mutation_claim_token IS NOT NULL
+      WHERE mutation_claim_token IS NOT NULL AND (
+        status != 'approved' OR NOT EXISTS (
+          SELECT 1 FROM coding_workspaces
+          WHERE coding_workspaces.run_id = reviews.run_id AND coding_workspaces.status = 'applied'
+        )
+      )
       ORDER BY mutation_claimed_at, id
     `).all().map((row) => this.mapGitApplyMutationClaim(row));
+  }
+
+  requireGitApplyRecoveryClaim(
+    id: string,
+    expectedPayloadHash: string,
+    token: string,
+    mutationStarted: boolean,
+  ): { review: ReviewRecord & { runId: string }; payload: GitApplyPayload; claim: GitApplyMutationClaim } {
+    const { review, payload } = this.requireGitApplyReview(id, expectedPayloadHash);
+    const claim = this.requireGitApplyMutationClaim(id, token);
+    if ((claim.mutationStartedAt !== undefined) !== mutationStarted) {
+      throw new Error("Git apply mutation claim state changed");
+    }
+    return { review, payload, claim };
   }
 
   settleGitApplyReview(

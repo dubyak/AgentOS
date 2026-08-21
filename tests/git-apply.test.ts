@@ -10,7 +10,7 @@ import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { CodingWorktree } from "../src/git/coding-worktree.js";
 import { GitCommandRunner } from "../src/git/command.js";
-import { GitApplyAction } from "../src/git/git-apply.js";
+import { GitApplyAction, GitApplyBindingValidator } from "../src/git/git-apply.js";
 import { RepositoryInspector } from "../src/git/repository-inspector.js";
 import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
 import type { ProcessResult } from "../src/runner/process.js";
@@ -259,6 +259,334 @@ function rewriteImmutable(path: string, bytes: Buffer): void {
 }
 
 describe("GitApplyAction", () => {
+  it.each([
+    {
+      name: "review payload hash",
+      mutate(context: Fixture) {
+        context.database.exec("DROP TRIGGER reviews_binding_immutable");
+        context.database.prepare("UPDATE reviews SET payload_hash = ? WHERE id = ?")
+          .run(`sha256:${"0".repeat(64)}`, context.review.id);
+      },
+    },
+    {
+      name: "review action",
+      mutate(context: Fixture) {
+        context.database.exec("DROP TRIGGER reviews_binding_immutable");
+        context.database.prepare("UPDATE reviews SET action = 'agent.output' WHERE id = ?").run(context.review.id);
+      },
+    },
+    {
+      name: "review status",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE reviews SET status = 'rejected' WHERE id = ?").run(context.review.id);
+      },
+    },
+    {
+      name: "claim token",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE reviews SET mutation_claim_token = ? WHERE id = ?")
+          .run(crypto.randomUUID(), context.review.id);
+      },
+    },
+    {
+      name: "work item state",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE work_items SET state = 'blocked' WHERE id = ?").run(context.item.id);
+      },
+    },
+    {
+      name: "execution binding",
+      mutate(context: Fixture) {
+        context.database.exec("DROP TRIGGER reviews_binding_immutable");
+        const review = context.repository.getReview(context.review.id)!;
+        const binding = { ...review.binding!, policySnapshotHash: `sha256:${"0".repeat(64)}` };
+        const json = JSON.stringify(binding);
+        context.database.prepare("UPDATE reviews SET binding_json = ?, binding_hash = ? WHERE id = ?")
+          .run(json, prefixedHash(json), review.id);
+      },
+    },
+    {
+      name: "run workflow binding",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE runs SET workflow_version = '3.0.0' WHERE id = ?").run(context.run.id);
+      },
+    },
+    {
+      name: "review stage",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE run_stages SET status = 'failed' WHERE run_id = ? AND stage_key = 'review'")
+          .run(context.run.id);
+      },
+    },
+    {
+      name: "catalog canonical path",
+      mutate(context: Fixture) {
+        context.database.exec("DROP TRIGGER repository_catalog_identity_immutable");
+        context.database.prepare("UPDATE repository_catalog SET canonical_path = ? WHERE id = ?")
+          .run(context.runDirectory, context.payload.repository_id);
+      },
+    },
+    {
+      name: "catalog identity",
+      mutate(context: Fixture) {
+        context.database.exec("DROP TRIGGER repository_catalog_identity_immutable");
+        context.database.prepare("UPDATE repository_catalog SET repository_identity = ? WHERE id = ?")
+          .run(`sha256:${"0".repeat(64)}`, context.payload.repository_id);
+      },
+    },
+    {
+      name: "primary branch",
+      mutate(context: Fixture) {
+        git(context.primaryPath, ["checkout", "-b", "other"]);
+      },
+    },
+    {
+      name: "primary status",
+      mutate(context: Fixture) {
+        writeFileSync(join(context.primaryPath, "untracked.txt"), "dirty\n");
+      },
+    },
+    {
+      name: "primary HEAD and target ref",
+      mutate(context: Fixture, primary: "base" | "result") {
+        git(context.primaryPath, [
+          "update-ref",
+          `refs/heads/${context.payload.target_branch}`,
+          primary === "base" ? context.payload.result_commit : context.payload.base_commit,
+        ]);
+      },
+    },
+    {
+      name: "payload repository id",
+      mutate(context: Fixture) {
+        replaceReviewPayload(context, { ...context.payload, repository_id: "other-repository" });
+      },
+    },
+    {
+      name: "workspace repository identity",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE coding_workspaces SET repository_identity = ? WHERE run_id = ?")
+          .run(`sha256:${"0".repeat(64)}`, context.run.id);
+      },
+    },
+    {
+      name: "workspace repository id",
+      mutate(context: Fixture) {
+        context.database.prepare(`
+          INSERT INTO repository_catalog (
+            id, canonical_path, repository_identity, allowed_base_branches_json,
+            target_branch, test_commands_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          "other-repository",
+          context.runDirectory,
+          `sha256:${"0".repeat(64)}`,
+          JSON.stringify(["main"]),
+          "main",
+          "[]",
+          new Date().toISOString(),
+          new Date().toISOString(),
+        );
+        context.database.prepare("UPDATE coding_workspaces SET repository_id = ? WHERE run_id = ?")
+          .run("other-repository", context.run.id);
+      },
+    },
+    {
+      name: "workspace base ref",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE coding_workspaces SET base_ref = 'other' WHERE run_id = ?")
+          .run(context.run.id);
+      },
+    },
+    {
+      name: "workspace branch",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE coding_workspaces SET branch_name = 'agentos/other' WHERE run_id = ?")
+          .run(context.run.id);
+      },
+    },
+    {
+      name: "worktree branch",
+      mutate(context: Fixture) {
+        git(context.workspace.worktreePath, ["checkout", "-b", "unexpected"]);
+      },
+    },
+    {
+      name: "worktree status",
+      mutate(context: Fixture) {
+        writeFileSync(join(context.workspace.worktreePath, "untracked.txt"), "dirty\n");
+      },
+    },
+    ...([
+      ["workspace base commit", "base_commit", "0".repeat(40)],
+      ["workspace result commit", "result_commit", "0".repeat(40)],
+      ["workspace target branch", "target_branch", "other"],
+      ["workspace path", "worktree_path", "/tmp/other-worktree"],
+      ["workspace diff hash", "diff_sha256", `sha256:${"0".repeat(64)}`],
+      ["workspace test hash", "test_evidence_sha256", `sha256:${"0".repeat(64)}`],
+      ["workspace status", "status", "blocked"],
+    ] as const).map(([name, column, value]) => ({
+      name,
+      mutate(context: Fixture) {
+        context.database.prepare(`UPDATE coding_workspaces SET ${column} = ? WHERE run_id = ?`)
+          .run(value, context.run.id);
+      },
+    })),
+    {
+      name: "invocation execution stage",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE agent_invocations SET stage_key = 'plan' WHERE id = ?")
+          .run(context.payload.invocation_id);
+      },
+    },
+    {
+      name: "invocation role",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE agent_invocations SET role = 'reviewer' WHERE id = ?")
+          .run(context.payload.invocation_id);
+      },
+    },
+    {
+      name: "invocation result",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE agent_invocations SET result_json = ? WHERE id = ?")
+          .run(JSON.stringify({ status: "completed", output: "{}", artifacts: [] }), context.payload.invocation_id);
+      },
+    },
+    {
+      name: "invocation binding",
+      mutate(context: Fixture) {
+        const invocationId = "missing-invocation";
+        replaceReviewPayload(context, {
+          ...context.payload,
+          invocation_id: invocationId,
+          workflow_pack_result: { ...context.payload.workflow_pack_result, invocation_id: invocationId },
+        });
+      },
+    },
+    {
+      name: "workflow pack contract",
+      mutate(context: Fixture) {
+        const hash = "0".repeat(64);
+        replaceReviewPayload(context, {
+          ...context.payload,
+          pack_contract_sha256: hash,
+          workflow_pack_result: { ...context.payload.workflow_pack_result, pack_contract_sha256: hash },
+        });
+      },
+    },
+    {
+      name: "workflow result binding",
+      mutate(context: Fixture) {
+        replaceReviewPayload(context, {
+          ...context.payload,
+          workflow_pack_result: {
+            ...context.payload.workflow_pack_result,
+            output_sha256: "0".repeat(64),
+          },
+        });
+      },
+    },
+    ...(["result_contract_version", "result_contract_sha256"] as const).map((field) => ({
+      name: `workflow result ${field}`,
+      mutate(context: Fixture) {
+        replaceReviewPayload(context, {
+          ...context.payload,
+          workflow_pack_result: {
+            ...context.payload.workflow_pack_result,
+            [field]: field === "result_contract_version" ? "0.0.0" : "0".repeat(64),
+          },
+        });
+      },
+    })),
+    {
+      name: "result artifact metadata",
+      mutate(context: Fixture) {
+        context.database.prepare("UPDATE artifacts SET metadata_json = ? WHERE work_item_id = ? AND kind = 'coding.result'")
+          .run(JSON.stringify({ bytes: 0 }), context.item.id);
+      },
+    },
+    {
+      name: "result artifact path",
+      mutate(context: Fixture) {
+        const diffPath = context.repository.listArtifacts(context.item.id)
+          .find(({ kind }) => kind === "git.diff")!.path;
+        context.database.prepare("UPDATE artifacts SET path = ? WHERE work_item_id = ? AND kind = 'coding.result'")
+          .run(diffPath, context.item.id);
+      },
+    },
+    ...(["git.diff", "git.tests"] as const).flatMap((kind) => [{
+      name: `${kind} artifact metadata`,
+      mutate(context: Fixture) {
+        const artifact = context.repository.listArtifacts(context.item.id).find((entry) => entry.kind === kind)!;
+        const metadata = artifact.metadata as { bytes: number; sha256: string };
+        context.database.prepare("UPDATE artifacts SET metadata_json = ? WHERE id = ?")
+          .run(JSON.stringify({ ...metadata, bytes: metadata.bytes + 1 }), artifact.id);
+      },
+    }, {
+      name: `${kind} artifact bytes`,
+      mutate(context: Fixture) {
+        const artifact = context.repository.listArtifacts(context.item.id).find((entry) => entry.kind === kind)!;
+        rewriteImmutable(artifact.path, Buffer.concat([readFileSync(artifact.path), Buffer.from("tampered\n")]));
+      },
+    }]),
+    {
+      name: "result artifact bytes",
+      mutate(context: Fixture) {
+        rewriteImmutable(
+          context.repository.listArtifacts(context.item.id).find(({ kind }) => kind === "coding.result")!.path,
+          Buffer.from("{}\n"),
+        );
+      },
+    },
+  ])("rejects changed $name through both recovery states", async ({ mutate }) => {
+    for (const primary of ["base", "result"] as const) {
+      const context = await fixture();
+      const claim = context.repository.claimGitApplyReview(
+        context.review.id,
+        context.review.payloadHash,
+        context.review.binding,
+      ).claim;
+      if (primary === "result") {
+        context.repository.markGitApplyMutationStarted(context.review.id, claim.token);
+        git(context.primaryPath, ["merge", "--ff-only", context.payload.result_commit]);
+      }
+      await mutate(context, primary);
+      expect(context.repository.listGitApplyMutationClaims()).toEqual([
+        expect.objectContaining({ reviewId: context.review.id }),
+      ]);
+
+      await expect(new GitApplyBindingValidator(context.repository).validate({
+        reviewId: context.review.id,
+        payloadHash: context.repository.getReview(context.review.id)?.payloadHash ?? context.review.payloadHash,
+        claimToken: claim.token,
+        mutationStarted: primary === "result",
+        primary,
+      })).rejects.toThrow();
+    }
+  });
+
+  it.each(["base", "result"] as const)("accepts the exact immutable binding at %s recovery", async (primary) => {
+    const context = await fixture();
+    const claim = context.repository.claimGitApplyReview(
+      context.review.id,
+      context.review.payloadHash,
+      context.review.binding,
+    ).claim;
+    if (primary === "result") {
+      context.repository.markGitApplyMutationStarted(context.review.id, claim.token);
+      git(context.primaryPath, ["merge", "--ff-only", context.payload.result_commit]);
+    }
+
+    await expect(new GitApplyBindingValidator(context.repository).validate({
+      reviewId: context.review.id,
+      payloadHash: context.review.payloadHash,
+      claimToken: claim.token,
+      mutationStarted: primary === "result",
+      primary,
+    })).resolves.toMatchObject({ review: { id: context.review.id }, payload: context.payload });
+  });
+
   it("applies only the exact reviewed direct-child commit and settles all bound state", async () => {
     const context = await fixture();
     const approved = await context.action.approve(

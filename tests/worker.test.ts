@@ -558,17 +558,17 @@ describe("Worker", () => {
     const review = harness.repo.listReviews(harness.item.id)[0]!;
     const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
     harness.repo.markGitApplyMutationStarted(review.id, claim.token);
-    const resultCommit = (review.payload as { result_commit: string }).result_commit;
-    const git = {
-      async run(_cwd: string, args: readonly string[]) {
-        if (args[0] === "status") return { stdout: "", stderr: "" };
-        if (args[0] === "symbolic-ref") return { stdout: "main\n", stderr: "" };
-        if (args[0] === "rev-parse") return { stdout: `${resultCommit}\n`, stderr: "" };
-        throw new Error(`Unexpected recovery Git command: ${args.join(" ")}`);
+    const gitApplyBindingValidator = {
+      async validate() {
+        return {
+          review: review as typeof review & { runId: string },
+          payload: review.payload as never,
+          registered: harness.repo.getRegisteredRepository("agentos-test")!,
+        };
       },
     };
 
-    expect(await harness.worker({ git }).tick()).toBe(true);
+    expect(await harness.worker({ gitApplyBindingValidator }).tick()).toBe(true);
 
     expect(harness.repo.getReview(review.id)?.status).toBe("approved");
     expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("applied");
@@ -584,20 +584,17 @@ describe("Worker", () => {
     const review = harness.repo.listReviews(harness.item.id)[0]!;
     const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
     harness.repo.markGitApplyMutationStarted(review.id, claim.token);
-    const commands: string[][] = [];
-    const git = {
-      async run(_cwd: string, args: readonly string[]) {
-        commands.push([...args]);
-        if (args[0] === "status") return { stdout: "", stderr: "" };
-        if (args[0] === "symbolic-ref") return { stdout: "main\n", stderr: "" };
-        if (args[0] === "rev-parse") return { stdout: `${"b".repeat(40)}\n`, stderr: "" };
-        throw new Error(`Unexpected recovery Git command: ${args.join(" ")}`);
+    let validations = 0;
+    const gitApplyBindingValidator = {
+      async validate() {
+        validations += 1;
+        throw new Error("Git apply mutation outcome is uncertain");
       },
     };
 
-    await harness.worker({ git }).tick();
+    await harness.worker({ gitApplyBindingValidator }).tick();
 
-    expect(commands.some((args) => args[0] === "merge")).toBe(false);
+    expect(validations).toBe(1);
     expect(harness.repo.getReview(review.id)?.status).toBe("pending");
     expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("review_pending");
     expect(harness.repo.listGitApplyMutationClaims()).toEqual([
@@ -627,12 +624,47 @@ describe("Worker", () => {
     harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding);
     harness.database.prepare("UPDATE reviews SET mutation_claimed_at = ? WHERE id = ?")
       .run("2000-01-01T00:00:00.000Z", review.id);
+    const gitApplyBindingValidator = {
+      async validate() {
+        return {
+          review: review as typeof review & { runId: string },
+          payload: review.payload as never,
+          registered: harness.repo.getRegisteredRepository("agentos-test")!,
+        };
+      },
+    };
 
-    await harness.worker({ timeoutMs: 1 }).tick();
+    await harness.worker({ timeoutMs: 1, gitApplyBindingValidator }).tick();
 
     expect(harness.repo.listGitApplyMutationClaims()).toEqual([]);
     expect(harness.repo.getReview(review.id)?.status).toBe("pending");
     expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("review_pending");
+  });
+
+  it.each([false, true])("retains a mismatched Git apply fence with a redacted diagnostic (started=%s)", async (started) => {
+    const secret = "recovery-secret-value";
+    const harness = codingCursorHarness({ sensitiveValues: [secret] });
+    await harness.worker().tick();
+    const review = harness.repo.listReviews(harness.item.id)[0]!;
+    const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
+    if (started) {
+      harness.repo.markGitApplyMutationStarted(review.id, claim.token);
+    } else {
+      harness.database.prepare("UPDATE reviews SET mutation_claimed_at = ? WHERE id = ?")
+        .run("2000-01-01T00:00:00.000Z", review.id);
+    }
+
+    await harness.worker({
+      timeoutMs: 1,
+      gitApplyBindingValidator: { async validate() { throw new Error(`changed ${secret}`); } },
+    }).tick();
+
+    expect(harness.repo.listGitApplyMutationClaims()).toEqual([
+      expect.objectContaining({ reviewId: review.id, token: claim.token }),
+    ]);
+    const failure = harness.repo.listWorkerFailures().at(-1)!;
+    expect(failure.scope).toBe(started ? "git.apply.mutation_recovery" : "git.apply.claim_recovery");
+    expect(failure.errorSummary).not.toContain(secret);
   });
 
   it("blocks a persisted prepared workspace that fails restart verification before Cursor launches", async () => {

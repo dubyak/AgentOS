@@ -26,8 +26,8 @@ import { ArticleWorkflowBlockedError } from "../article/context-pack.js";
 import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redaction.js";
 import { decideSideEffect } from "../core/side-effect-policy.js";
 import { CodingWorktree } from "../git/coding-worktree.js";
-import { GitCommandRunner } from "../git/command.js";
-import { gitApplyPayloadSchema, type CodingWorkspaceRecord, type GitApplyPayload } from "../git/contracts.js";
+import type { CodingWorkspaceRecord, GitApplyPayload } from "../git/contracts.js";
+import { GitApplyBindingValidator } from "../git/git-apply.js";
 import {
   AgentRepository,
   RunAttemptNotActiveError,
@@ -111,7 +111,7 @@ export interface WorkerOptions {
   article?: { vaultRoot?: string; articleContextMaxBytes?: number };
   recoverProcess?: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   codingWorktree?: CodingWorktree;
-  git?: Pick<GitCommandRunner, "run">;
+  gitApplyBindingValidator?: Pick<GitApplyBindingValidator, "validate">;
   onError?: (message: string) => void;
 }
 
@@ -559,7 +559,7 @@ export class Worker {
   private readonly runtimeDirectory: string;
   private readonly articleWorkflow: ArticleWorkflow;
   private readonly codingWorktree: CodingWorktree | undefined;
-  private readonly git: Pick<GitCommandRunner, "run">;
+  private readonly gitApplyBindingValidator: Pick<GitApplyBindingValidator, "validate">;
   private readonly recoverProcess: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   private readonly onError: ((message: string) => void) | undefined;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -592,7 +592,8 @@ export class Worker {
       sanitizeForPersistence: (value) => this.repository.sanitizeForPersistence(value),
     });
     this.codingWorktree = options.codingWorktree;
-    this.git = options.git ?? new GitCommandRunner();
+    this.gitApplyBindingValidator = options.gitApplyBindingValidator
+      ?? new GitApplyBindingValidator(repository);
     this.recoverProcess = options.recoverProcess ?? terminateOwnedProcessGroup;
     this.onError = options.onError;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1) {
@@ -1333,85 +1334,51 @@ export class Worker {
       if (claim.mutationStartedAt === undefined) {
         if (Date.now() - Date.parse(claim.claimedAt) < this.timeoutMs) continue;
         const review = this.repository.getReview(claim.reviewId);
-        const workspace = review?.runId === undefined
-          ? undefined
-          : this.repository.getCodingWorkspaceByRun(review.runId);
-        const payload = gitApplyPayloadSchema.safeParse(review?.payload);
-        if (
-          review?.status === "pending"
-          && review.action === "git.apply"
-          && workspace?.status === "review_pending"
-          && workspace.workItemId === review.workItemId
-          && payload.success
-          && workspace.resultCommit === payload.data.result_commit
-          && this.repository.reviewPayloadHash(payload.data) === review.payloadHash
-        ) {
+        try {
+          if (review === undefined) throw new Error("Git apply recovery review is missing");
+          await this.gitApplyBindingValidator.validate({
+            reviewId: claim.reviewId,
+            payloadHash: review.payloadHash,
+            claimToken: claim.token,
+            mutationStarted: false,
+            primary: "base",
+          });
           this.repository.releaseGitApplyMutationClaim(claim.reviewId, claim.token);
           return true;
+        } catch (error) {
+          this.reconciledCodingRuns.add(claim.reviewId);
+          this.persistWorkerFailure("git.apply.claim_recovery", error, {
+            workItemId: review?.workItemId,
+            runId: review?.runId,
+          });
+          return true;
         }
-        this.reconciledCodingRuns.add(claim.reviewId);
-        this.persistWorkerFailure("git.apply.claim_recovery", "Stale Git apply claim binding changed", {
-          workItemId: review?.workItemId,
-          runId: review?.runId,
-        });
-        return true;
       }
 
       this.reconciledCodingRuns.add(claim.reviewId);
       const review = this.repository.getReview(claim.reviewId);
       try {
-        if (
-          review?.status !== "pending"
-          || review.action !== "git.apply"
-          || review.runId === undefined
-          || review.binding === undefined
-        ) throw new Error("Git apply recovery binding changed");
-        const payload = gitApplyPayloadSchema.parse(review.payload);
-        const workspace = this.repository.getCodingWorkspaceByRun(review.runId);
-        const registered = this.repository.getRegisteredRepository(payload.repository_id);
-        const run = this.repository.listRuns(review.workItemId).find(({ id }) => id === review.runId);
-        if (
-          workspace?.status !== "review_pending"
-          || workspace.workItemId !== review.workItemId
-          || workspace.repositoryId !== payload.repository_id
-          || workspace.repositoryIdentity !== payload.repository_identity
-          || workspace.baseCommit !== payload.base_commit
-          || workspace.resultCommit !== payload.result_commit
-          || workspace.targetBranch !== payload.target_branch
-          || workspace.worktreePath !== payload.worktree_path
-          || workspace.diffSha256 !== payload.diff_sha256
-          || workspace.testEvidenceSha256 !== payload.test_evidence_sha256
-          || registered?.repositoryIdentity !== payload.repository_identity
-          || registered.targetBranch !== payload.target_branch
-          || run?.workItemId !== review.workItemId
-          || this.repository.getWorkItem(review.workItemId)?.state !== "needs_review"
-          || this.repository.reviewPayloadHash(payload) !== review.payloadHash
-        ) throw new Error("Git apply recovery binding changed");
-        const [status, branch, head, target] = await Promise.all([
-          this.git.run(registered.canonicalPath, ["status", "--porcelain=v2", "--untracked-files=all"]),
-          this.git.run(registered.canonicalPath, ["symbolic-ref", "--short", "HEAD"]),
-          this.git.run(registered.canonicalPath, ["rev-parse", "HEAD"]),
-          this.git.run(registered.canonicalPath, ["rev-parse", `refs/heads/${payload.target_branch}`]),
-        ]);
-        if (
-          status.stdout.length !== 0
-          || branch.stdout.trim() !== payload.target_branch
-          || head.stdout.trim() !== payload.result_commit
-          || target.stdout.trim() !== payload.result_commit
-        ) throw new Error("Git apply mutation outcome is uncertain");
+        if (review === undefined) throw new Error("Git apply recovery review is missing");
+        const validated = await this.gitApplyBindingValidator.validate({
+          reviewId: claim.reviewId,
+          payloadHash: review.payloadHash,
+          claimToken: claim.token,
+          mutationStarted: true,
+          primary: "result",
+        });
         this.repository.settleGitApplyReview(
-          review.id,
-          review.payloadHash,
+          validated.review.id,
+          validated.review.payloadHash,
           claim.token,
           "startup-recovery",
-          review.binding,
+          validated.review.binding,
         );
         try {
-          await this.codingWorktree?.retireApplied({ runId: review.runId });
+          await this.codingWorktree?.retireApplied({ runId: validated.review.runId });
         } catch (error) {
           this.persistWorkerFailure("git.apply.retire_recovery", error, {
-            workItemId: review.workItemId,
-            runId: review.runId,
+            workItemId: validated.review.workItemId,
+            runId: validated.review.runId,
           });
         }
       } catch (error) {

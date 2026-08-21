@@ -17,7 +17,7 @@ import { workflowPackForDefinition } from "../workflows/pack.js";
 import { parseWorkflowPackResultArtifact } from "../workflows/pack-result.js";
 import { CodingWorktree } from "./coding-worktree.js";
 import { GitCommandRunner } from "./command.js";
-import { gitApplyPayloadSchema, type GitApplyPayload } from "./contracts.js";
+import type { GitApplyPayload, RepositoryCatalogEntry } from "./contracts.js";
 import { RepositoryInspector } from "./repository-inspector.js";
 
 const evidenceMetadataSchema = z.object({
@@ -53,90 +53,38 @@ function readImmutable(path: string): Buffer {
   }
 }
 
-export class GitApplyAction {
+export interface GitApplyBindingValidationInput {
+  reviewId: string;
+  payloadHash: string;
+  claimToken: string;
+  mutationStarted: boolean;
+  primary: "base" | "result";
+}
+
+export interface ValidatedGitApplyBinding {
+  review: ReviewRecord & { runId: string };
+  payload: GitApplyPayload;
+  registered: RepositoryCatalogEntry;
+}
+
+export class GitApplyBindingValidator {
   private readonly inspector: RepositoryInspector;
 
   constructor(
     private readonly repository: AgentRepository,
-    private readonly codingWorktree: Pick<CodingWorktree, "retireApplied">,
     private readonly git = new GitCommandRunner(),
   ) {
     this.inspector = new RepositoryInspector(git);
   }
 
-  async approve(reviewId: string, payloadHash: string, decidedBy: string): Promise<ReviewRecord> {
-    let review: ReviewRecord | undefined;
-    let claimToken: string | undefined;
-    let mutationStarted = false;
-    try {
-      review = this.repository.getReview(reviewId);
-      if (review === undefined) throw new Error(`Review not found: ${reviewId}`);
-      const claimed = this.repository.claimGitApplyReview(reviewId, payloadHash, review.binding);
-      review = claimed.review;
-      claimToken = claimed.claim.token;
-      const payload = gitApplyPayloadSchema.parse(review.payload);
-      try {
-        await this.preflight(review, payload);
-      } catch (error) {
-        throw new Error(`Git apply precondition failed: ${error instanceof Error ? error.message : String(error)}`, {
-          cause: error,
-        });
-      }
-      const registered = this.repository.getRegisteredRepository(payload.repository_id)!;
-      await this.assertPrimary(registered.canonicalPath, payload);
-      this.repository.markGitApplyMutationStarted(reviewId, claimToken);
-      mutationStarted = true;
-      await this.git.run(registered.canonicalPath, ["merge", "--ff-only", payload.result_commit]);
-      const [branch, head, target] = await Promise.all([
-        this.git.run(registered.canonicalPath, ["symbolic-ref", "--short", "HEAD"]),
-        this.git.run(registered.canonicalPath, ["rev-parse", "HEAD"]),
-        this.git.run(registered.canonicalPath, ["rev-parse", `refs/heads/${payload.target_branch}`]),
-      ]);
-      if (
-        branch.stdout.trim() !== payload.target_branch
-        || head.stdout.trim() !== payload.result_commit
-        || target.stdout.trim() !== payload.result_commit
-      ) {
-        throw new Error("Git apply post-merge verification failed");
-      }
-
-      const approved = this.repository.settleGitApplyReview(
-        reviewId,
-        payloadHash,
-        claimToken,
-        decidedBy,
-        review.binding,
-      );
-      try {
-        await this.codingWorktree.retireApplied({ runId: review.runId! });
-      } catch (error) {
-        this.repository.recordWorkerFailure("git.apply.retire", error, {
-          workItemId: review.workItemId,
-          runId: review.runId,
-        });
-      }
-      return approved;
-    } catch (error) {
-      if (claimToken !== undefined && !mutationStarted) {
-        try {
-          this.repository.releaseGitApplyMutationClaim(reviewId, claimToken);
-        } catch (releaseError) {
-          this.repository.recordWorkerFailure("git.apply.claim_release", releaseError, {
-            workItemId: review?.workItemId,
-            runId: review?.runId,
-          });
-        }
-      }
-      this.repository.recordWorkerFailure("git.apply", error, {
-        workItemId: review?.workItemId,
-        runId: review?.runId,
-      });
-      throw error;
-    }
-  }
-
-  private async preflight(review: ReviewRecord, payload: GitApplyPayload): Promise<void> {
-    const runId = review.runId!;
+  async validate(input: GitApplyBindingValidationInput): Promise<ValidatedGitApplyBinding> {
+    const { review, payload } = this.repository.requireGitApplyRecoveryClaim(
+      input.reviewId,
+      input.payloadHash,
+      input.claimToken,
+      input.mutationStarted,
+    );
+    const runId = review.runId;
     const workspace = this.repository.getCodingWorkspaceByRun(runId);
     if (
       workspace === undefined
@@ -166,9 +114,13 @@ export class GitApplyAction {
     await this.inspector.assertCurrent(registered);
 
     const run = this.repository.listRuns(review.workItemId).find(({ id }) => id === runId);
+    const reviewStage = this.repository.listRunStages(runId).find(({ stageKey }) => stageKey === "review");
     const pack = run === undefined ? undefined : workflowPackForDefinition(run.workflowId, run.workflowVersion);
     if (
-      pack?.workflowId !== "coding"
+      run?.workItemId !== review.workItemId
+      || run === undefined
+      || reviewStage?.status !== (run.yolo ? "skipped" : "waiting_for_human")
+      || pack?.workflowId !== "coding"
       || pack.definitionVersion !== "4.0.0"
       || payload.pack_contract_sha256 !== pack.contractHash
       || payload.workflow_pack_result.pack_contract_sha256 !== pack.contractHash
@@ -210,7 +162,8 @@ export class GitApplyAction {
     const resultMetadata = resultMetadataSchema.parse(resultArtifact.metadata);
     const resultBytes = readImmutable(resultArtifact.path);
     if (
-      resultBytes.length !== resultMetadata.bytes
+      realpathSync(resultArtifact.path) !== join(dirname(payload.worktree_path), "workflow-pack-result.json")
+      || resultBytes.length !== resultMetadata.bytes
       || createHash("sha256").update(resultBytes).digest("hex") !== resultMetadata.sha256
       || resultMetadata.run_id !== runId
       || resultMetadata.execution_invocation_id !== invocation.id
@@ -279,10 +232,15 @@ export class GitApplyAction {
     ) {
       throw new Error("Git apply worktree identity changed");
     }
-    await this.assertPrimary(registered.canonicalPath, payload);
+    await this.assertPrimary(registered.canonicalPath, payload, input.primary);
+    return { review, payload, registered };
   }
 
-  private async assertPrimary(repositoryPath: string, payload: GitApplyPayload): Promise<void> {
+  private async assertPrimary(
+    repositoryPath: string,
+    payload: GitApplyPayload,
+    primary: "base" | "result",
+  ): Promise<void> {
     const status = await this.git.run(repositoryPath, [
       "status", "--porcelain=v2", "--untracked-files=all",
     ]);
@@ -293,8 +251,9 @@ export class GitApplyAction {
       this.git.run(repositoryPath, ["rev-parse", `refs/heads/${payload.target_branch}`]),
     ]);
     if (branch.stdout.trim() !== payload.target_branch) throw new Error("Git apply primary branch changed");
-    if (head.stdout.trim() !== payload.base_commit || target.stdout.trim() !== payload.base_commit) {
-      throw new Error("Git apply base commit changed");
+    const expected = primary === "base" ? payload.base_commit : payload.result_commit;
+    if (head.stdout.trim() !== expected || target.stdout.trim() !== expected) {
+      throw new Error(`Git apply ${primary} commit changed`);
     }
   }
 
@@ -322,5 +281,92 @@ export class GitApplyAction {
     const matches = artifacts.filter((artifact) => artifact.kind === kind);
     if (matches.length !== 1) throw new Error(`Git apply requires exactly one ${kind} artifact`);
     return matches[0]!;
+  }
+}
+
+export class GitApplyAction {
+  private readonly validator: GitApplyBindingValidator;
+
+  constructor(
+    private readonly repository: AgentRepository,
+    private readonly codingWorktree: Pick<CodingWorktree, "retireApplied">,
+    private readonly git = new GitCommandRunner(),
+  ) {
+    this.validator = new GitApplyBindingValidator(repository, git);
+  }
+
+  async approve(reviewId: string, payloadHash: string, decidedBy: string): Promise<ReviewRecord> {
+    let review: ReviewRecord | undefined;
+    let claimToken: string | undefined;
+    let mutationStarted = false;
+    try {
+      review = this.repository.getReview(reviewId);
+      if (review === undefined) throw new Error(`Review not found: ${reviewId}`);
+      const claimed = this.repository.claimGitApplyReview(reviewId, payloadHash, review.binding);
+      review = claimed.review;
+      claimToken = claimed.claim.token;
+      let validated: ValidatedGitApplyBinding;
+      try {
+        validated = await this.validator.validate({
+          reviewId,
+          payloadHash,
+          claimToken,
+          mutationStarted: false,
+          primary: "base",
+        });
+      } catch (error) {
+        throw new Error(`Git apply precondition failed: ${error instanceof Error ? error.message : String(error)}`, {
+          cause: error,
+        });
+      }
+      this.repository.markGitApplyMutationStarted(reviewId, claimToken);
+      mutationStarted = true;
+      await this.git.run(validated.registered.canonicalPath, ["merge", "--ff-only", validated.payload.result_commit]);
+      try {
+        await this.validator.validate({
+          reviewId,
+          payloadHash,
+          claimToken,
+          mutationStarted: true,
+          primary: "result",
+        });
+      } catch (error) {
+        throw new Error(`Git apply post-merge verification failed: ${error instanceof Error ? error.message : String(error)}`, {
+          cause: error,
+        });
+      }
+      const approved = this.repository.settleGitApplyReview(
+        reviewId,
+        payloadHash,
+        claimToken,
+        decidedBy,
+        review.binding,
+      );
+      try {
+        await this.codingWorktree.retireApplied({ runId: review.runId! });
+      } catch (error) {
+        this.repository.recordWorkerFailure("git.apply.retire", error, {
+          workItemId: review.workItemId,
+          runId: review.runId,
+        });
+      }
+      return approved;
+    } catch (error) {
+      if (claimToken !== undefined && !mutationStarted) {
+        try {
+          this.repository.releaseGitApplyMutationClaim(reviewId, claimToken);
+        } catch (releaseError) {
+          this.repository.recordWorkerFailure("git.apply.claim_release", releaseError, {
+            workItemId: review?.workItemId,
+            runId: review?.runId,
+          });
+        }
+      }
+      this.repository.recordWorkerFailure("git.apply", error, {
+        workItemId: review?.workItemId,
+        runId: review?.runId,
+      });
+      throw error;
+    }
   }
 }
