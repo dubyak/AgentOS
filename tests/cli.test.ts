@@ -81,7 +81,10 @@ function testIo() {
   };
 }
 
-function runDoctorWithCursorStatus(status: "ready" | "login_required" | "unsupported" | "unavailable") {
+async function runDoctorWithCursorStatus(
+  status: "ready" | "login_required" | "unsupported" | "unavailable",
+  requiredAdapter = "fake",
+) {
   const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-cursor-"));
   cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
   const dataDirectory = join(parent, "runtime");
@@ -100,17 +103,42 @@ function runDoctorWithCursorStatus(status: "ready" | "login_required" | "unsuppo
   writeFileSync(cursorAgent, `#!/bin/sh\nexec ${process.execPath} ${join(process.cwd(), "tests", "fixtures", "fake-agent.mjs")} ${mode} "$@"\n`);
   chmodSync(cursorAgent, 0o755);
 
-  const result = runCli(dataDirectory, ["doctor"], undefined, {
-    AGENTOS_REQUIRED_ADAPTERS: "fake",
-    PATH: binDirectory,
-  });
-  return JSON.parse(result.stdout);
+  const previousPath = process.env.PATH;
+  const previousRequiredAdapters = process.env.AGENTOS_REQUIRED_ADAPTERS;
+  process.env.PATH = `${binDirectory}:${previousPath ?? ""}`;
+  process.env.AGENTOS_REQUIRED_ADAPTERS = requiredAdapter;
+  try {
+    const { io, output } = testIo();
+    const code = await runCliDirect(["doctor"], io, {
+      runtime: () => config,
+      fetch: globalThis.fetch,
+      async openUrl() {},
+      doctorPaths: () => ({
+        runtimeDirectory: config.runtimeDirectory,
+        databasePath: config.databasePath,
+        secretPath: config.secretPath,
+        cursorConfigDirectory: config.cursorConfigDirectory,
+        cursorDataDirectory: config.cursorDataDirectory,
+      }),
+      async portCheck() { return { ok: true }; },
+    });
+    return { code, body: JSON.parse(output().stdout) };
+  } finally {
+    process.env.PATH = previousPath;
+    process.env.AGENTOS_REQUIRED_ADAPTERS = previousRequiredAdapters;
+  }
 }
 
 describe("CLI", () => {
   it("runs Cursor browser login and enables sandbox in the dedicated profile", async () => {
     const { io } = testIo();
-    const commands: Array<{ args: readonly string[]; env: NodeJS.ProcessEnv }> = [];
+    const commands: Array<{
+      command: string;
+      args: readonly string[];
+      env: NodeJS.ProcessEnv;
+      io: "inherit" | "capture";
+      maxOutputBytes?: number;
+    }> = [];
     const dedicatedCursorEnvironment = {
       HOME: userInfo().homedir,
       USER: userInfo().username,
@@ -129,17 +157,49 @@ describe("CLI", () => {
       }),
       fetch: globalThis.fetch,
       async openUrl() {},
-      async runCommand({ args, env }: { args: readonly string[]; env: NodeJS.ProcessEnv }) {
-        commands.push({ args, env });
+      async runCommand(request: {
+        command: string;
+        args: readonly string[];
+        env: NodeJS.ProcessEnv;
+        io: "inherit" | "capture";
+        maxOutputBytes?: number;
+      }) {
+        commands.push(request);
       },
     });
 
     expect(result).toBe(0);
     expect(commands).toEqual([
-      { args: ["login"], env: dedicatedCursorEnvironment },
-      { args: ["sandbox", "enable"], env: dedicatedCursorEnvironment },
-      { args: ["status"], env: dedicatedCursorEnvironment },
+      { command: "cursor-agent", args: ["login"], env: dedicatedCursorEnvironment, io: "inherit" },
+      { command: "cursor-agent", args: ["sandbox", "enable"], env: dedicatedCursorEnvironment, io: "capture", maxOutputBytes: 64 * 1024 },
+      { command: "cursor-agent", args: ["status"], env: dedicatedCursorEnvironment, io: "capture", maxOutputBytes: 64 * 1024 },
     ]);
+  });
+
+  it.each([0, 1, 2])("stops Cursor login after command %i fails", async (failureIndex) => {
+    const { io } = testIo();
+    const commands: string[][] = [];
+    await expect(runCliDirect(["login", "cursor"], io, {
+      runtime: () => ({
+        runtimeDirectory: "/private/agentos",
+        databasePath: "/private/agentos/agentos.sqlite",
+        secretPath: "/private/agentos/install-secret",
+        cursorConfigDirectory: "/private/agentos/providers/cursor/config",
+        cursorDataDirectory: "/private/agentos/providers/cursor/data",
+        secret: "unused",
+      }),
+      fetch: globalThis.fetch,
+      async openUrl() {},
+      async runCommand({ args }: { args: readonly string[] }) {
+        commands.push([...args]);
+        if (commands.length - 1 === failureIndex) throw new Error("staged Cursor failure");
+      },
+    })).rejects.toThrow("staged Cursor failure");
+    expect(commands).toEqual([
+      ["login"],
+      ["sandbox", "enable"],
+      ["status"],
+    ].slice(0, failureIndex + 1));
   });
 
   it.each([
@@ -147,10 +207,20 @@ describe("CLI", () => {
     ["login_required", false],
     ["unsupported", false],
     ["unavailable", false],
-  ] as const)("reports Cursor doctor status %s without credentials", (status, ok) => {
-    const body = runDoctorWithCursorStatus(status);
+  ] as const)("reports Cursor doctor status %s without credentials", async (status, ok) => {
+    const { body } = await runDoctorWithCursorStatus(status);
     expect(body.adapters.details.cursor).toMatchObject({ status, ok });
     expect(JSON.stringify(body)).not.toMatch(/api.?key|access.?token|refresh.?token/i);
+  });
+
+  it.each([
+    ["ready", 0, []],
+    ["login_required", 1, ["cursor"]],
+    ["unavailable", 1, ["cursor"]],
+  ] as const)("binds required Cursor status %s to doctor exit and missing adapters", async (status, expectedCode, missing) => {
+    const { code, body } = await runDoctorWithCursorStatus(status, "cursor");
+    expect(code).toBe(expectedCode);
+    expect(body.adapters).toMatchObject({ required: ["cursor"], missing });
   });
 
   it("opens a one-time pairing URL without putting the install secret in the URL", async () => {

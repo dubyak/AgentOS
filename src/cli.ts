@@ -28,8 +28,8 @@ import {
 } from "./runner/codex-adapter.js";
 import { runCapabilityProbe } from "./runner/process.js";
 import { defaultAdapterRegistry } from "./runner/adapter-registry.js";
-import { defaultProfileRegistry } from "./runner/profile-registry.js";
-import { cursorEnvironment } from "./runner/cursor-adapter.js";
+import { defaultProfileRegistry, type ProfileAvailability } from "./runner/profile-registry.js";
+import { CursorAdapter, cursorEnvironment } from "./runner/cursor-adapter.js";
 
 export interface CliIo {
   stdout: Pick<NodeJS.WriteStream, "write">;
@@ -42,13 +42,16 @@ export interface CliDependencies {
   openUrl(url: string): Promise<void>;
   runtime(): RuntimeConfig;
   runCommand?(request: CliCommandRequest): Promise<void>;
+  doctorPaths?(): Omit<RuntimeConfig, "secret">;
+  portCheck?(host: string, port: number, secret: string | undefined): Promise<DoctorCheck>;
 }
 
 export interface CliCommandRequest {
   command: string;
   args: readonly string[];
   env: NodeJS.ProcessEnv;
-  interactive: boolean;
+  io: "inherit" | "capture";
+  maxOutputBytes?: number;
 }
 
 export function platformOpenCommand(
@@ -77,7 +80,7 @@ const defaultCliDependencies: CliDependencies = {
 };
 
 async function launchCliCommand(request: CliCommandRequest): Promise<void> {
-  if (request.interactive) {
+  if (request.io === "inherit") {
     const environment: NodeJS.ProcessEnv = {};
     for (const name of ["PATH", "TERM", "COLORTERM", "LANG", "LC_ALL", "NO_COLOR", "SHELL", "TMP", "TMPDIR", "TEMP"]) {
       const value = process.env[name];
@@ -101,7 +104,7 @@ async function launchCliCommand(request: CliCommandRequest): Promise<void> {
     command: request.command,
     args: request.args,
     timeoutMs: 5_000,
-    maxOutputBytes: 64 * 1024,
+    maxOutputBytes: request.maxOutputBytes ?? 64 * 1024,
     env: request.env,
   });
   if (result.status !== "completed") throw new Error(`${request.command} ${request.args.join(" ")} failed`);
@@ -314,8 +317,8 @@ function requiredAdapters(): string[] {
   return [...new Set(names.length > 0 ? names : ["codex"])].sort();
 }
 
-async function doctor(io: CliIo): Promise<number> {
-  const paths = runtimePaths();
+async function doctor(io: CliIo, dependencies: CliDependencies): Promise<number> {
+  const paths = dependencies.doctorPaths?.() ?? runtimePaths();
   const database = databaseCheck(paths.databasePath);
   const secret = secretCheck(paths.secretPath);
   let installSecret: string | undefined;
@@ -324,15 +327,24 @@ async function doctor(io: CliIo): Promise<number> {
       installSecret = readFileSync(paths.secretPath, "utf8");
     } catch {}
   }
-  const port = await portCheck(DEFAULT_HOST, DEFAULT_PORT, installSecret);
+  const port = await (dependencies.portCheck ?? portCheck)(DEFAULT_HOST, DEFAULT_PORT, installSecret);
   const cursorProfileReadyForProbe = existsSync(paths.cursorConfigDirectory) && existsSync(paths.cursorDataDirectory);
-  const [codexStatus, claudeStatus, profileAvailability] = await Promise.all([
+  const cursorProfile = defaultProfileRegistry.profiles.find((profile) => profile.id === "cursor_local");
+  const [codexStatus, claudeStatus, nonCursorProfileAvailability, cursorAvailability] = await Promise.all([
     adapterStatus("codex"),
     adapterStatus("claude"),
-    defaultAdapterRegistry.availabilitySnapshot(defaultProfileRegistry.profiles.filter((profile) => (
-      profile.id !== "cursor_local" || cursorProfileReadyForProbe
-    ))),
+    defaultAdapterRegistry.availabilitySnapshot(defaultProfileRegistry.profiles.filter((profile) => profile.id !== "cursor_local")),
+    cursorProfileReadyForProbe && cursorProfile !== undefined
+      ? new CursorAdapter({
+          configDirectory: paths.cursorConfigDirectory,
+          dataDirectory: paths.cursorDataDirectory,
+        }).availability(cursorProfile)
+      : Promise.resolve({ status: "unavailable" as const, reason: "Cursor CLI is unavailable" }),
   ]);
+  const profileAvailability: Record<string, ProfileAvailability> = {
+    ...nonCursorProfileAvailability,
+    cursor_local: cursorAvailability,
+  };
   const cursorStatus = cursorDoctorStatus(profileAvailability.cursor_local);
   const availableAdapters: Record<string, boolean> = {
     fake: true,
@@ -429,9 +441,9 @@ async function loginCursor(dependencies: CliDependencies): Promise<void> {
   const runtime = dependencies.runtime();
   const environment = cursorEnvironment(runtime.cursorConfigDirectory, runtime.cursorDataDirectory);
   const runCommand = dependencies.runCommand ?? launchCliCommand;
-  await runCommand({ command: "cursor-agent", args: ["login"], env: environment, interactive: true });
-  await runCommand({ command: "cursor-agent", args: ["sandbox", "enable"], env: environment, interactive: false });
-  await runCommand({ command: "cursor-agent", args: ["status"], env: environment, interactive: false });
+  await runCommand({ command: "cursor-agent", args: ["login"], env: environment, io: "inherit" });
+  await runCommand({ command: "cursor-agent", args: ["sandbox", "enable"], env: environment, io: "capture", maxOutputBytes: 64 * 1024 });
+  await runCommand({ command: "cursor-agent", args: ["status"], env: environment, io: "capture", maxOutputBytes: 64 * 1024 });
 }
 
 export async function runCli(
@@ -529,7 +541,7 @@ export async function runCli(
       return 0;
     }
     case "doctor":
-      return doctor(io);
+      return doctor(io, dependencies);
     default:
       io.stderr.write(
         "Usage: agentos <start|open|login|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
