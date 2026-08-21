@@ -5,6 +5,8 @@ import {
 } from "./adapter.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
+import { runtimePaths } from "../config.js";
+import { CursorAdapter } from "./cursor-adapter.js";
 import { isShippedCursorFixtureAdapter } from "./cursor-fixture-adapter.js";
 import { AGENT_PROFILES, type AgentProfile } from "./profile.js";
 import {
@@ -65,4 +67,8 @@ export class AdapterRegistry {
 export const defaultAdapterRegistry = new AdapterRegistry([
   new CodexAdapter(),
   new ClaudeAdapter(),
+  new CursorAdapter({
+    configDirectory: runtimePaths().cursorConfigDirectory,
+    dataDirectory: runtimePaths().cursorDataDirectory,
+  }),
 ]);

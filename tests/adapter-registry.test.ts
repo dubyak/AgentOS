@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { join } from "node:path";
 
 import type { AgentAdapter, AgentRequest, RemoteAgentAdapter } from "../src/runner/adapter.js";
 import {
@@ -6,6 +7,7 @@ import {
   defaultAdapterRegistry,
 } from "../src/runner/adapter-registry.js";
 import { CursorFixtureAdapter } from "../src/runner/cursor-fixture-adapter.js";
+import { CursorAdapter } from "../src/runner/cursor-adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { OpenRouterFixtureAdapter } from "../src/runner/openrouter-fixture-adapter.js";
 import { AGENT_PROFILES, type AgentProfile } from "../src/runner/profile.js";
@@ -66,6 +68,18 @@ describe("AdapterRegistry", () => {
 
     expect(registry.resolveRemote(profile("cursor_cloud_fixture"))).toBe(adapter);
     expect(() => registry.resolveRemote(profile("cursor_fixture"))).toThrow(/remote profile/i);
+  });
+
+  it("keeps cursor_cloud_fixture remote resolution bound to the shipped fixture", () => {
+    const localCursor = new CursorAdapter({
+      configDirectory: join(process.cwd(), "cursor-config"),
+      dataDirectory: join(process.cwd(), "cursor-data"),
+    });
+    const fixtureAdapter = new CursorFixtureAdapter([]);
+    const registry = new AdapterRegistry([localCursor, fixtureAdapter]);
+
+    expect(registry.resolve(profile("cursor_local"))).toBe(localCursor);
+    expect(registry.resolveRemote(profile("cursor_cloud_fixture"))).toBe(fixtureAdapter);
   });
 
   it("rejects a remote-shaped adapter that is not the shipped cursor fixture", () => {

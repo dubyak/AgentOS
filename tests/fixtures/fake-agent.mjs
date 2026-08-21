@@ -39,6 +39,8 @@ if (mode === "success") {
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
     ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    CURSOR_CONFIG_DIR: process.env.CURSOR_CONFIG_DIR,
+    CURSOR_DATA_DIR: process.env.CURSOR_DATA_DIR,
     AGENTOS_TEST_SECRET: process.env.AGENTOS_TEST_SECRET,
   }));
 } else if (mode === "wait") {
@@ -395,5 +397,92 @@ if (mode === "success") {
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     }});
     process.stdout.write(JSON.stringify({ type: "result", result: completedEnvelope(text) }) + "\n");
+  }
+} else if ([
+  "cursor-success",
+  "cursor-needs-input",
+  "cursor-malformed-stream",
+  "cursor-no-final",
+  "cursor-invalid-envelope",
+  "cursor-provider-failure",
+  "cursor-subscription-quota",
+  "cursor-subscription-auth-expired",
+  "cursor-timeout",
+  "cursor-secret-stderr",
+  "cursor-status-missing",
+  "cursor-missing-flags",
+  "cursor-sandbox-unavailable",
+  "cursor-enable-unavailable",
+].includes(mode)) {
+  const invocationFile = process.argv[3]?.endsWith(".json") ? process.argv[3] : undefined;
+  const commandArgs = process.argv.slice(invocationFile === undefined ? 3 : 4);
+  if (commandArgs.includes("--version")) {
+    process.stdout.write("Cursor Agent 1.0.0\n");
+  } else if (commandArgs.includes("--help")) {
+    if (commandArgs.includes("sandbox") && mode === "cursor-sandbox-unavailable") {
+      process.stderr.write("sandbox unavailable\n");
+      process.exitCode = 1;
+    } else if (commandArgs.includes("sandbox")) {
+      process.stdout.write("sandbox run\n");
+    } else if (mode === "cursor-missing-flags") {
+      process.stdout.write("--print --output-format\n");
+    } else {
+      process.stdout.write("--print --output-format --force\n");
+    }
+  } else if (commandArgs.includes("status")) {
+    process.stdout.write(JSON.stringify({ loggedIn: mode !== "cursor-status-missing" }) + "\n");
+    if (mode === "cursor-status-missing") process.exitCode = 1;
+  } else if (commandArgs.includes("sandbox") && commandArgs.includes("enable")) {
+    if (mode === "cursor-enable-unavailable") {
+      process.stderr.write("sandbox enable failed\n");
+      process.exitCode = 1;
+    }
+  } else {
+    await readStdin();
+    if (invocationFile !== undefined) {
+      writeFileSync(invocationFile, JSON.stringify({
+        args: commandArgs,
+        env: {
+          CURSOR_CONFIG_DIR: process.env.CURSOR_CONFIG_DIR,
+          CURSOR_DATA_DIR: process.env.CURSOR_DATA_DIR,
+          CURSOR_API_KEY: process.env.CURSOR_API_KEY,
+        },
+      }));
+    }
+    if (mode === "cursor-provider-failure") {
+      process.stderr.write("Cursor provider failed\n");
+      process.exitCode = 7;
+    } else if (mode === "cursor-subscription-quota") {
+      process.stderr.write("Usage limit exhausted for this subscription\n");
+      process.exitCode = 1;
+    } else if (mode === "cursor-subscription-auth-expired") {
+      process.stderr.write("subscription session expired\n");
+      process.exitCode = 1;
+    } else if (mode === "cursor-timeout") {
+      setInterval(() => {}, 1_000);
+    } else if (mode === "cursor-no-final") {
+      process.stdout.write(JSON.stringify({ type: "assistant", text: "no final result" }) + "\n");
+    } else if (mode === "cursor-invalid-envelope") {
+      process.stdout.write(JSON.stringify({ type: "result", subtype: "success", result: "not an AgentOS envelope" }) + "\n");
+    } else if (mode === "cursor-needs-input") {
+      process.stdout.write(JSON.stringify({
+        type: "result",
+        subtype: "success",
+        result: JSON.stringify({
+          status: "needs_input",
+          questions: [{ id: "scope", prompt: "Which workspace?" }],
+          reason: "Workspace is required.",
+          suggested_assumptions: ["Use the current workspace"],
+        }),
+      }) + "\n");
+    } else if (mode === "cursor-malformed-stream") {
+      process.stdout.write("not-json\n");
+      process.stdout.write(JSON.stringify({ type: "result", subtype: "success", result: completedEnvelope("cursor complete") }) + "\n");
+    } else if (mode === "cursor-secret-stderr") {
+      process.stderr.write("Authorization: Bearer cursor-stderr-secret\n");
+      process.exitCode = 7;
+    } else {
+      process.stdout.write(JSON.stringify({ type: "result", subtype: "success", result: completedEnvelope("cursor complete") }) + "\n");
+    }
   }
 }

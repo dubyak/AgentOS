@@ -358,6 +358,29 @@ describe("runProcess", () => {
     expect(JSON.parse(result.output)).toEqual({ args: ["visible"], input: "private prompt" });
   });
 
+  it("passes dedicated Cursor roots while still filtering unrelated environment values", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-cursor-environment-"));
+    const outputPath = join(directory, "environment.json");
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+
+    await runProcess({
+      command: process.execPath,
+      args: [fixture, "write-environment", outputPath],
+      stdin: "",
+      signal: new AbortController().signal,
+      env: {
+        CURSOR_CONFIG_DIR: "/private/cursor-config",
+        CURSOR_DATA_DIR: "/private/cursor-data",
+        CURSOR_API_KEY: "must-not-pass",
+      },
+    });
+
+    expect(JSON.parse(readFileSync(outputPath, "utf8"))).toEqual({
+      CURSOR_CONFIG_DIR: "/private/cursor-config",
+      CURSOR_DATA_DIR: "/private/cursor-data",
+    });
+  });
+
   it("inherits no ambient home, config, SSH agent, or adapter credentials", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-process-environment-"));
     const outputPath = join(directory, "environment.json");
