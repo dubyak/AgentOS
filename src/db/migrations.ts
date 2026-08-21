@@ -720,6 +720,30 @@ const MIGRATIONS: readonly Migration[] = [
       `);
     },
   },
+  {
+    version: 16,
+    sql: `
+      CREATE TABLE repository_catalog (
+        id TEXT PRIMARY KEY,
+        canonical_path TEXT NOT NULL UNIQUE,
+        repository_identity TEXT NOT NULL,
+        allowed_base_branches_json TEXT NOT NULL CHECK (json_valid(allowed_base_branches_json)),
+        target_branch TEXT NOT NULL,
+        test_commands_json TEXT NOT NULL CHECK (json_valid(test_commands_json)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TRIGGER repository_catalog_identity_immutable
+      BEFORE UPDATE OF id, canonical_path, repository_identity ON repository_catalog
+      WHEN NEW.id IS NOT OLD.id
+        OR NEW.canonical_path IS NOT OLD.canonical_path
+        OR NEW.repository_identity IS NOT OLD.repository_identity
+      BEGIN
+        SELECT RAISE(ABORT, 'repository catalog identity is immutable');
+      END;
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

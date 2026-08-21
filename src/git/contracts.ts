@@ -1,0 +1,32 @@
+import { z } from "zod";
+
+const repositoryIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/);
+const branchSchema = z.string().min(1).max(200).regex(
+  /^[A-Za-z0-9][A-Za-z0-9._/-]*$/,
+  "Unsafe branch name",
+);
+const testCommandSchema = z.array(z.string().min(1).max(1_000)).min(1).max(100).superRefine(
+  (command, context) => {
+    if (command[0] !== undefined && !/^[A-Za-z0-9_./+-]+$/.test(command[0])) {
+      context.addIssue({ code: "custom", message: "Test command executable contains unsafe characters", path: [0] });
+    }
+  },
+);
+
+export const registerRepositoryInputSchema = z.strictObject({
+  id: repositoryIdSchema,
+  canonicalPath: z.string().min(1),
+  allowedBaseBranches: z.array(branchSchema).min(1).max(20),
+  targetBranch: branchSchema,
+  testCommands: z.array(testCommandSchema).max(20),
+});
+
+export const repositoryCatalogEntrySchema = z.strictObject({
+  ...registerRepositoryInputSchema.shape,
+  repositoryIdentity: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+
+export type RegisterRepositoryInput = z.infer<typeof registerRepositoryInputSchema>;
+export type RepositoryCatalogEntry = z.infer<typeof repositoryCatalogEntrySchema>;

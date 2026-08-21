@@ -64,6 +64,10 @@ import {
 import { type WorkflowPack, workflowPack, workflowPackForDefinition } from "../workflows/pack.js";
 import { classifyWorkflowPackPayload } from "../workflows/pack-context.js";
 import {
+  repositoryCatalogEntrySchema,
+  type RepositoryCatalogEntry,
+} from "../git/contracts.js";
+import {
   parseWorkflowPackResultArtifact,
   type WorkflowPackResultArtifact,
 } from "../workflows/pack-result.js";
@@ -808,6 +812,19 @@ function parseJson(text: string): JsonValue {
   return z.json().parse(JSON.parse(text));
 }
 
+function mapRepositoryCatalogEntry(row: Row): RepositoryCatalogEntry {
+  return repositoryCatalogEntrySchema.parse({
+    id: value(row, "id"),
+    canonicalPath: value(row, "canonical_path"),
+    repositoryIdentity: value(row, "repository_identity"),
+    allowedBaseBranches: JSON.parse(value(row, "allowed_base_branches_json")),
+    targetBranch: value(row, "target_branch"),
+    testCommands: JSON.parse(value(row, "test_commands_json")),
+    createdAt: value(row, "created_at"),
+    updatedAt: value(row, "updated_at"),
+  });
+}
+
 function parseExecutionBinding(row: Row): { binding: ExecutionBinding; bindingHash: string } {
   const bindingJson = value(row, "binding_json");
   const bindingHash = value(row, "binding_hash");
@@ -1184,6 +1201,37 @@ export class AgentRepository {
       ]),
     ];
     this.backfillLegacyBindings();
+  }
+
+  registerRepository(value: RepositoryCatalogEntry): RepositoryCatalogEntry {
+    const entry = repositoryCatalogEntrySchema.parse(value);
+    this.database.prepare(`
+      INSERT INTO repository_catalog (
+        id, canonical_path, repository_identity, allowed_base_branches_json,
+        target_branch, test_commands_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      entry.id,
+      entry.canonicalPath,
+      entry.repositoryIdentity,
+      JSON.stringify(entry.allowedBaseBranches),
+      entry.targetBranch,
+      JSON.stringify(entry.testCommands),
+      entry.createdAt,
+      entry.updatedAt,
+    );
+    return this.getRegisteredRepository(entry.id)!;
+  }
+
+  getRegisteredRepository(id: string): RepositoryCatalogEntry | undefined {
+    const row = this.database.prepare("SELECT * FROM repository_catalog WHERE id = ?").get(id);
+    return row ? mapRepositoryCatalogEntry(row) : undefined;
+  }
+
+  listRegisteredRepositories(): RepositoryCatalogEntry[] {
+    return this.database.prepare("SELECT * FROM repository_catalog ORDER BY created_at, id")
+      .all()
+      .map(mapRepositoryCatalogEntry);
   }
 
   ingest(input: unknown): WorkItem {

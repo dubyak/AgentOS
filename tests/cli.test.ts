@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -408,6 +408,52 @@ describe("CLI", () => {
     expect(duplicate.status, duplicate.stderr).toBe(0);
     expect(first.stdout.trim()).toMatch(/^[0-9a-f-]{36}$/);
     expect(duplicate.stdout.trim()).toBe(first.stdout.trim());
+  });
+
+  it("registers and lists a local repository from strict stdin JSON without remote output", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-repository-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const repositoryPath = join(parent, "repository");
+    mkdirSync(repositoryPath);
+    spawnSync("git", ["init", "-b", "main"], { cwd: repositoryPath });
+    spawnSync("git", ["-c", "user.name=AgentOS Test", "-c", "user.email=agentos@example.test", "commit", "--allow-empty", "-m", "initial"], { cwd: repositoryPath });
+    spawnSync("git", ["remote", "add", "origin", "https://github.com/example/private.git"], { cwd: repositoryPath });
+    const input = JSON.stringify({
+      id: "cli-repository",
+      canonicalPath: repositoryPath,
+      allowedBaseBranches: ["main"],
+      targetBranch: "main",
+      testCommands: [["npm", "run", "build"]],
+    });
+
+    const registered = runCli(dataDirectory, ["repository", "register", "--json", "-"], input);
+    const listed = runCli(dataDirectory, ["repository", "list"]);
+
+    expect(registered.status, registered.stderr).toBe(0);
+    expect(listed.status, listed.stderr).toBe(0);
+    expect(JSON.parse(registered.stdout)).toMatchObject({ id: "cli-repository", canonicalPath: realpathSync(repositoryPath) });
+    expect(JSON.parse(listed.stdout)).toEqual([expect.objectContaining({ id: "cli-repository" })]);
+    expect(`${registered.stdout}${listed.stdout}`).not.toContain("github.com");
+  });
+
+  it("rejects non-strict repository registration JSON", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-repository-strict-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const result = runCli(
+      join(parent, "runtime"),
+      ["repository", "register", "--json", "-"],
+      JSON.stringify({
+        id: "invalid",
+        canonicalPath: parent,
+        allowedBaseBranches: ["main"],
+        targetBranch: "main",
+        testCommands: [],
+        unexpected: true,
+      }),
+    );
+
+    expect(result.status).toBe(1);
   });
 
   it("redacts the installation secret when CLI ingestion crosses the persistence boundary", () => {

@@ -30,6 +30,7 @@ import { runCapabilityProbe } from "./runner/process.js";
 import { defaultAdapterRegistry } from "./runner/adapter-registry.js";
 import { defaultProfileRegistry, type ProfileAvailability } from "./runner/profile-registry.js";
 import { CursorAdapter, cursorEnvironment } from "./runner/cursor-adapter.js";
+import { RepositoryInspector } from "./git/repository-inspector.js";
 
 export interface CliIo {
   stdout: Pick<NodeJS.WriteStream, "write">;
@@ -487,6 +488,22 @@ export async function runCli(
       io.stdout.write(`${item.id}\n`);
       return 0;
     }
+    case "repository": {
+      const [subcommand, ...repositoryArgs] = args;
+      if (subcommand === "register") {
+        if (repositoryArgs[0] !== "--json" || repositoryArgs[1] !== "-" || repositoryArgs.length !== 2) {
+          throw new Error("Usage: agentos repository register --json -");
+        }
+        const entry = await new RepositoryInspector().inspectRegistration(JSON.parse(await io.readStdin()) as unknown);
+        writeJson(io, withRepository((repository) => repository.registerRepository(entry)));
+        return 0;
+      }
+      if (subcommand === "list" && repositoryArgs.length === 0) {
+        writeJson(io, withRepository((repository) => repository.listRegisteredRepositories()));
+        return 0;
+      }
+      throw new Error("Usage: agentos repository <register --json -|list>");
+    }
     case "list":
       writeJson(io, withRepository((repository) => repository.listWorkItems()));
       return 0;
@@ -544,7 +561,7 @@ export async function runCli(
       return doctor(io, dependencies);
     default:
       io.stderr.write(
-        "Usage: agentos <start|open|login|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
+        "Usage: agentos <start|open|login|repository|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
       );
       return 1;
   }

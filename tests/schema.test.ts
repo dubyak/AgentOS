@@ -131,3 +131,34 @@ describe("remote persistence schema", () => {
     }
   });
 });
+
+describe("repository catalog schema", () => {
+  it("creates local-only repository storage with valid JSON guards and immutable identity", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-repository-catalog-schema-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    try {
+      const columns = database.prepare("PRAGMA table_info(repository_catalog)").all().map((row) => row.name);
+      expect(columns).toEqual([
+        "id",
+        "canonical_path",
+        "repository_identity",
+        "allowed_base_branches_json",
+        "target_branch",
+        "test_commands_json",
+        "created_at",
+        "updated_at",
+      ]);
+      const sql = String(database.prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'repository_catalog'",
+      ).get()?.sql);
+      expect(sql).toContain("UNIQUE");
+      expect(sql).toContain("json_valid(allowed_base_branches_json)");
+      expect(sql).toContain("json_valid(test_commands_json)");
+      expect(sql).not.toContain("remote");
+      expect(database.prepare("SELECT version FROM schema_migrations WHERE version = 16").get()).toEqual({ version: 16 });
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
