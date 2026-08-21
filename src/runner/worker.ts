@@ -1519,7 +1519,6 @@ export class Worker {
     let researchExecutionInvocationId: string | undefined;
     let workflowPackExecutionInvocationId: string | undefined;
     let codingWorkspace: CodingWorkspaceRecord | undefined;
-    const exhaustedProviderFamilies = new Set<string>();
     const activeWorkflowPack = claim.run.workflowId === claim.workItem.workflow
       ? workflowPackForDefinition(claim.run.workflowId, claim.run.workflowVersion)
       : undefined;
@@ -2051,15 +2050,25 @@ export class Worker {
               if (settledInvocation.result === undefined) {
                 throw new Error("Settled agent invocation has no result checkpoint");
               }
+              const usageExhaustedInvocations = this.repository
+                .listAgentInvocations(claim.workItem.id, claim.run.id)
+                .filter((candidate) => candidate.role === "executor"
+                  && candidate.result !== undefined
+                  && usageLimitExhausted(candidate.result));
               if (
                 claim.workItem.requested_engine === undefined
                 && invocation.role === "executor"
-                && codingWorkspace === undefined
+                && claim.workItem.workflow !== "coding"
+                && claim.run.workflowId !== "coding"
+                && activeWorkflowPack?.workflowId !== "coding"
+                && usageExhaustedInvocations.length === 1
                 && usageLimitExhausted(settledInvocation.result)
               ) {
-                exhaustedProviderFamilies.add(profile.profile.providerFamily);
                 const availability = await this.adapterRegistry.availabilitySnapshot(this.profiles);
                 const requiredCapabilities = activeWorkflowPack?.executorCapabilities ?? ["execution"];
+                const exhaustedProviderFamilies = new Set(
+                  usageExhaustedInvocations.map(({ providerFamily }) => providerFamily),
+                );
                 let fallback: ResolvedAgentProfile;
                 try {
                   fallback = this.profileRegistry.resolve({

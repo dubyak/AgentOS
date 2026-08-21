@@ -2281,6 +2281,176 @@ describe("provider-neutral orchestration acceptance", () => {
     }
   });
 
+  it("does not fall back for unpinned Coding from a non-Cursor provider", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-coding-no-fallback-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    try {
+      const profiles = new ProfileRegistry([
+        parseAgentProfile({
+          id: "codex_coding", version: "1.0.0", adapter: "codex_cli",
+          providerFamily: "openai", authMode: "fixture", executionLocation: "local",
+          capabilities: ["coding"], classifications: ["internal"], fixtureOnly: false,
+        }),
+        parseAgentProfile({
+          id: "claude_coding", version: "1.0.0", adapter: "claude_code_cli",
+          providerFamily: "anthropic", authMode: "fixture", executionLocation: "local",
+          capabilities: ["coding"], classifications: ["internal"], fixtureOnly: false,
+        }),
+      ]);
+      const codex = new ScriptedProviderAdapter("codex_cli", "codex", [{
+        status: "unsupported", output: "", error: "Codex usage limit exhausted", transient: false,
+      }]);
+      const claude = new ScriptedProviderAdapter("claude_code_cli", "claude", [completed("Must not run")]);
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "coding-usage-no-fallback",
+        title: "Do not fall back Coding",
+        workflow: "coding",
+        mode: "direct",
+        classification: "internal",
+        payload: {
+          instructions: "Keep coding bound to one provider.",
+          repository_id: "unused-repository",
+          base_ref: "main",
+          repository: "unused/repository",
+          relevant_specs: [],
+        },
+      });
+      repository.transition(item.id, "ready");
+
+      expect(await new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([codex, claude]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      }).tick()).toBe(true);
+
+      expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
+      expect(repository.listAgentInvocations(item.id).map(({ profileId }) => profileId))
+        .toEqual(["codex_coding"]);
+      expect(claude.starts).toEqual([]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not fall back when Cursor is explicitly pinned", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-pinned-cursor-no-fallback-"));
+    const database = openDatabase(join(runtimeDirectory, "agentos.sqlite"));
+    try {
+      const profiles = new ProfileRegistry([
+        parseAgentProfile({
+          id: "cursor_local", version: "1.0.0", adapter: "cursor_agent_cli",
+          providerFamily: "cursor", authMode: "subscription", executionLocation: "local",
+          capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+        }),
+        parseAgentProfile({
+          id: "fallback_executor", version: "1.0.0", adapter: "codex_cli",
+          providerFamily: "fallback", authMode: "fixture", executionLocation: "local",
+          capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+        }),
+      ]);
+      const cursor = new ScriptedProviderAdapter("cursor_agent_cli", "cursor", [{
+        status: "unsupported", output: "", error: "Cursor usage limit exhausted", transient: false,
+      }]);
+      const fallback = new ScriptedProviderAdapter("codex_cli", "codex", [completed("Must not run")]);
+      const repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "pinned-cursor-usage-no-fallback",
+        title: "Keep pinned Cursor",
+        workflow: "general",
+        mode: "direct",
+        requested_engine: "cursor",
+        classification: "internal",
+        payload: { prompt: "Remain pinned if usage is exhausted." },
+      });
+      repository.transition(item.id, "ready");
+
+      expect(await new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([cursor, fallback]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      }).tick()).toBe(true);
+
+      expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
+      expect(repository.listAgentInvocations(item.id).map(({ profileId }) => profileId))
+        .toEqual(["cursor_local"]);
+      expect(fallback.starts).toEqual([]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("allows only one usage-exhaustion fallback across restart", async () => {
+    const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-single-fallback-"));
+    const databasePath = join(runtimeDirectory, "agentos.sqlite");
+    let database = openDatabase(databasePath);
+    const profiles = new ProfileRegistry([
+      parseAgentProfile({
+        id: "cursor_local", version: "1.0.0", adapter: "cursor_agent_cli",
+        providerFamily: "cursor", authMode: "subscription", executionLocation: "local",
+        capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "fallback_one", version: "1.0.0", adapter: "codex_cli",
+        providerFamily: "fallback-one", authMode: "fixture", executionLocation: "local",
+        capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+      }),
+      parseAgentProfile({
+        id: "fallback_two", version: "1.0.0", adapter: "claude_code_cli",
+        providerFamily: "fallback-two", authMode: "fixture", executionLocation: "local",
+        capabilities: ["execution"], classifications: ["internal"], fixtureOnly: false,
+      }),
+    ]);
+    const cursor = new ScriptedProviderAdapter("cursor_agent_cli", "cursor", [{
+      status: "unsupported", output: "", error: "Cursor usage limit exhausted", transient: false,
+    }]);
+    const fallbackOne = new ScriptedProviderAdapter("codex_cli", "codex", [{
+      status: "unsupported", output: "", error: "Codex quota exhausted", transient: false,
+    }]);
+    const fallbackTwo = new ScriptedProviderAdapter("claude_code_cli", "claude", [completed("Must not run")]);
+    try {
+      let repository = new AgentRepository(database, { profileRegistry: profiles });
+      const item = repository.ingest({
+        source: "acceptance",
+        source_event_id: "single-usage-fallback",
+        title: "Stop after one fallback",
+        workflow: "general",
+        mode: "direct",
+        classification: "internal",
+        payload: { prompt: "Try at most one other provider family." },
+      });
+      repository.transition(item.id, "ready");
+      const worker = () => new Worker(repository, {
+        adapterRegistry: new AdapterRegistry([cursor, fallbackOne, fallbackTwo]),
+        profileRegistry: profiles,
+        profiles: profiles.profiles,
+        runtimeDirectory,
+      });
+
+      expect(await worker().tick()).toBe(true);
+      expect(repository.getWorkItem(item.id)?.state).toBe("blocked");
+      expect(repository.listAgentInvocations(item.id).map(({ profileId }) => profileId))
+        .toEqual(["cursor_local", "fallback_one"]);
+      database.close();
+      database = openDatabase(databasePath);
+      repository = new AgentRepository(database, { profileRegistry: profiles });
+
+      expect(await worker().tick()).toBe(false);
+      expect(repository.listAgentInvocations(item.id).map(({ profileId }) => profileId))
+        .toEqual(["cursor_local", "fallback_one"]);
+      expect(fallbackTwo.starts).toEqual([]);
+    } finally {
+      database.close();
+      rmSync(runtimeDirectory, { recursive: true, force: true });
+    }
+  });
+
   it("restarts a Cursor clarification without repeating the completed checkpoint", async () => {
     const runtimeDirectory = mkdtempSync(join(tmpdir(), "agentos-cursor-clarification-"));
     const databasePath = join(runtimeDirectory, "agentos.sqlite");
