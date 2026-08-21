@@ -25,6 +25,8 @@ import {
 import { ArticleWorkflowBlockedError } from "../article/context-pack.js";
 import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redaction.js";
 import { decideSideEffect } from "../core/side-effect-policy.js";
+import { CodingWorktree } from "../git/coding-worktree.js";
+import type { CodingWorkspaceRecord, GitApplyPayload } from "../git/contracts.js";
 import {
   AgentRepository,
   RunAttemptNotActiveError,
@@ -107,6 +109,7 @@ export interface WorkerOptions {
   runtimeDirectory?: string;
   article?: { vaultRoot?: string; articleContextMaxBytes?: number };
   recoverProcess?: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
+  codingWorktree?: CodingWorktree;
   onError?: (message: string) => void;
 }
 
@@ -553,6 +556,7 @@ export class Worker {
   private readonly maxOutputBytes: number;
   private readonly runtimeDirectory: string;
   private readonly articleWorkflow: ArticleWorkflow;
+  private readonly codingWorktree: CodingWorktree | undefined;
   private readonly recoverProcess: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   private readonly onError: ((message: string) => void) | undefined;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -583,6 +587,7 @@ export class Worker {
       contextMaxBytes: articlePaths.articleContextMaxBytes,
       sanitizeForPersistence: (value) => this.repository.sanitizeForPersistence(value),
     });
+    this.codingWorktree = options.codingWorktree;
     this.recoverProcess = options.recoverProcess ?? terminateOwnedProcessGroup;
     this.onError = options.onError;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1) {
@@ -1413,6 +1418,7 @@ export class Worker {
     let recoveredInvocation = options.recoveredInvocation;
     let researchExecutionInvocationId: string | undefined;
     let workflowPackExecutionInvocationId: string | undefined;
+    let codingWorkspace: CodingWorkspaceRecord | undefined;
     const activeWorkflowPack = claim.run.workflowId === claim.workItem.workflow
       ? workflowPackForDefinition(claim.run.workflowId, claim.run.workflowVersion)
       : undefined;
@@ -1590,9 +1596,38 @@ export class Worker {
               if (profile === undefined || invocation === undefined) {
                 throw new Error("Recorded agent invocation is required before adapter launch");
               }
+              const isCodingExecution = activeWorkflowPack?.workflowId === "coding"
+                && invocation.stageKey === "execute";
+              const usesCodingCursorLane = profile.profile.id === "cursor_local"
+                && isCodingExecution
+                && activeWorkflowPack.definitionVersion === "4.0.0";
+              const prepareCodingWorkspace = async (): Promise<CodingWorkspaceRecord> => {
+                if (this.codingWorktree === undefined) throw new Error("Coding worktree service is unavailable");
+                const payload = jsonRecord(claim.workItem.payload);
+                const repositoryId = payload?.repository_id;
+                const baseRef = payload?.base_ref;
+                if (typeof repositoryId !== "string" || typeof baseRef !== "string") {
+                  throw new Error("Coding execution coordinates are invalid");
+                }
+                const registered = this.repository.getRegisteredRepository(repositoryId);
+                if (registered === undefined) throw new Error(`Registered repository not found: ${repositoryId}`);
+                return this.codingWorktree.prepare({
+                  workItemId: claim.workItem.id,
+                  runId: claim.run.id,
+                  repository: registered,
+                  baseRef,
+                  runDirectory,
+                });
+              };
               if (invocation.status === "finished") {
                 if (invocation.result === undefined) {
                   throw new Error("Recovered agent invocation has no result checkpoint");
+                }
+                if (usesCodingCursorLane && invocation.result.status === "completed") {
+                  if (this.repository.getCodingWorkspaceByRun(claim.run.id) === undefined) {
+                    throw new Error("Completed coding invocation has no durable workspace");
+                  }
+                  codingWorkspace = await prepareCodingWorkspace();
                 }
                 if (claim.workItem.workflow === "research" && invocation.stageKey === "execute") {
                   researchExecutionInvocationId = invocation.id;
@@ -1618,7 +1653,7 @@ export class Worker {
                 );
               }
               const usesGeneralCursorLane = profile.profile.id === "cursor_local"
-                && !(activeWorkflowPack?.workflowId === "coding" && invocation.stageKey === "execute");
+                && !isCodingExecution;
               let cursorInvocationPackage: PreparedInvocationPackage | undefined;
               if (usesGeneralCursorLane) {
                 const rolePrompt = invocation.role === "planner"
@@ -1659,9 +1694,23 @@ export class Worker {
                   },
                 });
               }
+              let codingPreparationError: unknown;
+              if (usesCodingCursorLane && !controller.signal.aborted) {
+                try {
+                  codingWorkspace = await prepareCodingWorkspace();
+                  if (codingWorkspace.status !== "prepared") {
+                    throw new Error("Unfinished coding invocation cannot use a finalized workspace");
+                  }
+                } catch (error) {
+                  codingPreparationError = error;
+                }
+              }
               const request: AgentRequest = {
                 prompt: cursorInvocationPackage?.manifest.prompt ?? prompt,
-                cwd: cursorInvocationPackage?.workspacePath ?? runDirectory,
+                cwd: usesCodingCursorLane
+                  ? codingWorkspace?.worktreePath ?? runDirectory
+                  : cursorInvocationPackage?.workspacePath ?? runDirectory,
+                ...(!usesCodingCursorLane || codingWorkspace === undefined ? {} : { allowWorkspaceWrites: true }),
                 homeDirectory,
                 onProcessStarted: (identity) => {
                   this.repository.recordProcessIdentity(
@@ -1684,6 +1733,8 @@ export class Worker {
               try {
                 if (controller.signal.aborted) {
                   invocationResult = { status: "cancelled", output: "" };
+                } else if (codingPreparationError !== undefined) {
+                  invocationResult = failedAgentResult(codingPreparationError, false);
                 } else {
                   const adapter = this.adapterRegistry.resolve(profile.profile);
                   if (profile.profile.executionLocation === "remote") {
@@ -2280,6 +2331,7 @@ export class Worker {
         }
       }
       let workflowPackResult: ReturnType<typeof writeWorkflowPackResult> | undefined;
+      let workflowPackOutput: string | undefined;
       if (
         activeWorkflowPack !== undefined
         && activeWorkflowPack.workflowId !== "article"
@@ -2301,6 +2353,7 @@ export class Worker {
             workflowPackExecutionInvocationId = invocation.id;
           }
           parseWorkflowPackResult(activeWorkflowPack, finalResult.output);
+          workflowPackOutput = finalResult.output;
           workflowPackResult = writeWorkflowPackResult(
             activeWorkflowPack,
             finalResult.output,
@@ -2308,6 +2361,23 @@ export class Worker {
             claim.run.id,
             workflowPackExecutionInvocationId,
           );
+        } catch (error) {
+          finalResult = failedAgentResult(error, false) as FinalAgentResult;
+          result = finalResult;
+        }
+      }
+      let codingEvidence: Awaited<ReturnType<CodingWorktree["finalize"]>> | undefined;
+      if (
+        workflowPackResult !== undefined
+        && activeWorkflowPack?.workflowId === "coding"
+        && activeWorkflowPack.definitionVersion === "4.0.0"
+        && codingWorkspace !== undefined
+      ) {
+        try {
+          codingEvidence = await this.codingWorktree!.finalize({
+            runId: claim.run.id,
+            signal: controller.signal,
+          });
         } catch (error) {
           finalResult = failedAgentResult(error, false) as FinalAgentResult;
           result = finalResult;
@@ -2324,7 +2394,7 @@ export class Worker {
           metadata: {
             bytes: workflowPackResult.bytes,
             sha256: workflowPackResult.sha256,
-            output_sha256: createHash("sha256").update(finalResult!.output).digest("hex"),
+            output_sha256: createHash("sha256").update(workflowPackOutput!).digest("hex"),
             run_id: workflowPackResult.runId,
             execution_invocation_id: workflowPackResult.invocationId,
             pack_contract_sha256: activeWorkflowPack!.contractHash,
@@ -2333,17 +2403,52 @@ export class Worker {
           },
         }];
       }
-      if (workflowPackResult !== undefined && input.review !== undefined) {
+      const workflowPackResultBinding = workflowPackResult === undefined ? undefined : {
+        invocation_id: workflowPackResult.invocationId,
+        output_sha256: createHash("sha256").update(workflowPackOutput!).digest("hex"),
+        pack_contract_sha256: activeWorkflowPack!.contractHash,
+        result_contract_version: activeWorkflowPack!.resultContractVersion,
+        result_contract_sha256: activeWorkflowPack!.resultContractFingerprint,
+      };
+      if (
+        codingEvidence !== undefined
+        && codingWorkspace !== undefined
+        && workflowPackResultBinding !== undefined
+      ) {
+        const payload: GitApplyPayload = {
+          repository_id: codingWorkspace.repositoryId,
+          repository_identity: codingWorkspace.repositoryIdentity,
+          base_ref: codingWorkspace.baseRef,
+          base_commit: codingWorkspace.baseCommit,
+          result_commit: codingEvidence.resultCommit,
+          target_branch: codingWorkspace.targetBranch,
+          worktree_path: codingWorkspace.worktreePath,
+          diff_sha256: codingEvidence.diffSha256,
+          test_evidence_sha256: codingEvidence.testEvidenceSha256,
+          invocation_id: workflowPackResultBinding.invocation_id,
+          pack_contract_sha256: activeWorkflowPack!.contractHash,
+          workflow_pack_result: workflowPackResultBinding,
+        };
+        input.artifacts = [...(input.artifacts ?? []), {
+          kind: "git.diff",
+          path: codingEvidence.diffPath,
+          metadata: { bytes: codingEvidence.diffBytes, sha256: codingEvidence.diffSha256 },
+        }, {
+          kind: "git.tests",
+          path: codingEvidence.testEvidencePath,
+          metadata: { bytes: codingEvidence.testEvidenceBytes, sha256: codingEvidence.testEvidenceSha256 },
+        }];
+        input.state = claim.run.yolo ? "completed" : "needs_review";
+        input.review = {
+          action: "git.apply",
+          payload,
+          payloadHash: this.repository.reviewPayloadHash(payload),
+        };
+      } else if (workflowPackResultBinding !== undefined && input.review !== undefined) {
         const payload = {
           output: input.output ?? null,
           exit_code: input.exitCode ?? null,
-          workflow_pack_result: {
-            invocation_id: workflowPackResult.invocationId,
-            output_sha256: createHash("sha256").update(finalResult!.output).digest("hex"),
-            pack_contract_sha256: activeWorkflowPack!.contractHash,
-            result_contract_version: activeWorkflowPack!.resultContractVersion,
-            result_contract_sha256: activeWorkflowPack!.resultContractFingerprint,
-          },
+          workflow_pack_result: workflowPackResultBinding,
         };
         input.review = {
           ...input.review,

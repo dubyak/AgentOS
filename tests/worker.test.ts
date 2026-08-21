@@ -25,6 +25,8 @@ import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.
 import { Worker } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
+import type { CodingWorkspaceRecord } from "../src/git/contracts.js";
+import { CodingWorktree, type CodingEvidence } from "../src/git/coding-worktree.js";
 import { decideSideEffect } from "../src/core/side-effect-policy.js";
 import { GENERAL_WORKFLOW_V1, GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 import { loadWorkflowPackContext } from "../src/workflows/pack-context.js";
@@ -62,6 +64,143 @@ function createExistingRunDirectories(runtimeDirectory: string, runId: string): 
   const runDirectory = join(runtimeDirectory, "runs", runId);
   mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
   mkdirSync(join(runDirectory, "home"), { mode: 0o700 });
+}
+
+function codingCursorHarness(options: {
+  result?: AgentResult;
+  results?: readonly AgentResult[];
+  prepareError?: string;
+  finalizeError?: string;
+  sensitiveValues?: readonly string[];
+  yolo?: boolean;
+  mode?: "direct" | "plan";
+} = {}) {
+  const { database, directory } = createStore(options.sensitiveValues);
+  const profiles = new ProfileRegistry([{
+    id: "cursor_local", version: "1.0.0", adapter: "cursor_agent_cli",
+    providerFamily: "cursor", authMode: "subscription", executionLocation: "local",
+    capabilities: ["planning", "coding"], classifications: ["internal"], fixtureOnly: false,
+  }]);
+  const repo = new AgentRepository(database, {
+    profileRegistry: profiles,
+    sensitiveValues: options.sensitiveValues,
+  });
+  repo.registerRepository({
+    id: "agentos-test",
+    canonicalPath: join(directory, "repository"),
+    repositoryIdentity: `sha256:${"a".repeat(64)}`,
+    allowedBaseBranches: ["main"],
+    targetBranch: "main",
+    testCommands: [],
+    createdAt: "2026-08-21T00:00:00.000Z",
+    updatedAt: "2026-08-21T00:00:00.000Z",
+  });
+  const item = repo.ingest({
+    source: "test",
+    source_event_id: crypto.randomUUID(),
+    title: "Implement in Cursor",
+    workflow: "coding",
+    mode: options.mode ?? "direct",
+    yolo: options.yolo,
+    payload: {
+      instructions: "Implement the approved change.",
+      repository_id: "agentos-test",
+      base_ref: "main",
+      repository: "agentos/test",
+      relevant_specs: [],
+    },
+    requested_engine: "cursor",
+    classification: "internal",
+  });
+  repo.transition(item.id, "ready");
+  const requests: AgentRequest[] = [];
+  let resultIndex = 0;
+  const adapter: AgentAdapter = {
+    id: "cursor_agent_cli",
+    name: "cursor",
+    availability: async () => ({ status: "ready" }),
+    start: async (request) => {
+      requests.push(request);
+      return options.results?.[Math.min(resultIndex++, options.results.length - 1)] ?? options.result ?? {
+        status: "completed",
+        artifacts: [],
+        output: JSON.stringify({
+          summary: "Implemented the change.",
+          changes: [{ path: "tracked.txt", purpose: "Updates the fixture." }],
+          verification: ["tests passed"],
+        }),
+        exitCode: 0,
+      };
+    },
+  };
+  let workspace: CodingWorkspaceRecord | undefined;
+  const prepareInputs: Array<Parameters<CodingWorktree["prepare"]>[0]> = [];
+  let finalizeCalls = 0;
+  const codingWorktree = {
+    async prepare(input: Parameters<CodingWorktree["prepare"]>[0]) {
+      prepareInputs.push(input);
+      if (options.prepareError !== undefined) throw new Error(options.prepareError);
+      workspace ??= {
+        runId: input.runId,
+        workItemId: input.workItemId,
+        repositoryId: "agentos-test",
+        repositoryIdentity: `sha256:${"a".repeat(64)}`,
+        baseRef: "main",
+        baseCommit: "b".repeat(40),
+        targetBranch: "main",
+        branchName: `agentos/${input.runId}`,
+        worktreePath: join(directory, "runs", input.runId, "worktree"),
+        status: "prepared",
+        createdAt: "2026-08-21T00:00:00.000Z",
+        updatedAt: "2026-08-21T00:00:00.000Z",
+      };
+      if (repo.getCodingWorkspaceByRun(input.runId) === undefined) {
+        workspace = repo.createCodingWorkspace(workspace);
+      }
+      return workspace;
+    },
+    async finalize(): Promise<CodingEvidence> {
+      finalizeCalls += 1;
+      if (options.finalizeError !== undefined) throw new Error(options.finalizeError);
+      if (workspace!.status === "prepared") {
+        workspace = repo.settleCodingWorkspace(workspace!.runId, {
+          status: "review_pending",
+          resultCommit: "c".repeat(40),
+          diffSha256: `sha256:${"d".repeat(64)}`,
+          testEvidenceSha256: `sha256:${"e".repeat(64)}`,
+        });
+      }
+      return {
+        resultCommit: "c".repeat(40),
+        diffSha256: `sha256:${"d".repeat(64)}`,
+        testEvidenceSha256: `sha256:${"e".repeat(64)}`,
+        diffPath: join(directory, "runs", workspace!.runId, "git.diff"),
+        testEvidencePath: join(directory, "runs", workspace!.runId, "git.tests"),
+        diffBytes: 123,
+        testEvidenceBytes: 45,
+      };
+    },
+  } as unknown as CodingWorktree;
+  const worker = () => new Worker(repo, {
+    profileRegistry: profiles,
+    profiles: profiles.profiles,
+    adapterRegistry: new AdapterRegistry([adapter]),
+    codingWorktree,
+    runtimeDirectory: directory,
+    heartbeatMs: 60_000,
+  });
+  return {
+    database,
+    directory,
+    repo,
+    item,
+    requests,
+    worker,
+    get workspace() { return workspace; },
+    prepareInputs,
+    get prepareCalls() { return prepareInputs.length; },
+    get finalizeCalls() { return finalizeCalls; },
+  };
 }
 
 function enqueue(repo: AgentRepository, metadata?: Record<string, unknown>) {
@@ -187,6 +326,205 @@ function resolvedFakeProfile(requiredCapabilities: readonly string[]) {
 }
 
 describe("Worker", () => {
+  it("runs only Cursor Coding V4 execution in its durable worktree and creates a bound git.apply review", async () => {
+    const harness = codingCursorHarness();
+
+    expect(await harness.worker().tick()).toBe(true);
+
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.requests[0]).toMatchObject({
+      cwd: harness.workspace!.worktreePath,
+      allowWorkspaceWrites: true,
+    });
+    expect(harness.finalizeCalls).toBe(1);
+    expect(harness.prepareInputs).toEqual([
+      expect.objectContaining({
+        workItemId: harness.item.id,
+        repository: expect.objectContaining({ id: "agentos-test" }),
+        baseRef: "main",
+        runDirectory: expect.stringContaining(join("runs", "")),
+      }),
+    ]);
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([
+      expect.objectContaining({
+        action: "git.apply",
+        status: "pending",
+        payload: expect.objectContaining({
+          repository_id: "agentos-test",
+          repository_identity: `sha256:${"a".repeat(64)}`,
+          base_ref: "main",
+          base_commit: "b".repeat(40),
+          result_commit: "c".repeat(40),
+          target_branch: "main",
+          worktree_path: harness.workspace!.worktreePath,
+          diff_sha256: `sha256:${"d".repeat(64)}`,
+          test_evidence_sha256: `sha256:${"e".repeat(64)}`,
+          invocation_id: expect.any(String),
+          pack_contract_sha256: CODING_WORKFLOW_PACK.contractHash,
+          workflow_pack_result: expect.objectContaining({
+            invocation_id: expect.any(String),
+            output_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+          }),
+        }),
+      }),
+    ]);
+    const payload = harness.repo.listReviews(harness.item.id)[0]!.payload as unknown as {
+      invocation_id: string;
+      pack_contract_sha256: string;
+      workflow_pack_result: { invocation_id: string; pack_contract_sha256: string };
+    };
+    expect(payload.invocation_id).toBe(payload.workflow_pack_result.invocation_id);
+    expect(payload.pack_contract_sha256).toBe(payload.workflow_pack_result.pack_contract_sha256);
+    const artifacts = harness.repo.listArtifacts(harness.item.id);
+    expect(artifacts.find(({ kind }) => kind === "coding.result")?.metadata).toMatchObject({
+      execution_invocation_id: payload.invocation_id,
+    });
+    expect(artifacts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        kind: "git.diff",
+        metadata: { bytes: 123, sha256: `sha256:${"d".repeat(64)}` },
+      }),
+      expect.objectContaining({
+        kind: "git.tests",
+        metadata: { bytes: 45, sha256: `sha256:${"e".repeat(64)}` },
+      }),
+    ]));
+  });
+
+  it("keeps git.apply protected for a Cursor Coding YOLO run", async () => {
+    const harness = codingCursorHarness({ yolo: true });
+
+    await harness.worker().tick();
+
+    expect(harness.repo.getWorkItem(harness.item.id)?.state).toBe("needs_review");
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([
+      expect.objectContaining({ action: "git.apply", status: "pending" }),
+    ]);
+  });
+
+  it("keeps provider output and credentials out of the git.apply payload", async () => {
+    const secret = "cursor-worker-secret-value";
+    const harness = codingCursorHarness({
+      sensitiveValues: [secret],
+      result: {
+        status: "completed",
+        artifacts: [],
+        output: JSON.stringify({
+          summary: `Implemented without persisting ${secret}.`,
+          changes: [{ path: "tracked.txt", purpose: `Removed ${secret}.` }],
+          verification: ["tests passed"],
+        }),
+      },
+    });
+
+    await harness.worker().tick();
+
+    const review = harness.repo.listReviews(harness.item.id)[0]!;
+    expect(JSON.stringify(review)).not.toContain(secret);
+    expect(review.payload).not.toHaveProperty("output");
+    expect(review.payload).not.toHaveProperty("environment");
+  });
+
+  it("keeps Cursor Coding planning in a disposable read-only invocation workspace", async () => {
+    const harness = codingCursorHarness({
+      mode: "plan",
+      results: [completedPlanningResult("# Approved coding plan"), {
+        status: "completed",
+        artifacts: [],
+        output: JSON.stringify({
+          summary: "Implemented the change.",
+          changes: [{ path: "tracked.txt", purpose: "Updates the fixture." }],
+          verification: ["tests passed"],
+        }),
+      }],
+    });
+
+    await harness.worker().tick();
+
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.requests[0]!.cwd).toContain(`${join("invocations", "")}`);
+    expect(harness.requests[0]!.allowWorkspaceWrites).toBeUndefined();
+    expect(harness.prepareCalls).toBe(0);
+    const planReview = harness.repo.listReviews(harness.item.id)[0]!;
+    harness.repo.approvePlanReview(planReview.id, planReview.payloadHash, "reviewer");
+
+    await harness.worker().tick();
+
+    expect(harness.requests[1]).toMatchObject({
+      cwd: harness.workspace!.worktreePath,
+      allowWorkspaceWrites: true,
+    });
+  });
+
+  it.each([
+    "Repository test command failed",
+    "Coding worktree HEAD changed",
+    "Changed path escapes the coding worktree",
+    "Repository MCP configuration is not allowed for coding work",
+  ])("creates no apply review when coding finalization rejects: %s", async (finalizeError) => {
+    const harness = codingCursorHarness({ finalizeError });
+
+    await harness.worker().tick();
+
+    expect(harness.finalizeCalls).toBe(1);
+    expect(harness.repo.getWorkItem(harness.item.id)?.state).toBe("failed");
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([]);
+  });
+
+  it("does not launch or review when coding workspace preparation rejects repository MCP", async () => {
+    const harness = codingCursorHarness({
+      prepareError: "Repository MCP configuration is not allowed for coding work",
+    });
+
+    await harness.worker().tick();
+
+    expect(harness.requests).toEqual([]);
+    expect(harness.finalizeCalls).toBe(0);
+    expect(harness.repo.getWorkItem(harness.item.id)?.state).toBe("failed");
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([]);
+  });
+
+  it.each([
+    { status: "failed", output: "", error: "provider failed", transient: false } as AgentResult,
+    { status: "cancelled", output: "" } as AgentResult,
+    { status: "completed", output: "not a coding result", artifacts: [] } as AgentResult,
+  ])("does not finalize or review an unsuccessful Cursor Coding result", async (result) => {
+    const harness = codingCursorHarness({ result });
+
+    await harness.worker().tick();
+
+    expect(harness.finalizeCalls).toBe(0);
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([]);
+  });
+
+  it("reuses a finalized coding workspace after restart without rerunning Cursor", async () => {
+    const harness = codingCursorHarness();
+    const originalFinishRun = harness.repo.finishRun.bind(harness.repo);
+    let interrupted = false;
+    harness.repo.finishRun = (...arguments_) => {
+      if (!interrupted) {
+        interrupted = true;
+        harness.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", arguments_[0]);
+        throw new RunAttemptNotActiveError();
+      }
+      return originalFinishRun(...arguments_);
+    };
+
+    await harness.worker().tick();
+    harness.repo.finishRun = originalFinishRun;
+    await harness.worker().tick();
+
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.prepareCalls).toBe(2);
+    expect(harness.finalizeCalls).toBe(2);
+    expect(harness.repo.listRuns(harness.item.id)[0]?.errorSummary).toBeUndefined();
+    expect(harness.repo.getWorkItem(harness.item.id)?.state).toBe("needs_review");
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([
+      expect.objectContaining({ action: "git.apply", status: "pending" }),
+    ]);
+  });
+
   it("runs a non-coding Cursor invocation in its immutable disposable workspace", async () => {
     const { database, directory } = createStore();
     const profiles = new ProfileRegistry([{

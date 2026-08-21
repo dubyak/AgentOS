@@ -7,6 +7,7 @@ import { buildServer } from "./api/server.js";
 import { CANONICAL_ORIGIN, DEFAULT_HOST, DEFAULT_PORT, ensureRuntime } from "./config.js";
 import { openDatabase } from "./db/database.js";
 import { AgentRepository } from "./db/repository.js";
+import { CodingWorktree } from "./git/coding-worktree.js";
 import { defaultProfileRegistry, ProfileRegistry } from "./runner/profile-registry.js";
 import { Worker, type WorkerOptions } from "./runner/worker.js";
 
@@ -50,6 +51,7 @@ export async function startAgentOS(options: StartOptions = {}): Promise<RunningA
     profiles: profileRegistry.profiles,
     runtimeDirectory: options.worker?.runtimeDirectory ?? config.runtimeDirectory,
     article: options.worker?.article,
+    codingWorktree: options.worker?.codingWorktree ?? new CodingWorktree(repository),
     onError: options.worker?.onError ?? (options.logger
       ? (message) => process.stderr.write(`AgentOS worker: ${message}\n`)
       : undefined),

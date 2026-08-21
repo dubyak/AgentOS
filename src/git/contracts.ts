@@ -58,3 +58,24 @@ export const codingWorkspaceRecordSchema = z.strictObject({
 export type RegisterRepositoryInput = z.infer<typeof registerRepositoryInputSchema>;
 export type RepositoryCatalogEntry = z.infer<typeof repositoryCatalogEntrySchema>;
 export type CodingWorkspaceRecord = z.infer<typeof codingWorkspaceRecordSchema>;
+
+export interface GitApplyPayload {
+  repository_id: string;
+  repository_identity: string;
+  base_ref: string;
+  base_commit: string;
+  result_commit: string;
+  target_branch: string;
+  worktree_path: string;
+  diff_sha256: string;
+  test_evidence_sha256: string;
+  invocation_id: string;
+  pack_contract_sha256: string;
+  workflow_pack_result: {
+    invocation_id: string;
+    output_sha256: string;
+    pack_contract_sha256: string;
+    result_contract_version: string;
+    result_contract_sha256: string;
+  };
+}

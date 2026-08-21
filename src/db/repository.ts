@@ -2871,11 +2871,14 @@ export class AgentRepository {
           AND action NOT IN ('agent.plan', 'agent.output')
         LIMIT 1
       `).get(run.workItemId) !== undefined;
+      const requestedProtectedReview = effectiveResult.review !== undefined
+        && effectiveResult.review.action !== "agent.plan"
+        && effectiveResult.review.action !== "agent.output";
       const protectedYoloReview = staged
         && run.yolo
         && hasRegisteredWorkflowDefinition(run)
         && effectiveResult.state === "completed"
-        && pendingProtectedReview;
+        && (pendingProtectedReview || requestedProtectedReview);
       if (protectedYoloReview) {
         effectiveResult = { ...effectiveResult, state: "needs_review" };
       }
