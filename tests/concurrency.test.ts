@@ -174,6 +174,7 @@ describe("SQLite repository coordination", () => {
           { version: 15 },
           { version: 16 },
           { version: 17 },
+          { version: 18 },
         ]);
         verificationDatabase.close();
       }
@@ -224,6 +225,7 @@ describe("SQLite repository coordination", () => {
         { version: 15 },
         { version: 16 },
         { version: 17 },
+        { version: 18 },
       ]);
       expect(verificationRepository.getWorkItem(item.id)).toMatchObject({ state: "running" });
       expect(verificationRepository.listRuns(item.id)).toEqual([

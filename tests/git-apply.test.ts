@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -58,7 +58,32 @@ class FailedPostMergeVerification extends GitCommandRunner {
   }
 }
 
-async function fixture(options: { yolo?: boolean } = {}) {
+class MergeBarrier extends GitCommandRunner {
+  readonly entered: Promise<void>;
+  private enter!: () => void;
+  private releaseBarrier!: () => void;
+  private readonly barrier: Promise<void>;
+
+  constructor() {
+    super();
+    this.entered = new Promise((resolve) => { this.enter = resolve; });
+    this.barrier = new Promise((resolve) => { this.releaseBarrier = resolve; });
+  }
+
+  release(): void {
+    this.releaseBarrier();
+  }
+
+  override async run(cwd: string, args: readonly string[]) {
+    if (args[0] === "merge") {
+      this.enter();
+      await this.barrier;
+    }
+    return super.run(cwd, args);
+  }
+}
+
+async function fixture(options: { binary?: boolean; yolo?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "agentos-git-apply-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const primaryPath = join(root, "repository");
@@ -72,7 +97,8 @@ async function fixture(options: { yolo?: boolean } = {}) {
   git(primaryPath, ["add", "tracked.txt"]);
   git(primaryPath, ["commit", "-m", "initial"]);
 
-  const database = openDatabase(join(root, "agentos.sqlite"));
+  const databasePath = join(root, "agentos.sqlite");
+  const database = openDatabase(databasePath);
   cleanups.push(() => database.close());
   const repository = new AgentRepository(database);
   const item = repository.ingest({
@@ -114,6 +140,7 @@ async function fixture(options: { yolo?: boolean } = {}) {
     runDirectory,
   });
   writeFileSync(join(workspace.worktreePath, "tracked.txt"), "reviewed\n");
+  if (options.binary) writeFileSync(join(workspace.worktreePath, "binary.bin"), Buffer.from([0, 255, 1, 2]));
   const evidence = await codingWorktree.finalize({ runId: claim.run.id });
 
   const profile = defaultProfileRegistry.resolve({
@@ -196,6 +223,7 @@ async function fixture(options: { yolo?: boolean } = {}) {
   const review = repository.listReviews(item.id)[0]!;
   return {
     database,
+    databasePath,
     repository,
     item,
     run: claim.run,
@@ -204,6 +232,7 @@ async function fixture(options: { yolo?: boolean } = {}) {
     workspace,
     payload,
     review,
+    codingWorktree,
     action: new GitApplyAction(repository, codingWorktree),
   };
 }
@@ -244,6 +273,77 @@ describe("GitApplyAction", () => {
     expect(context.repository.getWorkItem(context.item.id)?.state).toBe("completed");
     expect(context.repository.listRunStages(context.run.id).find(({ stageKey }) => stageKey === "review")?.status)
       .toBe("passed");
+    expect(context.repository.listActiveNotifications().some(({ kind }) => kind === "approval_requested"))
+      .toBe(false);
+    expect(context.database.prepare(`
+      SELECT status FROM notification_outbox WHERE dedupe_key = ?
+    `).get(`approval_requested:${context.review.id}`)).toEqual({ status: "settled" });
+    expect(context.repository.events(context.item.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "review.approved" }),
+      expect.objectContaining({ type: "coding.workspace_applied" }),
+      expect.objectContaining({ type: "work.transitioned", data: expect.objectContaining({ to: "completed" }) }),
+      expect.objectContaining({ type: "stage.transitioned", data: expect.objectContaining({ stage_key: "review", to: "passed" }) }),
+    ]));
+    expect(existsSync(context.workspace.worktreePath)).toBe(false);
+    expect(git(context.primaryPath, ["branch", "--list", context.workspace.branchName])).toBe("");
+  });
+
+  it("applies an exact reviewed binary diff", async () => {
+    const context = await fixture({ binary: true });
+
+    await context.action.approve(context.review.id, context.review.payloadHash, "local-user");
+
+    expect(readFileSync(join(context.primaryPath, "binary.bin"))).toEqual(Buffer.from([0, 255, 1, 2]));
+  });
+
+  it("fences a concurrent rejection once approval enters the mutation window", async () => {
+    const context = await fixture();
+    const barrier = new MergeBarrier();
+    const action = new GitApplyAction(context.repository, context.codingWorktree, barrier);
+    const approval = action.approve(context.review.id, context.review.payloadHash, "local-user");
+    await barrier.entered;
+    const competingDatabase = openDatabase(context.databasePath);
+    const competingRepository = new AgentRepository(competingDatabase);
+
+    let rejectionError: unknown;
+    try {
+      competingRepository.rejectReview(
+        context.review.id,
+        context.review.payloadHash,
+        "other-user",
+      );
+    } catch (error) {
+      rejectionError = error;
+    }
+    let genericApprovalError: unknown;
+    try {
+      competingRepository.approveReview(
+        context.review.id,
+        context.review.payloadHash,
+        "other-user",
+      );
+    } catch (error) {
+      genericApprovalError = error;
+    } finally {
+      competingDatabase.close();
+      barrier.release();
+    }
+    const approvalOutcome = await approval.then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    );
+    expect(rejectionError).toEqual(expect.objectContaining({
+      message: expect.stringMatching(/Git apply mutation is in progress/i),
+    }));
+    expect(genericApprovalError).toEqual(expect.objectContaining({
+      message: expect.stringMatching(/Git apply mutation is in progress/i),
+    }));
+    if (!("value" in approvalOutcome)) throw approvalOutcome.error;
+    const approved = approvalOutcome.value;
+    expect(approved.status).toBe("approved");
+    expect(git(context.primaryPath, ["rev-parse", "HEAD"])).toBe(context.payload.result_commit);
+    expect(context.repository.getReview(context.review.id)?.status).toBe("approved");
+    expect(context.repository.getWorkItem(context.item.id)?.state).toBe("completed");
   });
 
   it("keeps protected apply approvable when YOLO skipped only the output-review stage", async () => {
@@ -338,6 +438,9 @@ describe("GitApplyAction", () => {
     expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("review_pending");
     expect(context.repository.getWorkItem(context.item.id)?.state).toBe("needs_review");
     expect(context.repository.listWorkerFailures().at(-1)).toMatchObject({ scope: "git.apply" });
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([
+      expect.objectContaining({ reviewId: context.review.id, mutationStartedAt: expect.any(String) }),
+    ]);
   });
 
   it.each([
@@ -503,5 +606,6 @@ describe("GitApplyAction", () => {
     expect(context.repository.getReview(currentReview.id)).toEqual(before.review);
     expect(context.repository.getCodingWorkspaceByRun(context.run.id)).toEqual(before.workspace);
     expect(context.repository.getWorkItem(context.item.id)).toEqual(before.item);
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
   });
 });

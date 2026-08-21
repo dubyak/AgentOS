@@ -66,10 +66,14 @@ export class GitApplyAction {
 
   async approve(reviewId: string, payloadHash: string, decidedBy: string): Promise<ReviewRecord> {
     let review: ReviewRecord | undefined;
+    let claimToken: string | undefined;
+    let mutationStarted = false;
     try {
       review = this.repository.getReview(reviewId);
       if (review === undefined) throw new Error(`Review not found: ${reviewId}`);
-      this.repository.verifyGitApplyReview(reviewId, payloadHash, review.binding);
+      const claimed = this.repository.claimGitApplyReview(reviewId, payloadHash, review.binding);
+      review = claimed.review;
+      claimToken = claimed.claim.token;
       const payload = gitApplyPayloadSchema.parse(review.payload);
       try {
         await this.preflight(review, payload);
@@ -78,10 +82,10 @@ export class GitApplyAction {
           cause: error,
         });
       }
-      this.repository.verifyGitApplyReview(reviewId, payloadHash, review.binding);
-
       const registered = this.repository.getRegisteredRepository(payload.repository_id)!;
       await this.assertPrimary(registered.canonicalPath, payload);
+      this.repository.markGitApplyMutationStarted(reviewId, claimToken);
+      mutationStarted = true;
       await this.git.run(registered.canonicalPath, ["merge", "--ff-only", payload.result_commit]);
       const [branch, head, target] = await Promise.all([
         this.git.run(registered.canonicalPath, ["symbolic-ref", "--short", "HEAD"]),
@@ -99,6 +103,7 @@ export class GitApplyAction {
       const approved = this.repository.settleGitApplyReview(
         reviewId,
         payloadHash,
+        claimToken,
         decidedBy,
         review.binding,
       );
@@ -112,6 +117,16 @@ export class GitApplyAction {
       }
       return approved;
     } catch (error) {
+      if (claimToken !== undefined && !mutationStarted) {
+        try {
+          this.repository.releaseGitApplyMutationClaim(reviewId, claimToken);
+        } catch (releaseError) {
+          this.repository.recordWorkerFailure("git.apply.claim_release", releaseError, {
+            workItemId: review?.workItemId,
+            runId: review?.runId,
+          });
+        }
+      }
       this.repository.recordWorkerFailure("git.apply", error, {
         workItemId: review?.workItemId,
         runId: review?.runId,

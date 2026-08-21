@@ -783,6 +783,21 @@ const MIGRATIONS: readonly Migration[] = [
       END;
     `,
   },
+  {
+    version: 18,
+    applies: (database) => database.prepare(`
+      SELECT 1 AS present FROM sqlite_schema
+      WHERE type = 'table' AND name = 'reviews'
+    `).get() !== undefined,
+    sql: `
+      ALTER TABLE reviews ADD COLUMN mutation_claim_token TEXT;
+      ALTER TABLE reviews ADD COLUMN mutation_claimed_at TEXT;
+      ALTER TABLE reviews ADD COLUMN mutation_started_at TEXT;
+
+      CREATE UNIQUE INDEX reviews_mutation_claim_token
+      ON reviews(mutation_claim_token) WHERE mutation_claim_token IS NOT NULL;
+    `,
+  },
 ];
 
 export function migrate(database: DatabaseSync): void {

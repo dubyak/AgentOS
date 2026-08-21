@@ -200,3 +200,20 @@ describe("coding workspace schema", () => {
     }
   });
 });
+
+describe("protected Git mutation claim schema", () => {
+  it("stores a durable claim and explicit mutation-start recovery boundary", () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentos-git-apply-claim-schema-"));
+    const database = openDatabase(join(directory, "agentos.sqlite"));
+    try {
+      expect(database.prepare("PRAGMA table_info(reviews)").all().map((row) => row.name)).toEqual(
+        expect.arrayContaining(["mutation_claim_token", "mutation_claimed_at", "mutation_started_at"]),
+      );
+      expect(database.prepare("SELECT version FROM schema_migrations WHERE version = 18").get())
+        .toEqual({ version: 18 });
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});

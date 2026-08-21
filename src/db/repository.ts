@@ -667,6 +667,13 @@ export interface ReviewRecord {
   decisionNote?: string;
 }
 
+export interface GitApplyMutationClaim {
+  reviewId: string;
+  token: string;
+  claimedAt: string;
+  mutationStartedAt?: string;
+}
+
 export type PersistedRemoteJobStatus = "pending_dispatch" | RemoteJobStatus;
 
 export interface RemoteJobRecord {
@@ -3690,26 +3697,70 @@ export class AgentRepository {
     return row ? mapReview(row) : undefined;
   }
 
-  verifyGitApplyReview(
+  claimGitApplyReview(
     id: string,
     expectedPayloadHash: string,
     expectedBinding?: ExecutionBinding,
-  ): ReviewRecord {
-    return transaction(this.database, () => this.requireGitApplyReview(
-      id,
-      expectedPayloadHash,
-      expectedBinding,
-    ).review);
+  ): { review: ReviewRecord; claim: GitApplyMutationClaim } {
+    return transaction(this.database, () => {
+      const { review } = this.requireGitApplyReview(id, expectedPayloadHash, expectedBinding);
+      const timestamp = new Date().toISOString();
+      const token = randomUUID();
+      const claimed = this.database.prepare(`
+        UPDATE reviews SET mutation_claim_token = ?, mutation_claimed_at = ?
+        WHERE id = ? AND status = 'pending' AND mutation_claim_token IS NULL
+      `).run(token, timestamp, id);
+      if (claimed.changes !== 1) throw new Error("Git apply mutation is in progress or requires recovery");
+      return {
+        review: this.requireReview(id),
+        claim: { reviewId: id, token, claimedAt: timestamp },
+      };
+    });
+  }
+
+  markGitApplyMutationStarted(id: string, token: string): GitApplyMutationClaim {
+    return transaction(this.database, () => {
+      const timestamp = new Date().toISOString();
+      const marked = this.database.prepare(`
+        UPDATE reviews SET mutation_started_at = ?
+        WHERE id = ? AND status = 'pending' AND mutation_claim_token = ?
+          AND mutation_claimed_at IS NOT NULL AND mutation_started_at IS NULL
+      `).run(timestamp, id, token);
+      if (marked.changes !== 1) throw new Error("Git apply mutation claim changed");
+      return this.requireGitApplyMutationClaim(id, token);
+    });
+  }
+
+  releaseGitApplyMutationClaim(id: string, token: string): void {
+    transaction(this.database, () => {
+      const released = this.database.prepare(`
+        UPDATE reviews SET mutation_claim_token = NULL, mutation_claimed_at = NULL
+        WHERE id = ? AND status = 'pending' AND mutation_claim_token = ?
+          AND mutation_started_at IS NULL
+      `).run(id, token);
+      if (released.changes !== 1) throw new Error("Git apply mutation claim requires recovery");
+    });
+  }
+
+  listGitApplyMutationClaims(): GitApplyMutationClaim[] {
+    return this.database.prepare(`
+      SELECT id, mutation_claim_token, mutation_claimed_at, mutation_started_at
+      FROM reviews
+      WHERE action = 'git.apply' AND status = 'pending' AND mutation_claim_token IS NOT NULL
+      ORDER BY mutation_claimed_at, id
+    `).all().map((row) => this.mapGitApplyMutationClaim(row));
   }
 
   settleGitApplyReview(
     id: string,
     expectedPayloadHash: string,
+    claimToken: string,
     decidedBy?: string,
     expectedBinding?: ExecutionBinding,
   ): ReviewRecord {
     return transaction(this.database, () => {
       const { review, payload } = this.requireGitApplyReview(id, expectedPayloadHash, expectedBinding);
+      this.requireGitApplyMutationClaim(id, claimToken, true);
       const item = this.requireWorkItem(review.workItemId);
       const run = this.requireRun(review.runId);
       const workspace = this.getCodingWorkspaceByRun(run.id);
@@ -3743,8 +3794,8 @@ export class AgentRepository {
       const safeDecidedBy = decidedBy === undefined ? undefined : String(this.redact(decidedBy));
       const updatedReview = this.database.prepare(`
         UPDATE reviews SET status = 'approved', decided_at = ?, decided_by = ?
-        WHERE id = ? AND status = 'pending'
-      `).run(timestamp, safeDecidedBy ?? null, review.id);
+        WHERE id = ? AND status = 'pending' AND mutation_claim_token = ?
+      `).run(timestamp, safeDecidedBy ?? null, review.id, claimToken);
       if (updatedReview.changes !== 1) throw new Error("Review is no longer pending");
       const updatedWorkspace = this.database.prepare(`
         UPDATE coding_workspaces SET status = 'applied', updated_at = ?
@@ -3809,6 +3860,32 @@ export class AgentRepository {
       throw new Error("Git apply review does not match a pending coding workspace");
     }
     return { review: review as ReviewRecord & { runId: string }, payload };
+  }
+
+  private requireGitApplyMutationClaim(
+    id: string,
+    token: string,
+    requireStarted = false,
+  ): GitApplyMutationClaim {
+    const row = this.database.prepare(`
+      SELECT id, mutation_claim_token, mutation_claimed_at, mutation_started_at
+      FROM reviews WHERE id = ? AND action = 'git.apply' AND status = 'pending'
+    `).get(id);
+    if (!row) throw new Error("Git apply mutation claim changed");
+    const claim = this.mapGitApplyMutationClaim(row);
+    if (claim.token !== token || (requireStarted && claim.mutationStartedAt === undefined)) {
+      throw new Error("Git apply mutation claim changed");
+    }
+    return claim;
+  }
+
+  private mapGitApplyMutationClaim(row: Row): GitApplyMutationClaim {
+    return {
+      reviewId: value(row, "id"),
+      token: value(row, "mutation_claim_token"),
+      claimedAt: value(row, "mutation_claimed_at"),
+      mutationStartedAt: optionalString(row, "mutation_started_at"),
+    };
   }
 
   listReviews(workItemId?: string): ReviewRecord[] {
@@ -4517,6 +4594,9 @@ export class AgentRepository {
   ): ReviewRecord {
     return transaction(this.database, () => {
       const review = this.requireReview(id);
+      if (review.action === "git.apply" && this.listGitApplyMutationClaims().some(({ reviewId }) => reviewId === id)) {
+        throw new Error("Git apply mutation is in progress or requires recovery");
+      }
       this.assertReviewConsumptionBinding(review, expectedBinding);
       if (review.status !== "pending") throw new Error("Review is no longer pending");
       if (review.action === "agent.plan") {
