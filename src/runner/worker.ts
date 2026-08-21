@@ -26,7 +26,8 @@ import { ArticleWorkflowBlockedError } from "../article/context-pack.js";
 import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redaction.js";
 import { decideSideEffect } from "../core/side-effect-policy.js";
 import { CodingWorktree } from "../git/coding-worktree.js";
-import type { CodingWorkspaceRecord, GitApplyPayload } from "../git/contracts.js";
+import { GitCommandRunner } from "../git/command.js";
+import { gitApplyPayloadSchema, type CodingWorkspaceRecord, type GitApplyPayload } from "../git/contracts.js";
 import {
   AgentRepository,
   RunAttemptNotActiveError,
@@ -110,6 +111,7 @@ export interface WorkerOptions {
   article?: { vaultRoot?: string; articleContextMaxBytes?: number };
   recoverProcess?: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   codingWorktree?: CodingWorktree;
+  git?: Pick<GitCommandRunner, "run">;
   onError?: (message: string) => void;
 }
 
@@ -557,6 +559,7 @@ export class Worker {
   private readonly runtimeDirectory: string;
   private readonly articleWorkflow: ArticleWorkflow;
   private readonly codingWorktree: CodingWorktree | undefined;
+  private readonly git: Pick<GitCommandRunner, "run">;
   private readonly recoverProcess: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   private readonly onError: ((message: string) => void) | undefined;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -564,6 +567,7 @@ export class Worker {
   private activeController: AbortController | undefined;
   private activeWorkItemId: string | undefined;
   private stopping = false;
+  private readonly reconciledCodingRuns = new Set<string>();
 
   constructor(
     private readonly repository: AgentRepository,
@@ -588,6 +592,7 @@ export class Worker {
       sanitizeForPersistence: (value) => this.repository.sanitizeForPersistence(value),
     });
     this.codingWorktree = options.codingWorktree;
+    this.git = options.git ?? new GitCommandRunner();
     this.recoverProcess = options.recoverProcess ?? terminateOwnedProcessGroup;
     this.onError = options.onError;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1) {
@@ -1059,6 +1064,7 @@ export class Worker {
   }
 
   private async processNext(): Promise<boolean> {
+    if (await this.reconcileCodingRecovery()) return true;
     if (await this.processRemoteJob()) return true;
     let resumedClaim: ClaimedRun | undefined;
     let recoveredInvocation: AgentInvocationRecord | undefined;
@@ -1319,6 +1325,121 @@ export class Worker {
         ? interactionGate?.id
         : undefined,
     });
+  }
+
+  private async reconcileCodingRecovery(): Promise<boolean> {
+    for (const claim of this.repository.listGitApplyMutationClaims()) {
+      if (this.reconciledCodingRuns.has(claim.reviewId)) continue;
+      if (claim.mutationStartedAt === undefined) {
+        if (Date.now() - Date.parse(claim.claimedAt) < this.timeoutMs) continue;
+        const review = this.repository.getReview(claim.reviewId);
+        const workspace = review?.runId === undefined
+          ? undefined
+          : this.repository.getCodingWorkspaceByRun(review.runId);
+        const payload = gitApplyPayloadSchema.safeParse(review?.payload);
+        if (
+          review?.status === "pending"
+          && review.action === "git.apply"
+          && workspace?.status === "review_pending"
+          && workspace.workItemId === review.workItemId
+          && payload.success
+          && workspace.resultCommit === payload.data.result_commit
+          && this.repository.reviewPayloadHash(payload.data) === review.payloadHash
+        ) {
+          this.repository.releaseGitApplyMutationClaim(claim.reviewId, claim.token);
+          return true;
+        }
+        this.reconciledCodingRuns.add(claim.reviewId);
+        this.persistWorkerFailure("git.apply.claim_recovery", "Stale Git apply claim binding changed", {
+          workItemId: review?.workItemId,
+          runId: review?.runId,
+        });
+        return true;
+      }
+
+      this.reconciledCodingRuns.add(claim.reviewId);
+      const review = this.repository.getReview(claim.reviewId);
+      try {
+        if (
+          review?.status !== "pending"
+          || review.action !== "git.apply"
+          || review.runId === undefined
+          || review.binding === undefined
+        ) throw new Error("Git apply recovery binding changed");
+        const payload = gitApplyPayloadSchema.parse(review.payload);
+        const workspace = this.repository.getCodingWorkspaceByRun(review.runId);
+        const registered = this.repository.getRegisteredRepository(payload.repository_id);
+        const run = this.repository.listRuns(review.workItemId).find(({ id }) => id === review.runId);
+        if (
+          workspace?.status !== "review_pending"
+          || workspace.workItemId !== review.workItemId
+          || workspace.repositoryId !== payload.repository_id
+          || workspace.repositoryIdentity !== payload.repository_identity
+          || workspace.baseCommit !== payload.base_commit
+          || workspace.resultCommit !== payload.result_commit
+          || workspace.targetBranch !== payload.target_branch
+          || workspace.worktreePath !== payload.worktree_path
+          || workspace.diffSha256 !== payload.diff_sha256
+          || workspace.testEvidenceSha256 !== payload.test_evidence_sha256
+          || registered?.repositoryIdentity !== payload.repository_identity
+          || registered.targetBranch !== payload.target_branch
+          || run?.workItemId !== review.workItemId
+          || this.repository.getWorkItem(review.workItemId)?.state !== "needs_review"
+          || this.repository.reviewPayloadHash(payload) !== review.payloadHash
+        ) throw new Error("Git apply recovery binding changed");
+        const [status, branch, head, target] = await Promise.all([
+          this.git.run(registered.canonicalPath, ["status", "--porcelain=v2", "--untracked-files=all"]),
+          this.git.run(registered.canonicalPath, ["symbolic-ref", "--short", "HEAD"]),
+          this.git.run(registered.canonicalPath, ["rev-parse", "HEAD"]),
+          this.git.run(registered.canonicalPath, ["rev-parse", `refs/heads/${payload.target_branch}`]),
+        ]);
+        if (
+          status.stdout.length !== 0
+          || branch.stdout.trim() !== payload.target_branch
+          || head.stdout.trim() !== payload.result_commit
+          || target.stdout.trim() !== payload.result_commit
+        ) throw new Error("Git apply mutation outcome is uncertain");
+        this.repository.settleGitApplyReview(
+          review.id,
+          review.payloadHash,
+          claim.token,
+          "startup-recovery",
+          review.binding,
+        );
+        try {
+          await this.codingWorktree?.retireApplied({ runId: review.runId });
+        } catch (error) {
+          this.persistWorkerFailure("git.apply.retire_recovery", error, {
+            workItemId: review.workItemId,
+            runId: review.runId,
+          });
+        }
+      } catch (error) {
+        this.persistWorkerFailure("git.apply.mutation_recovery", error, {
+          workItemId: review?.workItemId,
+          runId: review?.runId,
+        });
+      }
+      return true;
+    }
+
+    if (this.codingWorktree !== undefined) {
+      const applied = this.repository.listAppliedCodingWorkspaces()
+        .find((workspace) => !this.reconciledCodingRuns.has(workspace.runId));
+      if (applied !== undefined) {
+        this.reconciledCodingRuns.add(applied.runId);
+        try {
+          await this.codingWorktree.retireApplied({ runId: applied.runId });
+        } catch (error) {
+          this.persistWorkerFailure("git.apply.retire_recovery", error, {
+            workItemId: applied.workItemId,
+            runId: applied.runId,
+          });
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   private async processClaim(
@@ -1702,6 +1823,10 @@ export class Worker {
                     throw new Error("Unfinished coding invocation cannot use a finalized workspace");
                   }
                 } catch (error) {
+                  const persistedWorkspace = this.repository.getCodingWorkspaceByRun(claim.run.id);
+                  if (persistedWorkspace?.status === "prepared") {
+                    this.repository.settleCodingWorkspace(claim.run.id, { status: "blocked" });
+                  }
                   codingPreparationError = error;
                 }
               }

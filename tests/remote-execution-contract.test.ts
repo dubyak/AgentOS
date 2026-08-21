@@ -6,6 +6,9 @@ import {
   type RemoteExecutionRequest,
 } from "../src/runner/adapter.js";
 import { CursorFixtureAdapter } from "../src/runner/cursor-fixture-adapter.js";
+import { CursorAdapter } from "../src/runner/cursor-adapter.js";
+import { AdapterRegistry } from "../src/runner/adapter-registry.js";
+import { AGENT_PROFILES } from "../src/runner/profile.js";
 
 const request: RemoteExecutionRequest = {
   idempotencyKey: "dispatch-1",
@@ -15,6 +18,29 @@ const request: RemoteExecutionRequest = {
 };
 
 describe("remote execution contract", () => {
+  it("never routes the local Cursor subscription adapter through remote execution", () => {
+    const profile = AGENT_PROFILES.find(({ id }) => id === "cursor_local")!;
+    const adapter = new CursorAdapter({
+      configDirectory: "/private/agentos/providers/cursor/config",
+      dataDirectory: "/private/agentos/providers/cursor/data",
+    });
+
+    expect(() => new AdapterRegistry([adapter]).resolveRemote(profile)).toThrow("not an approved remote profile");
+    expect("submitRemote" in adapter).toBe(false);
+    expect("pollRemote" in adapter).toBe(false);
+    expect("cancelRemote" in adapter).toBe(false);
+  });
+
+  it("keeps the shipped remote Cursor fixture entrypoints immutable", () => {
+    const adapter = new CursorFixtureAdapter([], {
+      "dispatch-1": [{ remoteJobId: "job-1", cursor: 0, status: "queued" }],
+    });
+
+    expect(Object.isExtensible(adapter)).toBe(false);
+    expect(() => Object.defineProperty(adapter, "submitRemote", { value: async () => ({}) }))
+      .toThrow();
+  });
+
   it("uses the exact remote statuses and rejects malformed observations", () => {
     for (const status of ["queued", "running", "waiting_for_human", "completed", "failed", "cancelled"] as const) {
       const result = status === "completed"

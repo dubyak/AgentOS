@@ -580,6 +580,38 @@ describe("CodingWorktree", () => {
     expect(git(corrupt.repositoryPath, ["branch", "--list", corruptWorkspace.branchName])).not.toBe("");
   });
 
+  it("abandons a workspace by run ID through the CLI and prints the settled record", async () => {
+    const context = await fixture();
+    const workspace = await context.service.prepare({
+      workItemId: context.item.id,
+      runId: context.run.id,
+      repository: context.registeredRepository,
+      baseRef: "main",
+      runDirectory: context.runDirectory,
+    });
+
+    expect(() => execFileSync(process.execPath, [
+      "--import", "tsx", "src/cli.ts", "workspace", "abandon", context.run.id, workspace.worktreePath,
+    ], {
+      cwd: process.cwd(),
+      env: { ...process.env, AGENTOS_DATA_DIR: context.root },
+      stdio: "pipe",
+    })).toThrow();
+    expect(existsSync(workspace.worktreePath)).toBe(true);
+
+    const output = execFileSync(process.execPath, [
+      "--import", "tsx", "src/cli.ts", "workspace", "abandon", context.run.id,
+    ], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: { ...process.env, AGENTOS_DATA_DIR: context.root },
+    });
+
+    expect(JSON.parse(output)).toMatchObject({ runId: context.run.id, status: "abandoned" });
+    expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("abandoned");
+    expect(existsSync(workspace.worktreePath)).toBe(false);
+  });
+
   it("resumes abandonment after removal interrupts before branch deletion and settlement", async () => {
     const context = await fixture();
     const service = new CodingWorktree(context.repository, new ThrowAfterWorktreeRemove(), passthroughSandbox);

@@ -22,7 +22,7 @@ import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { AdapterRegistry } from "../src/runner/adapter-registry.js";
 import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-registry.js";
 import { startProcess, terminateOwnedProcessGroup } from "../src/runner/process.js";
-import { Worker } from "../src/runner/worker.js";
+import { Worker, type WorkerOptions } from "../src/runner/worker.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.js";
 import type { CodingWorkspaceRecord } from "../src/git/contracts.js";
@@ -139,6 +139,7 @@ function codingCursorHarness(options: {
   let workspace: CodingWorkspaceRecord | undefined;
   const prepareInputs: Array<Parameters<CodingWorktree["prepare"]>[0]> = [];
   let finalizeCalls = 0;
+  let retireCalls = 0;
   const codingWorktree = {
     async prepare(input: Parameters<CodingWorktree["prepare"]>[0]) {
       prepareInputs.push(input);
@@ -184,8 +185,11 @@ function codingCursorHarness(options: {
         testEvidenceBytes: 45,
       };
     },
+    async retireApplied() {
+      retireCalls += 1;
+    },
   } as unknown as CodingWorktree;
-  const worker = () => new Worker(repo, {
+  const worker = (overrides: WorkerOptions = {}) => new Worker(repo, {
     profileRegistry: profiles,
     profiles: profiles.profiles,
     adapterRegistry: new AdapterRegistry([adapter]),
@@ -194,6 +198,7 @@ function codingCursorHarness(options: {
     heartbeatMs: options.heartbeatMs ?? 60_000,
     leaseMs: options.leaseMs,
     recoverProcess: async () => "not_running",
+    ...overrides,
   });
   return {
     database,
@@ -206,6 +211,10 @@ function codingCursorHarness(options: {
     prepareInputs,
     get prepareCalls() { return prepareInputs.length; },
     get finalizeCalls() { return finalizeCalls; },
+    get retireCalls() { return retireCalls; },
+    codingWorktree,
+    profiles,
+    adapter,
   };
 }
 
@@ -529,6 +538,128 @@ describe("Worker", () => {
     expect(harness.repo.listReviews(harness.item.id)).toEqual([
       expect.objectContaining({ action: "git.apply", status: "pending" }),
     ]);
+  });
+
+  it("keeps a review-pending coding worktree when cancellation is requested", async () => {
+    const harness = codingCursorHarness();
+    await harness.worker().tick();
+    const run = harness.repo.listRuns(harness.item.id)[0]!;
+
+    expect(await harness.worker().cancel(harness.item.id)).toBe(false);
+    expect(harness.repo.getCodingWorkspaceByRun(run.id)?.status).toBe("review_pending");
+    expect(harness.repo.listReviews(harness.item.id)).toEqual([
+      expect.objectContaining({ action: "git.apply", status: "pending" }),
+    ]);
+  });
+
+  it("settles an interrupted Git apply only when the reviewed result is already the target HEAD", async () => {
+    const harness = codingCursorHarness();
+    await harness.worker().tick();
+    const review = harness.repo.listReviews(harness.item.id)[0]!;
+    const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
+    harness.repo.markGitApplyMutationStarted(review.id, claim.token);
+    const resultCommit = (review.payload as { result_commit: string }).result_commit;
+    const git = {
+      async run(_cwd: string, args: readonly string[]) {
+        if (args[0] === "status") return { stdout: "", stderr: "" };
+        if (args[0] === "symbolic-ref") return { stdout: "main\n", stderr: "" };
+        if (args[0] === "rev-parse") return { stdout: `${resultCommit}\n`, stderr: "" };
+        throw new Error(`Unexpected recovery Git command: ${args.join(" ")}`);
+      },
+    };
+
+    expect(await harness.worker({ git }).tick()).toBe(true);
+
+    expect(harness.repo.getReview(review.id)?.status).toBe("approved");
+    expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("applied");
+    expect(harness.repo.getWorkItem(harness.item.id)?.state).toBe("completed");
+    expect(harness.repo.listGitApplyMutationClaims()).toEqual([]);
+    expect(harness.retireCalls).toBe(1);
+    expect(harness.requests).toHaveLength(1);
+  });
+
+  it("retains an uncertain started Git apply claim without repeating the merge", async () => {
+    const harness = codingCursorHarness();
+    await harness.worker().tick();
+    const review = harness.repo.listReviews(harness.item.id)[0]!;
+    const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
+    harness.repo.markGitApplyMutationStarted(review.id, claim.token);
+    const commands: string[][] = [];
+    const git = {
+      async run(_cwd: string, args: readonly string[]) {
+        commands.push([...args]);
+        if (args[0] === "status") return { stdout: "", stderr: "" };
+        if (args[0] === "symbolic-ref") return { stdout: "main\n", stderr: "" };
+        if (args[0] === "rev-parse") return { stdout: `${"b".repeat(40)}\n`, stderr: "" };
+        throw new Error(`Unexpected recovery Git command: ${args.join(" ")}`);
+      },
+    };
+
+    await harness.worker({ git }).tick();
+
+    expect(commands.some((args) => args[0] === "merge")).toBe(false);
+    expect(harness.repo.getReview(review.id)?.status).toBe("pending");
+    expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("review_pending");
+    expect(harness.repo.listGitApplyMutationClaims()).toEqual([
+      expect.objectContaining({ reviewId: review.id, token: claim.token }),
+    ]);
+  });
+
+  it("retries only applied-worktree retirement after restart", async () => {
+    const harness = codingCursorHarness();
+    await harness.worker().tick();
+    const review = harness.repo.listReviews(harness.item.id)[0]!;
+    const claim = harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding).claim;
+    harness.repo.markGitApplyMutationStarted(review.id, claim.token);
+    harness.repo.settleGitApplyReview(review.id, review.payloadHash, claim.token, "test", review.binding);
+
+    expect(await harness.worker().tick()).toBe(true);
+
+    expect(harness.retireCalls).toBe(1);
+    expect(harness.requests).toHaveLength(1);
+    expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("applied");
+  });
+
+  it("releases only a stale unstarted Git apply claim whose review is still pending", async () => {
+    const harness = codingCursorHarness();
+    await harness.worker().tick();
+    const review = harness.repo.listReviews(harness.item.id)[0]!;
+    harness.repo.claimGitApplyReview(review.id, review.payloadHash, review.binding);
+    harness.database.prepare("UPDATE reviews SET mutation_claimed_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", review.id);
+
+    await harness.worker({ timeoutMs: 1 }).tick();
+
+    expect(harness.repo.listGitApplyMutationClaims()).toEqual([]);
+    expect(harness.repo.getReview(review.id)?.status).toBe("pending");
+    expect(harness.repo.getCodingWorkspaceByRun(review.runId!)?.status).toBe("review_pending");
+  });
+
+  it("blocks a persisted prepared workspace that fails restart verification before Cursor launches", async () => {
+    const harness = codingCursorHarness({ prepareError: "Coding worktree HEAD changed" });
+    const claim = harness.repo.claimNext({ leaseMs: 1 })!;
+    createExistingRunDirectories(harness.directory, claim.run.id);
+    harness.repo.createCodingWorkspace({
+      runId: claim.run.id,
+      workItemId: harness.item.id,
+      repositoryId: "agentos-test",
+      repositoryIdentity: `sha256:${"a".repeat(64)}`,
+      baseRef: "main",
+      baseCommit: "b".repeat(40),
+      targetBranch: "main",
+      branchName: `agentos/${claim.run.id}`,
+      worktreePath: join(harness.directory, "runs", claim.run.id, "worktree"),
+      status: "prepared",
+      createdAt: "2026-08-21T00:00:00.000Z",
+      updatedAt: "2026-08-21T00:00:00.000Z",
+    });
+    harness.database.prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", claim.run.id);
+
+    await harness.worker().tick();
+
+    expect(harness.requests).toEqual([]);
+    expect(harness.repo.getCodingWorkspaceByRun(claim.run.id)?.status).toBe("blocked");
   });
 
   it("keeps the run lease while a slow coding finalizer settles the protected review", async () => {

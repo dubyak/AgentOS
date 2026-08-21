@@ -518,6 +518,16 @@ export async function runCli(
       }
       throw new Error("Usage: agentos repository <register --json -|list>");
     }
+    case "workspace": {
+      if (args.length !== 2 || args[0] !== "abandon") {
+        throw new Error("Usage: agentos workspace abandon <run-id>");
+      }
+      writeJson(io, await withRepositoryAsync(async (repository) => {
+        await new CodingWorktree(repository).abandon({ runId: args[1]! });
+        return repository.getCodingWorkspaceByRun(args[1]!)!;
+      }));
+      return 0;
+    }
     case "list":
       writeJson(io, withRepository((repository) => repository.listWorkItems()));
       return 0;
@@ -583,7 +593,7 @@ export async function runCli(
       return doctor(io, dependencies);
     default:
       io.stderr.write(
-        "Usage: agentos <start|open|login|repository|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
+        "Usage: agentos <start|open|login|repository|workspace|capture-article|ingest|list|show|ready|approve|reject|cancel|doctor>\n",
       );
       return 1;
   }

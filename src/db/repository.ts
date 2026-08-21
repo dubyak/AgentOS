@@ -1308,6 +1308,12 @@ export class AgentRepository {
     return row ? mapCodingWorkspace(row) : undefined;
   }
 
+  listAppliedCodingWorkspaces(): CodingWorkspaceRecord[] {
+    return this.database.prepare("SELECT * FROM coding_workspaces WHERE status = 'applied' ORDER BY created_at, run_id")
+      .all()
+      .map(mapCodingWorkspace);
+  }
+
   settleCodingWorkspace(
     runId: string,
     update: Pick<CodingWorkspaceRecord, "status"> & Partial<Pick<

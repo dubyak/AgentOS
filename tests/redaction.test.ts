@@ -38,4 +38,16 @@ describe("redactForPersistence", () => {
       observation: { result: { output: "[REDACTED]" } },
     });
   });
+
+  it("redacts credential-like Cursor output, review payload, and evidence", () => {
+    expect(redactForPersistence({
+      output: "Bearer cursor-output-secret",
+      payload: { result: "sk-cursor-payload" },
+      evidence: "authorization=ghp_cursor-evidence",
+    })).toEqual({
+      output: "Bearer [REDACTED]",
+      payload: { result: "[REDACTED]" },
+      evidence: "[REDACTED]",
+    });
+  });
 });
