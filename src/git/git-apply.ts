@@ -48,6 +48,18 @@ const resultMetadataSchema = evidenceMetadataSchema.extend({
   result_contract_sha256: z.string(),
 });
 
+const indexLockProofSchema = z.object({
+  version: z.literal(1),
+  review_id: z.string(),
+  payload_hash: z.string(),
+  claim_token_sha256: z.string(),
+  repository_identity: z.string(),
+  target_branch: z.string(),
+  base_commit: z.string(),
+  result_commit: z.string(),
+  index_sha256: z.string(),
+});
+
 const referenceTransactionHook = `#!/bin/sh
 expected_old=$(git config --get agentos.expectedOld) || exit 1
 expected_new=$(git config --get agentos.expectedNew) || exit 1
@@ -70,19 +82,35 @@ function sha256(value: Buffer): string {
   return `sha256:${createHash("sha256").update(value).digest("hex")}`;
 }
 
-function readImmutable(path: string): Buffer {
+function readPhysical(path: string): { bytes: Buffer; mode: number } {
   let descriptor: number | undefined;
   try {
-    if (lstatSync(path).isSymbolicLink()) throw new Error("Git apply artifact is not a physical file");
+    if (lstatSync(path).isSymbolicLink()) throw new Error("Git apply file is not physical");
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     const status = fstatSync(descriptor);
-    if (!status.isFile() || (status.mode & 0o777) !== 0o400) {
-      throw new Error("Git apply artifact is not immutable");
-    }
-    return readFileSync(descriptor);
+    if (!status.isFile()) throw new Error("Git apply file is not physical");
+    return { bytes: readFileSync(descriptor), mode: status.mode & 0o777 };
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
+}
+
+function readImmutable(path: string): Buffer {
+  const file = readPhysical(path);
+  if (file.mode !== 0o400) throw new Error("Git apply artifact is not immutable");
+  return file.bytes;
+}
+
+function nullFields(output: Buffer): Buffer[] {
+  const fields: Buffer[] = [];
+  let start = 0;
+  for (let index = 0; index < output.length; index += 1) {
+    if (output[index] !== 0) continue;
+    if (index > start) fields.push(output.subarray(start, index));
+    start = index + 1;
+  }
+  if (start < output.length) fields.push(output.subarray(start));
+  return fields;
 }
 
 export interface GitApplyBindingValidationInput {
@@ -90,7 +118,7 @@ export interface GitApplyBindingValidationInput {
   payloadHash: string;
   claimToken: string;
   mutationStarted: boolean;
-  primary: "base" | "result";
+  primary: "base" | "result" | "ref_result_index_base";
 }
 
 export interface ValidatedGitApplyBinding {
@@ -98,6 +126,63 @@ export interface ValidatedGitApplyBinding {
   payload: GitApplyPayload;
   registered: RepositoryCatalogEntry;
   databaseSnapshot: GitApplyDatabaseSnapshot;
+}
+
+function indexLockProof(
+  validated: ValidatedGitApplyBinding,
+  claimToken: string,
+  indexBytes: Buffer,
+) {
+  return {
+    version: 1 as const,
+    review_id: validated.review.id,
+    payload_hash: validated.review.payloadHash,
+    claim_token_sha256: sha256(Buffer.from(claimToken)),
+    repository_identity: validated.payload.repository_identity,
+    target_branch: validated.payload.target_branch,
+    base_commit: validated.payload.base_commit,
+    result_commit: validated.payload.result_commit,
+    index_sha256: sha256(indexBytes),
+  };
+}
+
+async function gitIndexPath(git: GitCommandRunner, repositoryPath: string): Promise<string> {
+  return (await git.run(repositoryPath, [
+    "rev-parse", "--path-format=absolute", "--git-path", "index",
+  ])).stdout.trim();
+}
+
+async function synchronizePrimaryCheckout(
+  git: GitCommandRunner,
+  validated: ValidatedGitApplyBinding,
+  indexPath: string,
+  indexLock: string,
+): Promise<void> {
+  const repositoryPath = validated.registered.canonicalPath;
+  const [branch, head, target, indexChanges, worktreeChanges, untracked] = await Promise.all([
+    git.run(repositoryPath, ["symbolic-ref", "--short", "HEAD"]),
+    git.run(repositoryPath, ["rev-parse", "HEAD"]),
+    git.run(repositoryPath, ["rev-parse", `refs/heads/${validated.payload.target_branch}`]),
+    git.run(repositoryPath, ["diff", "--cached", "--name-only", validated.payload.base_commit, "--"]),
+    git.run(repositoryPath, ["diff", "--name-only", "--"]),
+    git.run(repositoryPath, ["ls-files", "--others", "--exclude-standard"]),
+  ]);
+  if (
+    branch.stdout.trim() !== validated.payload.target_branch
+    || head.stdout.trim() !== validated.payload.result_commit
+    || target.stdout.trim() !== validated.payload.result_commit
+    || indexChanges.stdout.length !== 0
+    || worktreeChanges.stdout.length !== 0
+    || untracked.stdout.length !== 0
+  ) {
+    throw new Error("Git apply primary checkout changed before synchronization");
+  }
+  const env = { ...process.env, GIT_INDEX_FILE: indexLock, GIT_WORK_TREE: repositoryPath };
+  await git.run(repositoryPath, ["update-index", "--refresh"], { env });
+  await git.run(repositoryPath, [
+    "read-tree", "-m", "-u", validated.payload.base_commit, validated.payload.result_commit,
+  ], { env });
+  renameSync(indexLock, indexPath);
 }
 
 export class GitApplyBindingValidator {
@@ -145,6 +230,7 @@ export class GitApplyBindingValidator {
       throw new Error("Git apply repository catalog binding changed");
     }
     await this.inspector.assertCurrent(registered);
+    await this.assertNoExternalFilters(registered.canonicalPath, payload.base_commit, payload.result_commit);
 
     const run = this.repository.listRuns(review.workItemId).find(({ id }) => id === runId);
     const reviewStage = this.repository.listRunStages(runId).find(({ stageKey }) => stageKey === "review");
@@ -272,8 +358,29 @@ export class GitApplyBindingValidator {
   private async assertPrimary(
     repositoryPath: string,
     payload: GitApplyPayload,
-    primary: "base" | "result",
+    primary: "base" | "result" | "ref_result_index_base",
   ): Promise<void> {
+    if (primary === "ref_result_index_base") {
+      const [branch, head, target, indexChanges, worktreeChanges, untracked] = await Promise.all([
+        this.git.run(repositoryPath, ["symbolic-ref", "--short", "HEAD"]),
+        this.git.run(repositoryPath, ["rev-parse", "HEAD"]),
+        this.git.run(repositoryPath, ["rev-parse", `refs/heads/${payload.target_branch}`]),
+        this.git.run(repositoryPath, ["diff", "--cached", "--name-only", payload.base_commit, "--"]),
+        this.git.run(repositoryPath, ["diff", "--name-only", "--"]),
+        this.git.run(repositoryPath, ["ls-files", "--others", "--exclude-standard"]),
+      ]);
+      if (
+        branch.stdout.trim() !== payload.target_branch
+        || head.stdout.trim() !== payload.result_commit
+        || target.stdout.trim() !== payload.result_commit
+        || indexChanges.stdout.length !== 0
+        || worktreeChanges.stdout.length !== 0
+        || untracked.stdout.length !== 0
+      ) {
+        throw new Error("Git apply interrupted checkout state changed");
+      }
+      return;
+    }
     const status = await this.git.run(repositoryPath, [
       "status", "--porcelain=v2", "--untracked-files=all",
     ]);
@@ -287,6 +394,47 @@ export class GitApplyBindingValidator {
     const expected = primary === "base" ? payload.base_commit : payload.result_commit;
     if (head.stdout.trim() !== expected || target.stdout.trim() !== expected) {
       throw new Error(`Git apply ${primary} commit changed`);
+    }
+  }
+
+  private async assertNoExternalFilters(
+    repositoryPath: string,
+    baseCommit: string,
+    resultCommit: string,
+  ): Promise<void> {
+    const root = mkdtempSync(join(tmpdir(), "agentos-git-filter-check-"));
+    const env = { ...process.env, GIT_INDEX_FILE: join(root, "index") };
+    try {
+      for (const commit of [baseCommit, resultCommit]) {
+        await this.git.run(repositoryPath, ["read-tree", commit], { env });
+        const paths = (await this.git.runBuffer(repositoryPath, ["ls-files", "--cached", "-z", "--"], { env })).stdout;
+        if (paths.length === 0) continue;
+        const output = (await this.git.runBuffer(
+          repositoryPath,
+          ["check-attr", "--cached", "-z", "--stdin", "filter"],
+          { env, stdin: paths },
+        )).stdout;
+        const pathFields = nullFields(paths);
+        const attributeFields = nullFields(output);
+        if (attributeFields.length !== pathFields.length * 3) {
+          throw new Error("Git apply filter attribute evidence is invalid");
+        }
+        for (let index = 0; index < pathFields.length; index += 1) {
+          const offset = index * 3;
+          if (
+            !attributeFields[offset]!.equals(pathFields[index]!)
+            || attributeFields[offset + 1]!.toString("ascii") !== "filter"
+          ) {
+            throw new Error("Git apply filter attribute evidence is invalid");
+          }
+          const value = attributeFields[offset + 2]!.toString("ascii");
+          if (value !== "unspecified" && value !== "unset") {
+            throw new Error("Repository paths use an external Git filter");
+          }
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   }
 
@@ -359,7 +507,7 @@ export class GitApplyAction {
         validated.databaseSnapshot,
       );
       mutationStarted = true;
-      await this.mergeReviewedCommit(validated);
+      await this.mergeReviewedCommit(validated, claimToken);
       try {
         validated = await this.validator.validate({
           reviewId,
@@ -421,14 +569,16 @@ export class GitApplyAction {
     }
   }
 
-  private async mergeReviewedCommit(validated: ValidatedGitApplyBinding): Promise<void> {
+  private async mergeReviewedCommit(validated: ValidatedGitApplyBinding, claimToken: string): Promise<void> {
     const hookDirectory = mkdtempSync(join(tmpdir(), "agentos-git-apply-hook-"));
     const hookPath = join(hookDirectory, "reference-transaction");
     const markerPath = join(hookDirectory, "accepted");
     const temporaryIndex = join(hookDirectory, "index");
     const temporaryWorkTree = join(hookDirectory, "worktree");
     let indexLock: string | undefined;
+    let indexLockProofPath: string | undefined;
     let ownsIndexLock = false;
+    let ownsIndexLockProof = false;
     try {
       chmodSync(hookDirectory, 0o700);
       mkdirSync(temporaryWorkTree, { mode: 0o700 });
@@ -441,12 +591,18 @@ export class GitApplyAction {
       await this.git.run(validated.registered.canonicalPath, [
         "read-tree", "--reset", "-u", validated.payload.base_commit,
       ], { env: temporaryEnvironment });
-      const indexPath = (await this.git.run(validated.registered.canonicalPath, [
-        "rev-parse", "--path-format=absolute", "--git-path", "index",
-      ])).stdout.trim();
+      const indexPath = await gitIndexPath(this.git, validated.registered.canonicalPath);
       indexLock = `${indexPath}.lock`;
       copyFileSync(indexPath, indexLock, constants.COPYFILE_EXCL);
       ownsIndexLock = true;
+      indexLockProofPath = `${indexLock}.agentos-proof`;
+      writeFileSync(
+        indexLockProofPath,
+        `${JSON.stringify(indexLockProof(validated, claimToken, readPhysical(indexLock).bytes))}\n`,
+        { encoding: "utf8", flag: "wx", mode: 0o600 },
+      );
+      chmodSync(indexLockProofPath, 0o400);
+      ownsIndexLockProof = true;
       await this.git.run(validated.registered.canonicalPath, [
         "-c", `core.hooksPath=${hookDirectory}`,
         "-c", `agentos.expectedOld=${validated.payload.base_commit}`,
@@ -458,41 +614,56 @@ export class GitApplyAction {
       if (!existsSync(markerPath) || readFileSync(markerPath, "utf8") !== "accepted\n") {
         throw new Error("Git apply target transaction was not observed");
       }
-      await this.synchronizePrimaryCheckout(validated, indexPath, indexLock);
+      await synchronizePrimaryCheckout(this.git, validated, indexPath, indexLock);
       ownsIndexLock = false;
+      rmSync(indexLockProofPath);
+      ownsIndexLockProof = false;
     } finally {
+      if (ownsIndexLockProof && indexLockProofPath !== undefined) rmSync(indexLockProofPath, { force: true });
       if (ownsIndexLock && indexLock !== undefined) rmSync(indexLock, { force: true });
       rmSync(hookDirectory, { recursive: true, force: true });
     }
   }
+}
 
-  private async synchronizePrimaryCheckout(
-    validated: ValidatedGitApplyBinding,
-    indexPath: string,
-    indexLock: string,
-  ): Promise<void> {
-    const repositoryPath = validated.registered.canonicalPath;
-    const [branch, head, target, indexChanges, worktreeChanges, untracked] = await Promise.all([
-      this.git.run(repositoryPath, ["symbolic-ref", "--short", "HEAD"]),
-      this.git.run(repositoryPath, ["rev-parse", "HEAD"]),
-      this.git.run(repositoryPath, ["rev-parse", `refs/heads/${validated.payload.target_branch}`]),
-      this.git.run(repositoryPath, ["diff", "--cached", "--name-only", validated.payload.base_commit, "--"]),
-      this.git.run(repositoryPath, ["diff", "--name-only", "--"]),
-      this.git.run(repositoryPath, ["ls-files", "--others", "--exclude-standard"]),
-    ]);
-    if (
-      branch.stdout.trim() !== validated.payload.target_branch
-      || head.stdout.trim() !== validated.payload.result_commit
-      || target.stdout.trim() !== validated.payload.result_commit
-      || indexChanges.stdout.length !== 0
-      || worktreeChanges.stdout.length !== 0
-      || untracked.stdout.length !== 0
-    ) {
-      throw new Error("Git apply primary checkout changed before synchronization");
+export class GitApplyRecovery {
+  private readonly validator: GitApplyBindingValidator;
+
+  constructor(
+    repository: AgentRepository,
+    private readonly git = new GitCommandRunner(),
+  ) {
+    this.validator = new GitApplyBindingValidator(repository, git);
+  }
+
+  async repair(input: {
+    reviewId: string;
+    payloadHash: string;
+    claimToken: string;
+  }): Promise<ValidatedGitApplyBinding> {
+    const validated = await this.validator.validate({
+      ...input,
+      mutationStarted: true,
+      primary: "ref_result_index_base",
+    });
+    const indexPath = await gitIndexPath(this.git, validated.registered.canonicalPath);
+    const indexLock = `${indexPath}.lock`;
+    const proofPath = `${indexLock}.agentos-proof`;
+    const indexBytes = readPhysical(indexPath).bytes;
+    const lockBytes = readPhysical(indexLock).bytes;
+    if (!lockBytes.equals(indexBytes)) throw new Error("Git apply recovery index lock changed");
+    const proof = indexLockProofSchema.parse(JSON.parse(readImmutable(proofPath).toString("utf8")));
+    const expected = indexLockProof(validated, input.claimToken, lockBytes);
+    if (JSON.stringify(proof) !== JSON.stringify(expected)) {
+      throw new Error("Git apply recovery index lock proof changed");
     }
-    await this.git.run(repositoryPath, [
-      "read-tree", "-m", "-u", validated.payload.base_commit, validated.payload.result_commit,
-    ], { env: { ...process.env, GIT_INDEX_FILE: indexLock, GIT_WORK_TREE: repositoryPath } });
-    renameSync(indexLock, indexPath);
+
+    await synchronizePrimaryCheckout(this.git, validated, indexPath, indexLock);
+    rmSync(proofPath);
+    return this.validator.validate({
+      ...input,
+      mutationStarted: true,
+      primary: "result",
+    });
   }
 }

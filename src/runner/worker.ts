@@ -27,7 +27,7 @@ import { redactForPersistence, sensitiveEnvironmentValues } from "../core/redact
 import { decideSideEffect } from "../core/side-effect-policy.js";
 import { CodingWorktree } from "../git/coding-worktree.js";
 import type { CodingWorkspaceRecord, GitApplyPayload } from "../git/contracts.js";
-import { GitApplyBindingValidator } from "../git/git-apply.js";
+import { GitApplyBindingValidator, GitApplyRecovery } from "../git/git-apply.js";
 import {
   AgentRepository,
   RunAttemptNotActiveError,
@@ -112,6 +112,7 @@ export interface WorkerOptions {
   recoverProcess?: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   codingWorktree?: CodingWorktree;
   gitApplyBindingValidator?: Pick<GitApplyBindingValidator, "validate">;
+  gitApplyRecovery?: Pick<GitApplyRecovery, "repair">;
   onError?: (message: string) => void;
 }
 
@@ -566,6 +567,7 @@ export class Worker {
   private readonly articleWorkflow: ArticleWorkflow;
   private readonly codingWorktree: CodingWorktree | undefined;
   private readonly gitApplyBindingValidator: Pick<GitApplyBindingValidator, "validate">;
+  private readonly gitApplyRecovery: Pick<GitApplyRecovery, "repair">;
   private readonly recoverProcess: (identity: ProcessIdentity) => Promise<ProcessRecoveryOutcome>;
   private readonly onError: ((message: string) => void) | undefined;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -600,6 +602,7 @@ export class Worker {
     this.codingWorktree = options.codingWorktree;
     this.gitApplyBindingValidator = options.gitApplyBindingValidator
       ?? new GitApplyBindingValidator(repository);
+    this.gitApplyRecovery = options.gitApplyRecovery ?? new GitApplyRecovery(repository);
     this.recoverProcess = options.recoverProcess ?? terminateOwnedProcessGroup;
     this.onError = options.onError;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1) {
@@ -1370,13 +1373,22 @@ export class Worker {
       const review = this.repository.getReview(claim.reviewId);
       try {
         if (review === undefined) throw new Error("Git apply recovery review is missing");
-        const validated = await this.gitApplyBindingValidator.validate({
-          reviewId: claim.reviewId,
-          payloadHash: review.payloadHash,
-          claimToken: claim.token,
-          mutationStarted: true,
-          primary: "result",
-        });
+        let validated;
+        try {
+          validated = await this.gitApplyBindingValidator.validate({
+            reviewId: claim.reviewId,
+            payloadHash: review.payloadHash,
+            claimToken: claim.token,
+            mutationStarted: true,
+            primary: "result",
+          });
+        } catch {
+          validated = await this.gitApplyRecovery.repair({
+            reviewId: claim.reviewId,
+            payloadHash: review.payloadHash,
+            claimToken: claim.token,
+          });
+        }
         this.repository.settleGitApplyReview(
           validated.review.id,
           validated.review.payloadHash,

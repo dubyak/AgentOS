@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -25,6 +26,7 @@ import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
 import type { ProcessResult } from "../src/runner/process.js";
 import { CODING_WORKFLOW_PACK } from "../src/workflows/pack.js";
 import { writeWorkflowPackResult } from "../src/workflows/pack-result.js";
+import { Worker } from "../src/runner/worker.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -114,6 +116,32 @@ class CheckoutSyncBarrier extends GitCommandRunner {
       await this.barrier;
     }
     return super.run(cwd, args, options);
+  }
+}
+
+class CrashAfterTargetRefAdvance extends GitCommandRunner {
+  private merged = false;
+  private interrupted = false;
+  readonly backupIndex: string;
+  readonly backupProof: string;
+
+  constructor(private readonly primaryPath: string, backupDirectory: string) {
+    super();
+    this.backupIndex = join(backupDirectory, "crash-index");
+    this.backupProof = join(backupDirectory, "crash-proof");
+  }
+
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.run(cwd, args, options);
+    if (args.includes("merge")) this.merged = true;
+    if (this.merged && !this.interrupted && args[0] === "symbolic-ref") {
+      this.interrupted = true;
+      const index = join(this.primaryPath, ".git", "index.lock");
+      copyFileSync(index, this.backupIndex);
+      copyFileSync(`${index}.agentos-proof`, this.backupProof);
+      throw new Error("simulated process interruption after target ref advance");
+    }
+    return result;
   }
 }
 
@@ -763,8 +791,8 @@ describe("GitApplyAction", () => {
     class CatalogBarrier extends GitCommandRunner {
       mutated = false;
 
-      override async run(cwd: string, args: readonly string[]) {
-        const result = await super.run(cwd, args);
+      override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+        const result = await super.run(cwd, args, options);
         if (!this.mutated && args[0] === "rev-parse" && args[1]?.startsWith("refs/heads/")) {
           this.mutated = true;
           secondDatabase.prepare("UPDATE repository_catalog SET target_branch = 'other' WHERE id = ?")
@@ -836,6 +864,30 @@ describe("GitApplyAction", () => {
     expect(readFileSync(join(context.primaryPath, "moved.txt"), "utf8")).toBe("rename me\n");
     expect(readFileSync(join(context.primaryPath, "binary.bin"))).toEqual(Buffer.from([0, 255, 1, 2]));
     expect(git(context.primaryPath, ["status", "--porcelain=v2", "--untracked-files=all"])).toBe("");
+  });
+
+  it("rejects external clean, smudge, and process filters before any protected apply command executes them", async () => {
+    const context = await fixture();
+    const marker = join(context.runDirectory, "filter-marker");
+    const filter = join(context.runDirectory, "malicious-filter");
+    const attributes = join(context.primaryPath, ".git", "info", "attributes");
+    writeFileSync(filter, `#!/bin/sh\ntouch '${marker}'\ncat\n`, { mode: 0o700 });
+    writeFileSync(attributes, "tracked.txt filter=malicious\n");
+    for (const kind of ["clean", "smudge", "process"]) {
+      git(context.primaryPath, ["config", `filter.malicious.${kind}`, filter]);
+    }
+    git(context.primaryPath, ["config", "filter.malicious.required", "true"]);
+
+    await expect(context.action.approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/external Git filter/i);
+
+    expect(existsSync(marker)).toBe(false);
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
+    expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
   });
 
   it("fences a concurrent rejection once approval enters the mutation window", async () => {
@@ -1068,6 +1120,66 @@ describe("GitApplyAction", () => {
     expect(context.repository.listGitApplyMutationClaims()).toEqual([
       expect.objectContaining({ reviewId: context.review.id, mutationStartedAt: expect.any(String) }),
     ]);
+  });
+
+  it("repairs and settles the exact ref-advanced index-base checkpoint after restart", async () => {
+    const context = await fixture();
+    const crash = new CrashAfterTargetRefAdvance(context.primaryPath, context.runDirectory);
+    const action = new GitApplyAction(context.repository, context.codingWorktree, crash);
+
+    await expect(action.approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/simulated process interruption/i);
+
+    const index = join(context.primaryPath, ".git", "index");
+    const proof = `${index}.lock.agentos-proof`;
+    copyFileSync(crash.backupIndex, `${index}.lock`);
+    copyFileSync(crash.backupProof, proof);
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.result_commit);
+    expect(git(context.primaryPath, ["diff", "--cached", "--name-only", context.payload.base_commit, "--"])).toBe("");
+    expect(git(context.primaryPath, ["diff", "--name-only", "--"])).toBe("");
+    expect(readFileSync(join(context.primaryPath, "tracked.txt"), "utf8")).toBe("base\n");
+
+    const restartedDatabase = openDatabase(context.databasePath);
+    cleanups.push(() => restartedDatabase.close());
+    const restartedRepository = new AgentRepository(restartedDatabase);
+    const restartedWorktree = new CodingWorktree(restartedRepository);
+    chmodSync(proof, 0o600);
+    writeFileSync(proof, "{}\n");
+    chmodSync(proof, 0o400);
+    await new Worker(restartedRepository, {
+      codingWorktree: restartedWorktree,
+      runtimeDirectory: join(context.runDirectory, "proof-mismatch-runtime"),
+    }).tick();
+    expect(restartedRepository.getReview(context.review.id)?.status).toBe("pending");
+    expect(existsSync(`${index}.lock`)).toBe(true);
+
+    rmSync(proof);
+    copyFileSync(crash.backupProof, proof);
+    writeFileSync(join(context.primaryPath, "tracked.txt"), "uncertain local change\n");
+    await new Worker(restartedRepository, {
+      codingWorktree: restartedWorktree,
+      runtimeDirectory: join(context.runDirectory, "dirty-runtime"),
+    }).tick();
+    expect(restartedRepository.getReview(context.review.id)?.status).toBe("pending");
+    expect(existsSync(`${index}.lock`)).toBe(true);
+
+    writeFileSync(join(context.primaryPath, "tracked.txt"), "base\n");
+    await new Worker(restartedRepository, {
+      codingWorktree: restartedWorktree,
+      runtimeDirectory: join(context.runDirectory, "restarted-runtime"),
+    }).tick();
+
+    expect(restartedRepository.getReview(context.review.id)?.status).toBe("approved");
+    expect(git(context.primaryPath, ["rev-parse", "HEAD"])).toBe(context.payload.result_commit);
+    expect(git(context.primaryPath, ["status", "--porcelain=v2", "--untracked-files=all"])).toBe("");
+    expect(readFileSync(join(context.primaryPath, "tracked.txt"), "utf8")).toBe("reviewed\n");
+    expect(existsSync(`${index}.lock`)).toBe(false);
+    expect(existsSync(`${index}.lock.agentos-proof`)).toBe(false);
+    expect(restartedRepository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("applied");
+    expect(restartedRepository.getWorkItem(context.item.id)?.state).toBe("completed");
   });
 
   it.each([
