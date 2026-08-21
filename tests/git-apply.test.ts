@@ -1,6 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,7 +18,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { CodingWorktree } from "../src/git/coding-worktree.js";
-import { GitCommandRunner } from "../src/git/command.js";
+import { GitCommandRunner, type GitCommandOptions } from "../src/git/command.js";
 import { GitApplyAction, GitApplyBindingValidator } from "../src/git/git-apply.js";
 import { RepositoryInspector } from "../src/git/repository-inspector.js";
 import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
@@ -46,12 +55,12 @@ class FailingRetirement extends CodingWorktree {
 }
 
 class FailedPostMergeVerification extends GitCommandRunner {
-  private merged = false;
+  private synchronized = false;
 
-  override async run(cwd: string, args: readonly string[]) {
-    const result = await super.run(cwd, args);
-    if (args.includes("merge")) this.merged = true;
-    if (this.merged && args[0] === "rev-parse" && args[1] === "HEAD") {
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.run(cwd, args, options);
+    if (args[0] === "read-tree" && args.includes("-m")) this.synchronized = true;
+    if (this.synchronized && args[0] === "rev-parse" && args[1] === "HEAD") {
       return { ...result, stdout: `${"0".repeat(40)}\n` };
     }
     return result;
@@ -74,16 +83,41 @@ class MergeBarrier extends GitCommandRunner {
     this.releaseBarrier();
   }
 
-  override async run(cwd: string, args: readonly string[]) {
-    if (args.includes("merge")) {
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    if (args[0] === "rev-parse" && args.includes("--git-path") && args.at(-1) === "index") {
       this.enter();
       await this.barrier;
     }
-    return super.run(cwd, args);
+    return super.run(cwd, args, options);
   }
 }
 
-async function fixture(options: { binary?: boolean; yolo?: boolean } = {}) {
+class CheckoutSyncBarrier extends GitCommandRunner {
+  readonly entered: Promise<void>;
+  private enter!: () => void;
+  private releaseBarrier!: () => void;
+  private readonly barrier: Promise<void>;
+
+  constructor() {
+    super();
+    this.entered = new Promise((resolve) => { this.enter = resolve; });
+    this.barrier = new Promise((resolve) => { this.releaseBarrier = resolve; });
+  }
+
+  release(): void {
+    this.releaseBarrier();
+  }
+
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    if (args[0] === "read-tree" && args.includes("-m")) {
+      this.enter();
+      await this.barrier;
+    }
+    return super.run(cwd, args, options);
+  }
+}
+
+async function fixture(options: { binary?: boolean; structural?: boolean; yolo?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "agentos-git-apply-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const primaryPath = join(root, "repository");
@@ -94,7 +128,12 @@ async function fixture(options: { binary?: boolean; yolo?: boolean } = {}) {
   git(primaryPath, ["config", "user.name", "AgentOS Test"]);
   git(primaryPath, ["config", "user.email", "agentos@example.test"]);
   writeFileSync(join(primaryPath, "tracked.txt"), "base\n");
-  git(primaryPath, ["add", "tracked.txt"]);
+  if (options.structural) {
+    writeFileSync(join(primaryPath, "deleted.txt"), "delete me\n");
+    writeFileSync(join(primaryPath, "renamed.txt"), "rename me\n");
+    writeFileSync(join(primaryPath, "binary.bin"), Buffer.from([0, 1, 2]));
+  }
+  git(primaryPath, ["add", options.structural ? "." : "tracked.txt"]);
   git(primaryPath, ["commit", "-m", "initial"]);
 
   const databasePath = join(root, "agentos.sqlite");
@@ -141,6 +180,11 @@ async function fixture(options: { binary?: boolean; yolo?: boolean } = {}) {
   });
   writeFileSync(join(workspace.worktreePath, "tracked.txt"), "reviewed\n");
   if (options.binary) writeFileSync(join(workspace.worktreePath, "binary.bin"), Buffer.from([0, 255, 1, 2]));
+  if (options.structural) {
+    rmSync(join(workspace.worktreePath, "deleted.txt"));
+    renameSync(join(workspace.worktreePath, "renamed.txt"), join(workspace.worktreePath, "moved.txt"));
+    writeFileSync(join(workspace.worktreePath, "binary.bin"), Buffer.from([0, 255, 1, 2]));
+  }
   const evidence = await codingWorktree.finalize({ runId: claim.run.id });
 
   const profile = defaultProfileRegistry.resolve({
@@ -782,6 +826,18 @@ describe("GitApplyAction", () => {
     expect(readFileSync(join(context.primaryPath, "binary.bin"))).toEqual(Buffer.from([0, 255, 1, 2]));
   });
 
+  it("synchronizes reviewed deletions, renames, and binary changes after the target ref advances", async () => {
+    const context = await fixture({ structural: true });
+
+    await context.action.approve(context.review.id, context.review.payloadHash, "local-user");
+
+    expect(existsSync(join(context.primaryPath, "deleted.txt"))).toBe(false);
+    expect(existsSync(join(context.primaryPath, "renamed.txt"))).toBe(false);
+    expect(readFileSync(join(context.primaryPath, "moved.txt"), "utf8")).toBe("rename me\n");
+    expect(readFileSync(join(context.primaryPath, "binary.bin"))).toEqual(Buffer.from([0, 255, 1, 2]));
+    expect(git(context.primaryPath, ["status", "--porcelain=v2", "--untracked-files=all"])).toBe("");
+  });
+
   it("fences a concurrent rejection once approval enters the mutation window", async () => {
     const context = await fixture();
     const barrier = new MergeBarrier();
@@ -835,6 +891,8 @@ describe("GitApplyAction", () => {
   it("fences a primary branch switch after final validation without advancing the wrong branch", async () => {
     const context = await fixture();
     git(context.primaryPath, ["branch", "other", context.payload.base_commit]);
+    const baseIndex = git(context.primaryPath, ["ls-files", "--stage"]);
+    const baseFile = readFileSync(join(context.primaryPath, "tracked.txt"));
     const barrier = new MergeBarrier();
     const approval = new GitApplyAction(context.repository, context.codingWorktree, barrier).approve(
       context.review.id,
@@ -849,6 +907,10 @@ describe("GitApplyAction", () => {
     await expect(approval).rejects.toThrow();
     expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
     expect(git(context.primaryPath, ["rev-parse", "refs/heads/other"])).toBe(context.payload.base_commit);
+    expect(git(context.primaryPath, ["symbolic-ref", "--short", "HEAD"])).toBe("other");
+    expect(git(context.primaryPath, ["ls-files", "--stage"])).toBe(baseIndex);
+    expect(git(context.primaryPath, ["status", "--porcelain=v2", "--untracked-files=all"])).toBe("");
+    expect(readFileSync(join(context.primaryPath, "tracked.txt"))).toEqual(baseFile);
     expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
     expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("review_pending");
     expect(context.repository.getWorkItem(context.item.id)?.state).toBe("needs_review");
@@ -857,8 +919,11 @@ describe("GitApplyAction", () => {
     ]);
   });
 
-  it("does not settle when another process advances the target during the final merge window", async () => {
+  it("preserves the switched checkout when the target ref also races the final merge", async () => {
     const context = await fixture();
+    git(context.primaryPath, ["branch", "other", context.payload.base_commit]);
+    const baseIndex = git(context.primaryPath, ["ls-files", "--stage"]);
+    const baseFile = readFileSync(join(context.primaryPath, "tracked.txt"));
     const barrier = new MergeBarrier();
     const approval = new GitApplyAction(context.repository, context.codingWorktree, barrier).approve(
       context.review.id,
@@ -867,19 +932,45 @@ describe("GitApplyAction", () => {
     );
     await barrier.entered;
 
-    git(context.primaryPath, ["merge", "--ff-only", context.payload.result_commit]);
+    git(context.primaryPath, ["checkout", "other"]);
+    git(context.primaryPath, [
+      "update-ref", "refs/heads/main", context.payload.result_commit, context.payload.base_commit,
+    ]);
     barrier.release();
 
     await expect(approval).rejects.toThrow();
     expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.result_commit);
-    expect(git(context.primaryPath, ["symbolic-ref", "--short", "HEAD"])).toBe("main");
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/other"])).toBe(context.payload.base_commit);
+    expect(git(context.primaryPath, ["symbolic-ref", "--short", "HEAD"])).toBe("other");
+    expect(git(context.primaryPath, ["ls-files", "--stage"])).toBe(baseIndex);
     expect(git(context.primaryPath, ["status", "--porcelain=v2", "--untracked-files=all"])).toBe("");
+    expect(readFileSync(join(context.primaryPath, "tracked.txt"))).toEqual(baseFile);
     expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
     expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("review_pending");
     expect(context.repository.getWorkItem(context.item.id)?.state).toBe("needs_review");
     expect(context.repository.listGitApplyMutationClaims()).toEqual([
       expect.objectContaining({ reviewId: context.review.id, mutationStartedAt: expect.any(String) }),
     ]);
+  });
+
+  it("holds Git's primary index lock while synchronizing the reviewed result", async () => {
+    const context = await fixture();
+    git(context.primaryPath, ["branch", "other", context.payload.base_commit]);
+    const barrier = new CheckoutSyncBarrier();
+    const approval = new GitApplyAction(context.repository, context.codingWorktree, barrier).approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    );
+    await barrier.entered;
+
+    expect(() => git(context.primaryPath, ["checkout", "other"])).toThrow(/index\.lock|file exists/i);
+    barrier.release();
+
+    await expect(approval).resolves.toMatchObject({ status: "approved" });
+    expect(git(context.primaryPath, ["symbolic-ref", "--short", "HEAD"])).toBe("main");
+    expect(git(context.primaryPath, ["rev-parse", "HEAD"])).toBe(context.payload.result_commit);
+    expect(git(context.primaryPath, ["status", "--porcelain=v2", "--untracked-files=all"])).toBe("");
   });
 
   it("keeps protected apply approvable when YOLO skipped only the output-review stage", async () => {

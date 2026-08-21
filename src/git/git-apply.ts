@@ -3,12 +3,16 @@ import {
   chmodSync,
   closeSync,
   constants,
+  copyFileSync,
+  existsSync,
   fstatSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -421,9 +425,28 @@ export class GitApplyAction {
     const hookDirectory = mkdtempSync(join(tmpdir(), "agentos-git-apply-hook-"));
     const hookPath = join(hookDirectory, "reference-transaction");
     const markerPath = join(hookDirectory, "accepted");
+    const temporaryIndex = join(hookDirectory, "index");
+    const temporaryWorkTree = join(hookDirectory, "worktree");
+    let indexLock: string | undefined;
+    let ownsIndexLock = false;
     try {
       chmodSync(hookDirectory, 0o700);
+      mkdirSync(temporaryWorkTree, { mode: 0o700 });
       writeFileSync(hookPath, referenceTransactionHook, { encoding: "utf8", flag: "wx", mode: 0o500 });
+      const temporaryEnvironment = {
+        ...process.env,
+        GIT_INDEX_FILE: temporaryIndex,
+        GIT_WORK_TREE: temporaryWorkTree,
+      };
+      await this.git.run(validated.registered.canonicalPath, [
+        "read-tree", "--reset", "-u", validated.payload.base_commit,
+      ], { env: temporaryEnvironment });
+      const indexPath = (await this.git.run(validated.registered.canonicalPath, [
+        "rev-parse", "--path-format=absolute", "--git-path", "index",
+      ])).stdout.trim();
+      indexLock = `${indexPath}.lock`;
+      copyFileSync(indexPath, indexLock, constants.COPYFILE_EXCL);
+      ownsIndexLock = true;
       await this.git.run(validated.registered.canonicalPath, [
         "-c", `core.hooksPath=${hookDirectory}`,
         "-c", `agentos.expectedOld=${validated.payload.base_commit}`,
@@ -431,17 +454,45 @@ export class GitApplyAction {
         "-c", `agentos.expectedRef=refs/heads/${validated.payload.target_branch}`,
         "-c", `agentos.marker=${markerPath}`,
         "merge", "--ff-only", validated.payload.result_commit,
-      ]);
-      if (readFileSync(markerPath, "utf8") !== "accepted\n") {
+      ], { env: temporaryEnvironment });
+      if (!existsSync(markerPath) || readFileSync(markerPath, "utf8") !== "accepted\n") {
         throw new Error("Git apply target transaction was not observed");
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        throw new Error("Git apply target transaction was not observed", { cause: error });
-      }
-      throw error;
+      await this.synchronizePrimaryCheckout(validated, indexPath, indexLock);
+      ownsIndexLock = false;
     } finally {
+      if (ownsIndexLock && indexLock !== undefined) rmSync(indexLock, { force: true });
       rmSync(hookDirectory, { recursive: true, force: true });
     }
+  }
+
+  private async synchronizePrimaryCheckout(
+    validated: ValidatedGitApplyBinding,
+    indexPath: string,
+    indexLock: string,
+  ): Promise<void> {
+    const repositoryPath = validated.registered.canonicalPath;
+    const [branch, head, target, indexChanges, worktreeChanges, untracked] = await Promise.all([
+      this.git.run(repositoryPath, ["symbolic-ref", "--short", "HEAD"]),
+      this.git.run(repositoryPath, ["rev-parse", "HEAD"]),
+      this.git.run(repositoryPath, ["rev-parse", `refs/heads/${validated.payload.target_branch}`]),
+      this.git.run(repositoryPath, ["diff", "--cached", "--name-only", validated.payload.base_commit, "--"]),
+      this.git.run(repositoryPath, ["diff", "--name-only", "--"]),
+      this.git.run(repositoryPath, ["ls-files", "--others", "--exclude-standard"]),
+    ]);
+    if (
+      branch.stdout.trim() !== validated.payload.target_branch
+      || head.stdout.trim() !== validated.payload.result_commit
+      || target.stdout.trim() !== validated.payload.result_commit
+      || indexChanges.stdout.length !== 0
+      || worktreeChanges.stdout.length !== 0
+      || untracked.stdout.length !== 0
+    ) {
+      throw new Error("Git apply primary checkout changed before synchronization");
+    }
+    await this.git.run(repositoryPath, [
+      "read-tree", "-m", "-u", validated.payload.base_commit, validated.payload.result_commit,
+    ], { env: { ...process.env, GIT_INDEX_FILE: indexLock, GIT_WORK_TREE: repositoryPath } });
+    renameSync(indexLock, indexPath);
   }
 }
