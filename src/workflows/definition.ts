@@ -331,6 +331,14 @@ export const CODING_WORKFLOW_V3 = parseWorkflowDefinition({
   policy: codingPackPolicy,
 });
 
+export const CODING_WORKFLOW_V4 = parseWorkflowDefinition({
+  id: "coding",
+  version: "4.0.0",
+  stages: deliberateStages,
+  completionGate: "review",
+  policy: codingPackPolicy,
+});
+
 export const SLACK_TASK_WORKFLOW_V1 = parseWorkflowDefinition({
   id: "slack_task",
   version: "1.0.0",

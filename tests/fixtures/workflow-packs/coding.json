@@ -1,5 +1,7 @@
 {
   "instructions": "Add the approved greeting endpoint.",
+  "repository_id": "agentos",
+  "base_ref": "main",
   "repository": "agentos/services/greeting",
   "relevant_specs": [
     "docs/greeting-api.md",

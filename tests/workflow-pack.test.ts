@@ -41,6 +41,7 @@ import {
   CODING_WORKFLOW_V1,
   CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V3,
+  CODING_WORKFLOW_V4,
   MEETING_FOLLOWUP_WORKFLOW_V1,
   PRESENTATION_WORKFLOW_V1,
   SLACK_TASK_WORKFLOW_V1,
@@ -54,6 +55,8 @@ import { AGENT_PROFILES } from "../src/runner/profile.js";
 const secret = "Bearer integration-secret";
 const payload = {
   instructions: "Implement the approved change.",
+  repository_id: "agentos",
+  base_ref: "main",
   repository: "agentos/services/greeting Authorization: Bearer integration-secret",
   relevant_specs: ["docs/api.md Authorization: Bearer integration-secret"],
 };
@@ -552,10 +555,12 @@ describe("workflow pack payload discrimination", () => {
 describe("Coding workflow pack", () => {
   it("registers the immutable coding pack with the coding executor capability", () => {
     expect(workflowPack("coding")).toBe(CODING_WORKFLOW_PACK);
-    expect(CODING_WORKFLOW_PACK.definitionVersion).toBe("3.0.0");
+    expect(CODING_WORKFLOW_PACK.definitionVersion).toBe("4.0.0");
     expect(CODING_WORKFLOW_PACK.executorCapabilities).toEqual(["coding"]);
     expect(Object.isFrozen(CODING_WORKFLOW_PACK)).toBe(true);
     expect(CODING_WORKFLOW_PACK).toMatchObject({
+      contextSources: ["repository_id", "base_ref", "repository", "relevant_specs", "approved_plan"],
+      protectedActions: ["git.apply"],
       rolePrompts: { planner: expect.any(String), executor: expect.any(String), direct: expect.any(String) },
       gates: { plan: "required", output: "required", protectedActions: "required" },
       limits: { clarificationRounds: 3, planRevisions: 2, outputRevisions: 2 },
@@ -575,9 +580,11 @@ describe("Coding workflow pack", () => {
       approvedPlan: "# Approved plan",
       workflowPack: CODING_WORKFLOW_PACK,
     })).toContain(expected);
+    expect(CODING_WORKFLOW_PACK.rolePrompts.executor).toContain("AgentOS-provided worktree");
+    expect(CODING_WORKFLOW_PACK.rolePrompts.executor).toContain("Do not commit, switch branches, rewrite history, edit Git configuration, push, or use repository MCP configuration.");
   });
 
-  it("does not apply the V3 Coding contract without an active frozen pack", () => {
+  it("resolves completed Coding 3.0.0 runs with their stored contract", () => {
     const item = codingWorkItem();
     const expected = '{"summary":"...","changes":[{"path":"...","purpose":"..."}],"verification":["..."]}';
 
@@ -587,7 +594,14 @@ describe("Coding workflow pack", () => {
     })).not.toContain(expected);
     expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V1.version)).toBeUndefined();
     expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V2.version)).toBeUndefined();
-    expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V3.version)).toBe(CODING_WORKFLOW_PACK);
+    expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V3.version)).not.toBe(CODING_WORKFLOW_PACK);
+    expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V3.version)?.definitionVersion).toBe("3.0.0");
+    expect(workflowPackForDefinition("coding", CODING_WORKFLOW_V4.version)).toBe(CODING_WORKFLOW_PACK);
+  });
+
+  it("requires immutable repository execution coordinates for new Coding intake", () => {
+    expect(classifyWorkflowPackPayload("coding", payload)).toBe("pack");
+    expect(classifyWorkflowPackPayload("coding", { ...payload, base_ref: "" })).toBe("invalid");
   });
 
   it("rejects a substituted canonical manifest when its recorded artifact hash does not match", async () => {

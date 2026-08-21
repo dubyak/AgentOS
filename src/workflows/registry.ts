@@ -7,6 +7,7 @@ import {
   GENERAL_WORKFLOW_V3,
   CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V3,
+  CODING_WORKFLOW_V4,
   RESEARCH_WORKFLOW_V1,
   RESEARCH_WORKFLOW_V1_1,
   SLACK_TASK_WORKFLOW_V1,
@@ -26,6 +27,7 @@ const definitions = [
   GENERAL_WORKFLOW_V3,
   CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V3,
+  CODING_WORKFLOW_V4,
   RESEARCH_WORKFLOW_V1,
   RESEARCH_WORKFLOW_V1_1,
   SLACK_TASK_WORKFLOW_V1,
@@ -40,7 +42,7 @@ const exact = new Map(definitions.map((definition) => [
 ]));
 const defaults = new Map([
   [GENERAL_WORKFLOW_V1_1.id, GENERAL_WORKFLOW_V1_1],
-  [CODING_WORKFLOW_V3.id, CODING_WORKFLOW_V3],
+  [CODING_WORKFLOW_V4.id, CODING_WORKFLOW_V4],
   [RESEARCH_WORKFLOW_V1.id, RESEARCH_WORKFLOW_V1],
   [SLACK_TASK_WORKFLOW_V1.id, SLACK_TASK_WORKFLOW_V1],
   [MEETING_FOLLOWUP_WORKFLOW_V1.id, MEETING_FOLLOWUP_WORKFLOW_V1],
@@ -127,7 +129,7 @@ export function workflowDefinitionForMode(
 ): WorkflowDefinition | undefined {
   if (mode === "deliberate") {
     if (workflowId === "general") return GENERAL_WORKFLOW_V3;
-    if (workflowId === "coding") return CODING_WORKFLOW_V3;
+    if (workflowId === "coding") return CODING_WORKFLOW_V4;
   }
   if (
     workflowId === "research"
@@ -135,7 +137,7 @@ export function workflowDefinitionForMode(
   ) return RESEARCH_WORKFLOW_V1_1;
   if (workflowId === "research") return RESEARCH_WORKFLOW_V1;
   if (workflowId === "general") return GENERAL_WORKFLOW_V2;
-  if (workflowId === "coding") return CODING_WORKFLOW_V3;
+  if (workflowId === "coding") return CODING_WORKFLOW_V4;
   if (workflowId === "slack_task") return SLACK_TASK_WORKFLOW_V1;
   if (workflowId === "meeting_followup") return MEETING_FOLLOWUP_WORKFLOW_V1;
   if (workflowId === "article") return ARTICLE_WORKFLOW_V1;

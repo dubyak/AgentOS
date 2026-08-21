@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   CODING_WORKFLOW_V2,
   CODING_WORKFLOW_V3,
+  CODING_WORKFLOW_V4,
   GENERAL_WORKFLOW_V1,
   GENERAL_WORKFLOW_V1_1,
   GENERAL_WORKFLOW_V2,
@@ -121,10 +122,10 @@ describe("workflow definitions", () => {
     expect(CODING_WORKFLOW_V2.policy?.fallback.insufficientPlanners).toBe("block");
   });
 
-  it("defines the immutable Coding 3.0.0 pack workflow with the required coding executor", () => {
-    expect(CODING_WORKFLOW_V3).toMatchObject({
+  it("defines the immutable Coding 4.0.0 pack workflow with the required coding executor", () => {
+    expect(CODING_WORKFLOW_V4).toMatchObject({
       id: "coding",
-      version: "3.0.0",
+      version: "4.0.0",
       stages: [
         { key: "prepare" },
         { key: "plan" },
@@ -143,7 +144,7 @@ describe("workflow definitions", () => {
         gates: { plan: "required", output: "required" },
       },
     });
-    expect(Object.isFrozen(CODING_WORKFLOW_V3)).toBe(true);
+    expect(Object.isFrozen(CODING_WORKFLOW_V4)).toBe(true);
   });
 
   it("defines the immutable direct Slack drafting workflow without planning stages", () => {

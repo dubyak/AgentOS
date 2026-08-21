@@ -11,6 +11,8 @@ export const WORKFLOW_PACK_CONTEXT_LIMIT_BYTES = 120_000;
 export const WORKFLOW_PACK_RESULT_LIMIT_BYTES = 1_048_576;
 
 const sourceSchema = z.enum([
+  "repository_id",
+  "base_ref",
   "repository",
   "relevant_specs",
   "approved_plan",
@@ -190,21 +192,42 @@ const workflowPackBaseSchema = z.strictObject({
   limits: packLimitsSchema,
 });
 
-export const workflowPackSchema = z.discriminatedUnion("workflowId", [
-  workflowPackBaseSchema.extend({
-    workflowId: z.literal("coding"),
-    definitionVersion: z.literal("3.0.0"),
-    contextSources: z.tuple([z.literal("repository"), z.literal("relevant_specs"), z.literal("approved_plan")]),
-    executorCapabilities: z.tuple([z.literal("coding")]),
-    protectedActions: z.tuple([]),
-    resultArtifactKind: z.literal("coding.result"),
-    defaultMode: z.literal("plan"),
-    planning: deliberatePlanningSchema,
-    stages: deliberateStagesSchema,
-    completionGate: z.literal("review"),
-    resultContractVersion: z.literal("coding-result@1"),
-    gates: packGatesSchema.extend({ plan: z.literal("required") }),
-  }),
+const codingWorkflowV3PackSchema = workflowPackBaseSchema.extend({
+  workflowId: z.literal("coding"),
+  definitionVersion: z.literal("3.0.0"),
+  contextSources: z.tuple([z.literal("repository"), z.literal("relevant_specs"), z.literal("approved_plan")]),
+  executorCapabilities: z.tuple([z.literal("coding")]),
+  protectedActions: z.tuple([]),
+  resultArtifactKind: z.literal("coding.result"),
+  defaultMode: z.literal("plan"),
+  planning: deliberatePlanningSchema,
+  stages: deliberateStagesSchema,
+  completionGate: z.literal("review"),
+  resultContractVersion: z.literal("coding-result@1"),
+  gates: packGatesSchema.extend({ plan: z.literal("required") }),
+});
+
+const codingWorkflowV4PackSchema = workflowPackBaseSchema.extend({
+  workflowId: z.literal("coding"),
+  definitionVersion: z.literal("4.0.0"),
+  contextSources: z.tuple([
+    z.literal("repository_id"), z.literal("base_ref"), z.literal("repository"),
+    z.literal("relevant_specs"), z.literal("approved_plan"),
+  ]),
+  executorCapabilities: z.tuple([z.literal("coding")]),
+  protectedActions: z.tuple([z.literal("git.apply")]),
+  resultArtifactKind: z.literal("coding.result"),
+  defaultMode: z.literal("plan"),
+  planning: deliberatePlanningSchema,
+  stages: deliberateStagesSchema,
+  completionGate: z.literal("review"),
+  resultContractVersion: z.literal("coding-result@1"),
+  gates: packGatesSchema.extend({ plan: z.literal("required") }),
+});
+
+export const workflowPackSchema = z.union([
+  codingWorkflowV3PackSchema,
+  codingWorkflowV4PackSchema,
   workflowPackBaseSchema.extend({
     workflowId: z.literal("slack_task"),
     definitionVersion: z.literal("1.0.0"),
@@ -287,7 +310,7 @@ export const workflowPackSchema = z.discriminatedUnion("workflowId", [
 
 export interface WorkflowPack {
   readonly workflowId: "coding" | "slack_task" | "meeting_followup" | "presentation" | "strategy" | "article";
-  readonly definitionVersion: "3.0.0" | "1.0.0";
+  readonly definitionVersion: "4.0.0" | "3.0.0" | "1.0.0";
   readonly contextSources: readonly z.infer<typeof sourceSchema>[];
   readonly executorCapabilities: readonly string[];
   readonly protectedActions: readonly string[];
@@ -413,7 +436,7 @@ export function workflowPackResultSchema(pack: WorkflowPack): z.ZodTypeAny {
   return contract.schema;
 }
 
-const codingPackContract = workflowPackSchema.parse({
+const codingPackContractV3 = workflowPackSchema.parse({
   workflowId: "coding",
   definitionVersion: "3.0.0",
   contextSources: ["repository", "relevant_specs", "approved_plan"],
@@ -429,6 +452,40 @@ const codingPackContract = workflowPackSchema.parse({
   rolePrompts: {
     planner: `Plan only within the approved repository boundary. The implementation completion must use ${CODING_RESULT_SHAPE}.`,
     executor: `Execute only the approved plan and repository boundary. The completed output must use exactly ${CODING_RESULT_SHAPE}.`,
+    direct: `Execute only the approved repository boundary. The completed output must use exactly ${CODING_RESULT_SHAPE}.`,
+  },
+  gates: { plan: "required", output: "required", protectedActions: "required" },
+  limits: {
+    clarificationRounds: 3,
+    planRevisions: 2,
+    outputRevisions: 2,
+    contextBytes: WORKFLOW_PACK_CONTEXT_LIMIT_BYTES,
+    resultBytes: WORKFLOW_PACK_RESULT_LIMIT_BYTES,
+  },
+});
+
+export const CODING_WORKFLOW_PACK_V3 = packContract(
+  codingPackContractV3,
+  codingResultSchema,
+  CODING_RESULT_CONTRACT_DESCRIPTOR,
+);
+
+const codingPackContract = workflowPackSchema.parse({
+  workflowId: "coding",
+  definitionVersion: "4.0.0",
+  contextSources: ["repository_id", "base_ref", "repository", "relevant_specs", "approved_plan"],
+  executorCapabilities: ["coding"],
+  protectedActions: ["git.apply"],
+  outputReview: "required",
+  resultArtifactKind: "coding.result",
+  defaultMode: "plan",
+  planning: DELIBERATE_PACK_PLANNING,
+  stages: DELIBERATE_PACK_STAGES,
+  completionGate: "review",
+  resultContractVersion: CODING_RESULT_CONTRACT_DESCRIPTOR.version,
+  rolePrompts: {
+    planner: `Plan only within the approved repository boundary. The implementation completion must use ${CODING_RESULT_SHAPE}.`,
+    executor: `Execute only in the AgentOS-provided worktree. Do not commit, switch branches, rewrite history, edit Git configuration, push, or use repository MCP configuration. The completed output must use exactly ${CODING_RESULT_SHAPE}.`,
     direct: `Execute only the approved repository boundary. The completed output must use exactly ${CODING_RESULT_SHAPE}.`,
   },
   gates: { plan: "required", output: "required", protectedActions: "required" },
@@ -631,6 +688,9 @@ export function workflowPackForDefinition(
   workflowId: string | undefined,
   version: string | undefined,
 ): WorkflowPack | undefined {
+  if (workflowId === "coding" && version === CODING_WORKFLOW_PACK_V3.definitionVersion) {
+    return CODING_WORKFLOW_PACK_V3;
+  }
   const pack = workflowId === undefined ? undefined : workflowPack(workflowId);
   return pack?.definitionVersion === version ? pack : undefined;
 }

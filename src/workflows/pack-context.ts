@@ -36,7 +36,7 @@ const manifestSchema = z.strictObject({
   prompt_sha256: z.string().regex(/^[0-9a-f]{64}$/),
   sources: z.array(z.strictObject({
     source: z.enum([
-      "repository", "relevant_specs", "work_item", "slack_thread", "channel_policy",
+      "repository_id", "base_ref", "repository", "relevant_specs", "work_item", "slack_thread", "channel_policy",
       "meeting_transcript", "attendees", "linked_material", "source_material", "brand_guidance",
       "objectives", "constraints", "evidence",
     ]),
@@ -47,6 +47,8 @@ const manifestSchema = z.strictObject({
 
 const codingPayloadSchema = z.strictObject({
   instructions: z.string(),
+  repository_id: z.string().trim().min(1),
+  base_ref: z.string().trim().min(1),
   repository: z.string().trim().min(1),
   relevant_specs: z.array(z.string().trim().min(1)).max(100),
 });
@@ -174,7 +176,7 @@ export function supportsWorkflowPackPayload(workflowId: string, payload: unknown
 }
 
 export interface WorkflowPackSourceDescriptor {
-  readonly source: "repository" | "relevant_specs" | "work_item" | "slack_thread" | "channel_policy" | "meeting_transcript" | "attendees" | "linked_material" | "source_material" | "brand_guidance" | "objectives" | "constraints" | "evidence";
+  readonly source: "repository_id" | "base_ref" | "repository" | "relevant_specs" | "work_item" | "slack_thread" | "channel_policy" | "meeting_transcript" | "attendees" | "linked_material" | "source_material" | "brand_guidance" | "objectives" | "constraints" | "evidence";
   readonly bytes: number;
   readonly sha256: string;
 }
@@ -339,6 +341,9 @@ function codingPromptFor(payload: z.infer<typeof codingPayloadSchema>): string {
     "Do not access or mutate external services, provider tools, or repositories outside this boundary.",
     "## Approved repository boundary",
     payload.repository,
+    "## Immutable execution coordinates",
+    `Repository ID: ${payload.repository_id}`,
+    `Base ref: ${payload.base_ref}`,
     "## Relevant specifications",
     ...payload.relevant_specs.map((specification) => `- ${specification}`),
   ].join("\n");
@@ -414,6 +419,8 @@ function promptFor(payload: WorkflowPackPayload): string {
 function sourcesFor(payload: WorkflowPackPayload): WorkflowPackSourceDescriptor[] {
   if ("repository" in payload) {
     return [
+      { source: "repository_id", bytes: bytes(payload.repository_id), sha256: sha256(payload.repository_id) },
+      { source: "base_ref", bytes: bytes(payload.base_ref), sha256: sha256(payload.base_ref) },
       { source: "repository", bytes: bytes(payload.repository), sha256: sha256(payload.repository) },
       { source: "relevant_specs", bytes: bytes(JSON.stringify(payload.relevant_specs)), sha256: sha256(JSON.stringify(payload.relevant_specs)) },
     ];
@@ -453,7 +460,7 @@ function hasExpectedSources(
   sources: readonly WorkflowPackSourceDescriptor[],
 ): boolean {
   const expected = workflow === "coding"
-    ? ["repository", "relevant_specs"]
+    ? ["repository_id", "base_ref", "repository", "relevant_specs"]
     : workflow === "slack_task"
       ? ["work_item", "slack_thread", "channel_policy"]
       : workflow === "meeting_followup"
