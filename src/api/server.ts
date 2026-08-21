@@ -6,6 +6,7 @@ import fastifyStatic from "@fastify/static";
 import { ZodError } from "zod";
 
 import type { AgentRepository } from "../db/repository.js";
+import type { GitApplyAction } from "../git/git-apply.js";
 import { CANONICAL_ORIGIN } from "../config.js";
 import type { Worker } from "../runner/worker.js";
 import { registerApiRoutes } from "./routes.js";
@@ -15,6 +16,7 @@ export interface ServerOptions {
   repository: AgentRepository;
   runtimeDirectory: string;
   worker?: Pick<Worker, "cancel">;
+  gitApplyAction?: Pick<GitApplyAction, "approve">;
   secret: string;
   csrfToken: string;
   csrfTtlMs?: number;
@@ -51,7 +53,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       void reply.code(404).send({ error: error.message });
       return;
     }
-    if (/Invalid transition|no longer pending|Run attempt is no longer active|Run-owned transition|not owned by this worker|payload hash mismatch|request hash mismatch|review decision|trusted dispatcher|binding/i.test(error.message)) {
+    if (/Invalid transition|no longer pending|Run attempt is no longer active|Run-owned transition|not owned by this worker|payload hash mismatch|request hash mismatch|review decision|trusted dispatcher|binding|Git apply/i.test(error.message)) {
       void reply.code(409).send({ error: error.message });
       return;
     }
@@ -66,6 +68,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   void server.register(registerApiRoutes, {
     repository: options.repository,
     worker: options.worker,
+    gitApplyAction: options.gitApplyAction,
     secret: options.secret,
     csrfToken: options.csrfToken,
     csrfTtlMs,

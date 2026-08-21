@@ -9,6 +9,7 @@ import { buildServer } from "../src/api/server.js";
 import { ensureRuntime } from "../src/config.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
+import type { GitApplyAction } from "../src/git/git-apply.js";
 import { startAgentOS } from "../src/main.js";
 import type { AgentAdapter } from "../src/runner/adapter.js";
 import { AGENT_PROFILES, canonicalProfileBytes, parseAgentProfile, profileHash } from "../src/runner/profile.js";
@@ -33,7 +34,11 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-function createApi(options: { now?: () => number; worker?: boolean } = {}) {
+function createApi(options: {
+  now?: () => number;
+  worker?: boolean;
+  gitApplyAction?: (repository: AgentRepository) => Pick<GitApplyAction, "approve">;
+} = {}) {
   const directory = mkdtempSync(join(tmpdir(), "agentos-api-"));
   const database = openDatabase(join(directory, "agentos.sqlite"));
   const repository = new AgentRepository(database);
@@ -47,6 +52,7 @@ function createApi(options: { now?: () => number; worker?: boolean } = {}) {
     csrfToken: "csrf-token",
     now: options.now,
     worker,
+    gitApplyAction: options.gitApplyAction?.(repository),
     allowedOrigins: ["http://127.0.0.1:4310"],
   });
   cleanups.push(async () => {
@@ -553,6 +559,59 @@ describe("local API", () => {
         planArtifacts: [{ id: approvedPlan.artifact.id, kind: "agent.plan" }],
       },
     });
+  });
+
+  it("dispatches git.apply approvals through the protected Git action", async () => {
+    const calls: unknown[][] = [];
+    const { repository, server } = createApi({
+      gitApplyAction: (stored) => ({
+        async approve(...args) {
+          calls.push(args);
+          return { ...stored.getReview(String(args[0]))!, status: "approved" as const };
+        },
+      }),
+    });
+    const item = repository.ingest({ ...envelope, source_event_id: "api-git-apply-dispatch" });
+    const payload = { invalid_until_protected_dispatcher_validates_it: true };
+    const review = repository.createReview(item.id, {
+      action: "git.apply",
+      payload,
+      payloadHash: repository.reviewPayloadHash(payload),
+    });
+
+    const response = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${review.id}/approve`,
+      headers: mutationHeaders,
+      payload: { payloadHash: review.payloadHash, decidedBy: "local-user" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(calls).toEqual([[review.id, review.payloadHash, "local-user"]]);
+  });
+
+  it("reports protected Git precondition rejection as a conflict", async () => {
+    const { repository, server } = createApi({
+      gitApplyAction: () => ({
+        async approve() { throw new Error("Git apply primary checkout is dirty"); },
+      }),
+    });
+    const item = repository.ingest({ ...envelope, source_event_id: "api-git-apply-conflict" });
+    const payload = { invalid_until_protected_dispatcher_validates_it: true };
+    const review = repository.createReview(item.id, {
+      action: "git.apply",
+      payload,
+      payloadHash: repository.reviewPayloadHash(payload),
+    });
+
+    const response = await server.inject({
+      method: "POST",
+      url: `/api/reviews/${review.id}/approve`,
+      headers: mutationHeaders,
+      payload: { payloadHash: review.payloadHash, decidedBy: "local-user" },
+    });
+
+    expect(response.statusCode).toBe(409);
   });
 
   it.each(["pending", "approved"] as const)(

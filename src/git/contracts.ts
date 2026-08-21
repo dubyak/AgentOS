@@ -59,23 +59,28 @@ export type RegisterRepositoryInput = z.infer<typeof registerRepositoryInputSche
 export type RepositoryCatalogEntry = z.infer<typeof repositoryCatalogEntrySchema>;
 export type CodingWorkspaceRecord = z.infer<typeof codingWorkspaceRecordSchema>;
 
-export interface GitApplyPayload {
-  repository_id: string;
-  repository_identity: string;
-  base_ref: string;
-  base_commit: string;
-  result_commit: string;
-  target_branch: string;
-  worktree_path: string;
-  diff_sha256: string;
-  test_evidence_sha256: string;
-  invocation_id: string;
-  pack_contract_sha256: string;
-  workflow_pack_result: {
-    invocation_id: string;
-    output_sha256: string;
-    pack_contract_sha256: string;
-    result_contract_version: string;
-    result_contract_sha256: string;
-  };
-}
+const prefixedSha256Schema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const rawSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
+
+export const gitApplyPayloadSchema = z.strictObject({
+  repository_id: repositoryIdSchema,
+  repository_identity: prefixedSha256Schema,
+  base_ref: branchSchema,
+  base_commit: z.string().regex(/^[0-9a-f]{40,64}$/),
+  result_commit: z.string().regex(/^[0-9a-f]{40,64}$/),
+  target_branch: branchSchema,
+  worktree_path: z.string().min(1),
+  diff_sha256: prefixedSha256Schema,
+  test_evidence_sha256: prefixedSha256Schema,
+  invocation_id: z.string().min(1),
+  pack_contract_sha256: rawSha256Schema,
+  workflow_pack_result: z.strictObject({
+    invocation_id: z.string().min(1),
+    output_sha256: rawSha256Schema,
+    pack_contract_sha256: rawSha256Schema,
+    result_contract_version: z.string().min(1),
+    result_contract_sha256: rawSha256Schema,
+  }),
+});
+
+export type GitApplyPayload = z.infer<typeof gitApplyPayloadSchema>;

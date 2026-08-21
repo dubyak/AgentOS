@@ -65,8 +65,10 @@ import { type WorkflowPack, workflowPack, workflowPackForDefinition } from "../w
 import { classifyWorkflowPackPayload } from "../workflows/pack-context.js";
 import {
   codingWorkspaceRecordSchema,
+  gitApplyPayloadSchema,
   repositoryCatalogEntrySchema,
   type CodingWorkspaceRecord,
+  type GitApplyPayload,
   type RepositoryCatalogEntry,
 } from "../git/contracts.js";
 import {
@@ -3686,6 +3688,127 @@ export class AgentRepository {
   getReview(id: string): ReviewRecord | undefined {
     const row = this.database.prepare("SELECT * FROM reviews WHERE id = ?").get(id);
     return row ? mapReview(row) : undefined;
+  }
+
+  verifyGitApplyReview(
+    id: string,
+    expectedPayloadHash: string,
+    expectedBinding?: ExecutionBinding,
+  ): ReviewRecord {
+    return transaction(this.database, () => this.requireGitApplyReview(
+      id,
+      expectedPayloadHash,
+      expectedBinding,
+    ).review);
+  }
+
+  settleGitApplyReview(
+    id: string,
+    expectedPayloadHash: string,
+    decidedBy?: string,
+    expectedBinding?: ExecutionBinding,
+  ): ReviewRecord {
+    return transaction(this.database, () => {
+      const { review, payload } = this.requireGitApplyReview(id, expectedPayloadHash, expectedBinding);
+      const item = this.requireWorkItem(review.workItemId);
+      const run = this.requireRun(review.runId);
+      const workspace = this.getCodingWorkspaceByRun(run.id);
+      if (
+        item.state !== "needs_review"
+        || run.workItemId !== item.id
+        || workspace?.workItemId !== item.id
+        || workspace.status !== "review_pending"
+        || workspace.resultCommit !== payload.result_commit
+      ) {
+        throw new Error("Git apply settlement state changed");
+      }
+      const pending = this.database
+        .prepare("SELECT id FROM reviews WHERE work_item_id = ? AND status = 'pending'")
+        .all(item.id);
+      if (pending.length !== 1 || value(pending[0]!, "id") !== review.id) {
+        throw new Error("Git apply review must be the sole pending review");
+      }
+      const reviewStageRow = this.database
+        .prepare("SELECT * FROM run_stages WHERE run_id = ? AND stage_key = 'review'")
+        .get(run.id);
+      const reviewStage = reviewStageRow === undefined ? undefined : mapRunStage(reviewStageRow);
+      if (
+        reviewStage === undefined
+        || (reviewStage.status !== "waiting_for_human" && !(run.yolo && reviewStage.status === "skipped"))
+      ) {
+        throw new Error("Git apply review stage is not waiting for approval");
+      }
+
+      const timestamp = new Date().toISOString();
+      const safeDecidedBy = decidedBy === undefined ? undefined : String(this.redact(decidedBy));
+      const updatedReview = this.database.prepare(`
+        UPDATE reviews SET status = 'approved', decided_at = ?, decided_by = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(timestamp, safeDecidedBy ?? null, review.id);
+      if (updatedReview.changes !== 1) throw new Error("Review is no longer pending");
+      const updatedWorkspace = this.database.prepare(`
+        UPDATE coding_workspaces SET status = 'applied', updated_at = ?
+        WHERE run_id = ? AND status = 'review_pending' AND result_commit = ?
+      `).run(timestamp, run.id, payload.result_commit);
+      if (updatedWorkspace.changes !== 1) throw new Error("Coding workspace is no longer pending application");
+      const updatedWork = this.database.prepare(`
+        UPDATE work_items SET state = 'completed', updated_at = ?
+        WHERE id = ? AND state = 'needs_review'
+      `).run(timestamp, item.id);
+      if (updatedWork.changes !== 1) throw new Error("Work item is no longer pending application");
+      this.settleAttentionNotification(`approval_requested:${review.id}`, timestamp);
+      if (reviewStage.status === "waiting_for_human") {
+        this.updateSettledStage(run, reviewStage, "passed", timestamp);
+      }
+      this.appendEvent(item.id, run.id, "review.approved", {
+        review_id: review.id,
+        decided_by: safeDecidedBy ?? null,
+        payload_hash: review.payloadHash,
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "coding.workspace_applied", {
+        run_id: run.id,
+        result_commit: payload.result_commit,
+      }, timestamp);
+      this.appendEvent(item.id, run.id, "work.transitioned", {
+        from: item.state,
+        to: "completed",
+      }, timestamp);
+      return this.requireReview(review.id);
+    });
+  }
+
+  private requireGitApplyReview(
+    id: string,
+    expectedPayloadHash: string,
+    expectedBinding?: ExecutionBinding,
+  ): { review: ReviewRecord & { runId: string }; payload: GitApplyPayload } {
+    const review = this.requireReview(id);
+    this.assertReviewConsumptionBinding(review, expectedBinding);
+    if (review.status !== "pending") throw new Error("Review is no longer pending");
+    if (review.action !== "git.apply" || review.runId === undefined) {
+      throw new Error("Review is not a Git apply review");
+    }
+    if (
+      expectedPayloadHash !== review.payloadHash
+      || this.hashPayload(JSON.stringify(review.payload)) !== review.payloadHash
+    ) {
+      throw new Error("Review payload hash mismatch");
+    }
+    const item = this.requireWorkItem(review.workItemId);
+    if (item.state !== "needs_review") throw new Error("Git apply review requires needs_review state");
+    const parsedPayload = gitApplyPayloadSchema.safeParse(review.payload);
+    if (!parsedPayload.success) throw new Error("Git apply review payload is invalid");
+    const payload = parsedPayload.data;
+    const workspace = this.getCodingWorkspaceByRun(review.runId);
+    if (
+      workspace === undefined
+      || workspace.workItemId !== review.workItemId
+      || workspace.status !== "review_pending"
+      || workspace.resultCommit !== payload.result_commit
+    ) {
+      throw new Error("Git apply review does not match a pending coding workspace");
+    }
+    return { review: review as ReviewRecord & { runId: string }, payload };
   }
 
   listReviews(workItemId?: string): ReviewRecord[] {

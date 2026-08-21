@@ -623,6 +623,29 @@ describe("CLI", () => {
     expect(existsSync(dataDirectory)).toBe(false);
   });
 
+  it("routes git.apply approval through the protected dispatcher", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-git-apply-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const config = ensureRuntime({ runtimeDirectory: dataDirectory });
+    const database = openDatabase(config.databasePath);
+    const repository = new AgentRepository(database);
+    const item = repository.ingest({ ...envelope, source_event_id: "cli-git-apply-dispatch" });
+    const payload = { invalid_until_protected_dispatcher_validates_it: true };
+    const review = repository.createReview(item.id, {
+      action: "git.apply",
+      payload,
+      payloadHash: repository.reviewPayloadHash(payload),
+    });
+    database.close();
+
+    const result = runCli(dataDirectory, ["approve", review.id, review.payloadHash]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/Git apply review payload is invalid|Review is not a Git apply review/i);
+    expect(result.stderr).not.toMatch(/No trusted dispatcher/i);
+  });
+
   it("reports an arbitrary process occupying the AgentOS port as unhealthy", async () => {
     const parent = mkdtempSync(join(tmpdir(), "agentos-doctor-port-"));
     cleanups.push(() => rmSync(parent, { recursive: true, force: true }));

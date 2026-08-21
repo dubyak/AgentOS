@@ -1,0 +1,311 @@
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+
+import { z } from "zod";
+
+import type { AgentRepository, ArtifactRecord, ReviewRecord } from "../db/repository.js";
+import { workflowPackForDefinition } from "../workflows/pack.js";
+import { parseWorkflowPackResultArtifact } from "../workflows/pack-result.js";
+import { CodingWorktree } from "./coding-worktree.js";
+import { GitCommandRunner } from "./command.js";
+import { gitApplyPayloadSchema, type GitApplyPayload } from "./contracts.js";
+import { RepositoryInspector } from "./repository-inspector.js";
+
+const evidenceMetadataSchema = z.object({
+  bytes: z.number().int().nonnegative(),
+  sha256: z.string(),
+}).passthrough();
+
+const resultMetadataSchema = evidenceMetadataSchema.extend({
+  output_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  run_id: z.string(),
+  execution_invocation_id: z.string(),
+  pack_contract_sha256: z.string(),
+  result_contract_version: z.string(),
+  result_contract_sha256: z.string(),
+});
+
+function sha256(value: Buffer): string {
+  return `sha256:${createHash("sha256").update(value).digest("hex")}`;
+}
+
+function readImmutable(path: string): Buffer {
+  let descriptor: number | undefined;
+  try {
+    if (lstatSync(path).isSymbolicLink()) throw new Error("Git apply artifact is not a physical file");
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const status = fstatSync(descriptor);
+    if (!status.isFile() || (status.mode & 0o777) !== 0o400) {
+      throw new Error("Git apply artifact is not immutable");
+    }
+    return readFileSync(descriptor);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+export class GitApplyAction {
+  private readonly inspector: RepositoryInspector;
+
+  constructor(
+    private readonly repository: AgentRepository,
+    private readonly codingWorktree: Pick<CodingWorktree, "retireApplied">,
+    private readonly git = new GitCommandRunner(),
+  ) {
+    this.inspector = new RepositoryInspector(git);
+  }
+
+  async approve(reviewId: string, payloadHash: string, decidedBy: string): Promise<ReviewRecord> {
+    let review: ReviewRecord | undefined;
+    try {
+      review = this.repository.getReview(reviewId);
+      if (review === undefined) throw new Error(`Review not found: ${reviewId}`);
+      this.repository.verifyGitApplyReview(reviewId, payloadHash, review.binding);
+      const payload = gitApplyPayloadSchema.parse(review.payload);
+      try {
+        await this.preflight(review, payload);
+      } catch (error) {
+        throw new Error(`Git apply precondition failed: ${error instanceof Error ? error.message : String(error)}`, {
+          cause: error,
+        });
+      }
+      this.repository.verifyGitApplyReview(reviewId, payloadHash, review.binding);
+
+      const registered = this.repository.getRegisteredRepository(payload.repository_id)!;
+      await this.assertPrimary(registered.canonicalPath, payload);
+      await this.git.run(registered.canonicalPath, ["merge", "--ff-only", payload.result_commit]);
+      const [branch, head, target] = await Promise.all([
+        this.git.run(registered.canonicalPath, ["symbolic-ref", "--short", "HEAD"]),
+        this.git.run(registered.canonicalPath, ["rev-parse", "HEAD"]),
+        this.git.run(registered.canonicalPath, ["rev-parse", `refs/heads/${payload.target_branch}`]),
+      ]);
+      if (
+        branch.stdout.trim() !== payload.target_branch
+        || head.stdout.trim() !== payload.result_commit
+        || target.stdout.trim() !== payload.result_commit
+      ) {
+        throw new Error("Git apply post-merge verification failed");
+      }
+
+      const approved = this.repository.settleGitApplyReview(
+        reviewId,
+        payloadHash,
+        decidedBy,
+        review.binding,
+      );
+      try {
+        await this.codingWorktree.retireApplied({ runId: review.runId! });
+      } catch (error) {
+        this.repository.recordWorkerFailure("git.apply.retire", error, {
+          workItemId: review.workItemId,
+          runId: review.runId,
+        });
+      }
+      return approved;
+    } catch (error) {
+      this.repository.recordWorkerFailure("git.apply", error, {
+        workItemId: review?.workItemId,
+        runId: review?.runId,
+      });
+      throw error;
+    }
+  }
+
+  private async preflight(review: ReviewRecord, payload: GitApplyPayload): Promise<void> {
+    const runId = review.runId!;
+    const workspace = this.repository.getCodingWorkspaceByRun(runId);
+    if (
+      workspace === undefined
+      || workspace.workItemId !== review.workItemId
+      || workspace.repositoryId !== payload.repository_id
+      || workspace.repositoryIdentity !== payload.repository_identity
+      || workspace.baseRef !== payload.base_ref
+      || workspace.baseCommit !== payload.base_commit
+      || workspace.resultCommit !== payload.result_commit
+      || workspace.targetBranch !== payload.target_branch
+      || workspace.worktreePath !== payload.worktree_path
+      || workspace.diffSha256 !== payload.diff_sha256
+      || workspace.testEvidenceSha256 !== payload.test_evidence_sha256
+      || workspace.status !== "review_pending"
+      || workspace.branchName !== `agentos/${runId}`
+    ) {
+      throw new Error("Git apply payload does not match the coding workspace");
+    }
+    const registered = this.repository.getRegisteredRepository(payload.repository_id);
+    if (
+      registered === undefined
+      || registered.repositoryIdentity !== payload.repository_identity
+      || registered.targetBranch !== payload.target_branch
+    ) {
+      throw new Error("Git apply repository catalog binding changed");
+    }
+    await this.inspector.assertCurrent(registered);
+
+    const run = this.repository.listRuns(review.workItemId).find(({ id }) => id === runId);
+    const pack = run === undefined ? undefined : workflowPackForDefinition(run.workflowId, run.workflowVersion);
+    if (
+      pack?.workflowId !== "coding"
+      || pack.definitionVersion !== "4.0.0"
+      || payload.pack_contract_sha256 !== pack.contractHash
+      || payload.workflow_pack_result.pack_contract_sha256 !== pack.contractHash
+      || payload.workflow_pack_result.result_contract_version !== pack.resultContractVersion
+      || payload.workflow_pack_result.result_contract_sha256 !== pack.resultContractFingerprint
+      || payload.invocation_id !== payload.workflow_pack_result.invocation_id
+    ) {
+      throw new Error("Git apply workflow pack contract changed");
+    }
+    const invocation = this.repository.listAgentInvocations(review.workItemId, runId)
+      .find(({ id }) => id === payload.invocation_id);
+    if (
+      invocation?.stageKey !== "execute"
+      || invocation.role !== "executor"
+      || invocation.status !== "finished"
+      || invocation.resultStatus !== "completed"
+      || invocation.result?.status !== "completed"
+      || createHash("sha256").update(invocation.result.output).digest("hex")
+        !== payload.workflow_pack_result.output_sha256
+    ) {
+      throw new Error("Git apply invocation binding changed");
+    }
+
+    const artifacts = this.repository.listArtifacts(review.workItemId)
+      .filter(({ runId: artifactRunId }) => artifactRunId === runId);
+    const diff = this.readEvidence(
+      artifacts,
+      "git.diff",
+      join(dirname(payload.worktree_path), "git.diff"),
+      payload.diff_sha256,
+    );
+    this.readEvidence(
+      artifacts,
+      "git.tests",
+      join(dirname(payload.worktree_path), "git.tests"),
+      payload.test_evidence_sha256,
+    );
+    const resultArtifact = this.onlyArtifact(artifacts, pack.resultArtifactKind);
+    const resultMetadata = resultMetadataSchema.parse(resultArtifact.metadata);
+    const resultBytes = readImmutable(resultArtifact.path);
+    if (
+      resultBytes.length !== resultMetadata.bytes
+      || createHash("sha256").update(resultBytes).digest("hex") !== resultMetadata.sha256
+      || resultMetadata.run_id !== runId
+      || resultMetadata.execution_invocation_id !== invocation.id
+      || resultMetadata.output_sha256 !== payload.workflow_pack_result.output_sha256
+      || resultMetadata.pack_contract_sha256 !== pack.contractHash
+      || resultMetadata.result_contract_version !== pack.resultContractVersion
+      || resultMetadata.result_contract_sha256 !== pack.resultContractFingerprint
+    ) {
+      throw new Error("Git apply result artifact binding changed");
+    }
+    const result = parseWorkflowPackResultArtifact(pack, JSON.parse(resultBytes.toString("utf8")));
+    if (
+      result.run_id !== runId
+      || result.invocation_id !== invocation.id
+      || result.output_sha256 !== payload.workflow_pack_result.output_sha256
+      || JSON.stringify(result.output) !== JSON.stringify(JSON.parse(invocation.result.output))
+    ) {
+      throw new Error("Git apply result artifact changed");
+    }
+
+    const [parents, subject] = await Promise.all([
+      this.git.run(registered.canonicalPath, ["rev-list", "--parents", "-n", "1", payload.result_commit]),
+      this.git.run(registered.canonicalPath, ["show", "-s", "--format=%s", payload.result_commit]),
+    ]);
+    const parentParts = parents.stdout.trim().split(/\s+/);
+    if (
+      parentParts.length !== 2
+      || parentParts[0] !== payload.result_commit
+      || parentParts[1] !== payload.base_commit
+    ) {
+      throw new Error("Git apply result commit is not a direct child of the reviewed base");
+    }
+    if (subject.stdout.trim() !== `AgentOS result for ${review.workItemId}`) {
+      throw new Error("Git apply result commit was not created by AgentOS");
+    }
+    const currentDiff = (await this.git.runBuffer(registered.canonicalPath, [
+      "diff", "--binary", `${payload.base_commit}..${payload.result_commit}`, "--",
+    ])).stdout;
+    if (!currentDiff.equals(diff) || sha256(currentDiff) !== payload.diff_sha256) {
+      throw new Error("Git apply reviewed diff changed");
+    }
+
+    const worktreeStatus = lstatSync(payload.worktree_path);
+    if (
+      !worktreeStatus.isDirectory()
+      || worktreeStatus.isSymbolicLink()
+      || realpathSync(payload.worktree_path) !== payload.worktree_path
+    ) {
+      throw new Error("Git apply worktree path changed");
+    }
+    const [worktrees, worktreeRoot, worktreeBranch, worktreeHead, worktreeChanges] = await Promise.all([
+      this.git.run(registered.canonicalPath, ["worktree", "list", "--porcelain"]),
+      this.git.run(payload.worktree_path, ["rev-parse", "--show-toplevel"]),
+      this.git.run(payload.worktree_path, ["symbolic-ref", "--short", "HEAD"]),
+      this.git.run(payload.worktree_path, ["rev-parse", "HEAD"]),
+      this.git.run(payload.worktree_path, ["status", "--porcelain=v2", "--untracked-files=all"]),
+    ]);
+    if (!worktrees.stdout.split("\n").includes(`worktree ${payload.worktree_path}`)) {
+      throw new Error("Git apply worktree is not registered");
+    }
+    if (
+      realpathSync(worktreeRoot.stdout.trim()) !== payload.worktree_path
+      || worktreeBranch.stdout.trim() !== workspace.branchName
+      || worktreeHead.stdout.trim() !== payload.result_commit
+      || worktreeChanges.stdout.length !== 0
+    ) {
+      throw new Error("Git apply worktree identity changed");
+    }
+    await this.assertPrimary(registered.canonicalPath, payload);
+  }
+
+  private async assertPrimary(repositoryPath: string, payload: GitApplyPayload): Promise<void> {
+    const status = await this.git.run(repositoryPath, [
+      "status", "--porcelain=v2", "--untracked-files=all",
+    ]);
+    if (status.stdout.length !== 0) throw new Error("Git apply primary checkout is dirty");
+    const [branch, head, target] = await Promise.all([
+      this.git.run(repositoryPath, ["symbolic-ref", "--short", "HEAD"]),
+      this.git.run(repositoryPath, ["rev-parse", "HEAD"]),
+      this.git.run(repositoryPath, ["rev-parse", `refs/heads/${payload.target_branch}`]),
+    ]);
+    if (branch.stdout.trim() !== payload.target_branch) throw new Error("Git apply primary branch changed");
+    if (head.stdout.trim() !== payload.base_commit || target.stdout.trim() !== payload.base_commit) {
+      throw new Error("Git apply base commit changed");
+    }
+  }
+
+  private readEvidence(
+    artifacts: readonly ArtifactRecord[],
+    kind: string,
+    expectedPath: string,
+    expectedHash: string,
+  ): Buffer {
+    const artifact = this.onlyArtifact(artifacts, kind);
+    const metadata = evidenceMetadataSchema.parse(artifact.metadata);
+    const content = readImmutable(artifact.path);
+    if (
+      artifact.path !== expectedPath
+      || metadata.bytes !== content.length
+      || metadata.sha256 !== expectedHash
+      || sha256(content) !== expectedHash
+    ) {
+      throw new Error(`Git apply ${kind} evidence changed`);
+    }
+    return content;
+  }
+
+  private onlyArtifact(artifacts: readonly ArtifactRecord[], kind: string): ArtifactRecord {
+    const matches = artifacts.filter((artifact) => artifact.kind === kind);
+    if (matches.length !== 1) throw new Error(`Git apply requires exactly one ${kind} artifact`);
+    return matches[0]!;
+  }
+}

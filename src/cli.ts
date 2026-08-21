@@ -31,6 +31,8 @@ import { defaultAdapterRegistry } from "./runner/adapter-registry.js";
 import { defaultProfileRegistry, type ProfileAvailability } from "./runner/profile-registry.js";
 import { CursorAdapter, cursorEnvironment } from "./runner/cursor-adapter.js";
 import { RepositoryInspector } from "./git/repository-inspector.js";
+import { CodingWorktree } from "./git/coding-worktree.js";
+import { GitApplyAction } from "./git/git-apply.js";
 
 export interface CliIo {
   stdout: Pick<NodeJS.WriteStream, "write">;
@@ -137,6 +139,18 @@ function withRepository<T>(operation: (repository: AgentRepository, config: Runt
   const database = openDatabase(config.databasePath);
   try {
     return operation(new AgentRepository(database, { sensitiveValues: [config.secret] }), config);
+  } finally {
+    database.close();
+  }
+}
+
+async function withRepositoryAsync<T>(
+  operation: (repository: AgentRepository, config: RuntimeConfig) => Promise<T> | T,
+): Promise<T> {
+  const config = ensureRuntime();
+  const database = openDatabase(config.databasePath);
+  try {
+    return await operation(new AgentRepository(database, { sensitiveValues: [config.secret] }), config);
   } finally {
     database.close();
   }
@@ -538,9 +552,17 @@ export async function runCli(
     case "approve": {
       const id = requireArgument(args[0], "agentos approve <review-id> <payload-hash>");
       const payloadHash = requireArgument(args[1], "agentos approve <review-id> <payload-hash>");
-      writeJson(io, withRepository((repository) => (
-        repository.approveReview(id, payloadHash, "local-user")
-      )));
+      writeJson(io, await withRepositoryAsync(async (repository) => {
+        const review = repository.getReview(id);
+        if (review?.action === "agent.plan") {
+          return repository.approvePlanReview(id, payloadHash, "local-user", review.binding);
+        }
+        if (review?.action === "git.apply") {
+          return new GitApplyAction(repository, new CodingWorktree(repository))
+            .approve(id, payloadHash, "local-user");
+        }
+        return repository.approveReview(id, payloadHash, "local-user", undefined, review?.binding);
+      }));
       return 0;
     }
     case "reject": {

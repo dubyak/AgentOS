@@ -17,6 +17,7 @@ import type {
   RunRecord,
 } from "../db/repository.js";
 import type { WorkItem } from "../core/schema.js";
+import type { GitApplyAction } from "../git/git-apply.js";
 import {
   BrowserSessionRegistry,
   expireSessionCookie,
@@ -27,6 +28,7 @@ import {
 export interface ApiRouteOptions {
   repository: AgentRepository;
   worker?: { cancel(workItemId: string): Promise<boolean> };
+  gitApplyAction?: Pick<GitApplyAction, "approve">;
   secret: string;
   csrfToken: string;
   csrfTtlMs: number;
@@ -531,15 +533,32 @@ export async function registerApiRoutes(
   server.post<{ Params: { id: string } }>("/api/reviews/:id/approve", async (request) => {
     const body = decisionSchema.parse(request.body ?? {});
     const review = options.repository.getReview(request.params.id);
-    const decided = review?.action === "agent.plan"
-      ? options.repository.approvePlanReview(request.params.id, body.payloadHash, body.decidedBy, review.binding)
-      : options.repository.approveReview(
+    let decided: ReviewRecord;
+    if (review?.action === "agent.plan") {
+      decided = options.repository.approvePlanReview(
+        request.params.id,
+        body.payloadHash,
+        body.decidedBy,
+        review.binding,
+      );
+    } else if (review?.action === "git.apply") {
+      if (options.gitApplyAction === undefined) {
+        throw new Error("No trusted dispatcher for review action: git.apply");
+      }
+      decided = await options.gitApplyAction.approve(
+        request.params.id,
+        body.payloadHash,
+        body.decidedBy ?? "local-user",
+      );
+    } else {
+      decided = options.repository.approveReview(
         request.params.id,
         body.payloadHash,
         body.decidedBy,
         body.decisionNote,
         review?.binding,
       );
+    }
     return publicReview(decided);
   });
 
