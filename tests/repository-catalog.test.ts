@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
+import { GitCommandRunner } from "../src/git/command.js";
 import { RepositoryInspector } from "../src/git/repository-inspector.js";
 
 const cleanups: Array<() => void> = [];
@@ -99,6 +100,35 @@ describe("repository catalog", () => {
     expect(message).not.toContain("github.com");
   });
 
+  it.each([
+    { label: "query access token", remote: "https://github.com/example/agentos.git?access_token=query-secret" },
+    { label: "query API key", remote: "https://github.com/example/agentos.git?api_key=query-secret" },
+    { label: "scp password", remote: "user:scp-secret@github.com:example/agentos.git" },
+    { label: "scp token", remote: "ghp_non_uri_secret@github.com:example/agentos.git" },
+  ])("rejects credential-bearing $label remote without disclosure", async ({ remote }) => {
+    const { repositoryPath, inspector, input } = fixture();
+    git(repositoryPath, ["remote", "add", "origin", remote]);
+
+    let message = "";
+    try {
+      await inspector.inspectRegistration(input);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toBe("Repository remote contains embedded credentials");
+    expect(message).not.toContain("query-secret");
+    expect(message).not.toContain("scp-secret");
+    expect(message).not.toContain("ghp_non_uri_secret");
+    expect(message).not.toContain("github.com");
+  });
+
+  it("preserves a legitimate scp-like SSH identity", async () => {
+    const { repositoryPath, inspector, input } = fixture();
+    git(repositoryPath, ["remote", "add", "origin", "git@github.com:example/agentos.git"]);
+
+    await expect(inspector.inspectRegistration(input)).resolves.toMatchObject({ id: "agentos" });
+  });
+
   it("rejects empty, oversized, and unsafe test command argument arrays", async () => {
     const { inspector, input } = fixture();
     const oversizedArgv = Array.from({ length: 101 }, () => "arg");
@@ -131,5 +161,41 @@ describe("repository catalog", () => {
     expect(() => database.prepare(
       "UPDATE repository_catalog SET repository_identity = ? WHERE id = ?",
     ).run(`sha256:${"0".repeat(64)}`, entry.id)).toThrow("repository catalog identity is immutable");
+  });
+
+  it("rejects configured sensitive values before catalog persistence", async () => {
+    const { database, inspector, input } = fixture();
+    const secret = "catalog-test-secret-value";
+    const repository = new AgentRepository(database, { sensitiveValues: [secret] });
+    const entry = await inspector.inspectRegistration({
+      ...input,
+      testCommands: [["npm", "run", "test", secret]],
+    });
+
+    let message = "";
+    try {
+      repository.registerRepository(entry);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toBe("Repository test command contains sensitive data");
+    expect(message).not.toContain(secret);
+    expect(repository.listRegisteredRepositories()).toEqual([]);
+  });
+
+  it("applies a finite default timeout to Git commands", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agentos-git-timeout-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const command = join(root, "git");
+    writeFileSync(command, "#!/bin/sh\n/bin/sleep 0.2\n");
+    chmodSync(command, 0o755);
+    const previousPath = process.env.PATH;
+    process.env.PATH = root;
+    try {
+      await expect(new GitCommandRunner(20).run(process.cwd(), ["status"])).rejects.toThrow();
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    }
   });
 });

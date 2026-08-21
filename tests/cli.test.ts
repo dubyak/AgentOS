@@ -456,6 +456,36 @@ describe("CLI", () => {
     expect(result.status).toBe(1);
   });
 
+  it("does not persist or print sensitive repository test command values", () => {
+    const parent = mkdtempSync(join(tmpdir(), "agentos-cli-repository-secret-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dataDirectory = join(parent, "runtime");
+    const repositoryPath = join(parent, "repository");
+    const secret = "cli-catalog-secret-value";
+    mkdirSync(repositoryPath);
+    spawnSync("git", ["init", "-b", "main"], { cwd: repositoryPath });
+    spawnSync("git", ["-c", "user.name=AgentOS Test", "-c", "user.email=agentos@example.test", "commit", "--allow-empty", "-m", "initial"], { cwd: repositoryPath });
+
+    const result = runCli(
+      dataDirectory,
+      ["repository", "register", "--json", "-"],
+      JSON.stringify({
+        id: "secret-repository",
+        canonicalPath: repositoryPath,
+        allowedBaseBranches: ["main"],
+        targetBranch: "main",
+        testCommands: [["npm", "run", "test", secret]],
+      }),
+      { AGENTOS_CATALOG_SECRET: secret },
+    );
+    const listed = runCli(dataDirectory, ["repository", "list"], undefined, { AGENTOS_CATALOG_SECRET: secret });
+
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}${listed.stdout}${listed.stderr}`).not.toContain(secret);
+    expect(listed.status, listed.stderr).toBe(0);
+    expect(JSON.parse(listed.stdout)).toEqual([]);
+  });
+
   it("redacts the installation secret when CLI ingestion crosses the persistence boundary", () => {
     const parent = mkdtempSync(join(tmpdir(), "agentos-cli-secret-"));
     cleanups.push(() => rmSync(parent, { recursive: true, force: true }));

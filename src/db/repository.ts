@@ -1205,6 +1205,9 @@ export class AgentRepository {
 
   registerRepository(value: RepositoryCatalogEntry): RepositoryCatalogEntry {
     const entry = repositoryCatalogEntrySchema.parse(value);
+    for (const command of entry.testCommands) {
+      for (const argument of command) this.controlValue(argument, "Repository test command");
+    }
     this.database.prepare(`
       INSERT INTO repository_catalog (
         id, canonical_path, repository_identity, allowed_base_branches_json,

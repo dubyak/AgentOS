@@ -13,6 +13,19 @@ function hasEmbeddedCredentials(remoteOutput: string): boolean {
   return remoteOutput.split("\n").some((line) => {
     const url = line.trim().split(/\s+/)[1];
     if (!url) return false;
+    const query = url.includes("?") ? url.slice(url.indexOf("?") + 1).split("#", 1)[0]! : "";
+    if ([...new URLSearchParams(query).keys()].some((key) => (
+      /^(?:(?:access|oauth|private)[_-]?token|token|api[_-]?key|password|passwd|secret|authorization|auth)$/i.test(key)
+    ))) return true;
+
+    const scp = /^([^/?#]+)@[^/?#]+:/.exec(url);
+    if (scp) {
+      const identity = scp[1]!;
+      return identity.includes(":")
+        || /^(?:token|api[_-]?key|password|passwd|secret|authorization|auth)$/i.test(identity)
+        || /^(?:xox[baprs]-|ghp_|github_pat_|sk-|AKIA|ya29\.)/i.test(identity);
+    }
+
     const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(url);
     if (!match) return false;
     const authority = match[1]!;
