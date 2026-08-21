@@ -57,6 +57,19 @@ class ThrowAfterWorktreeAdd extends GitCommandRunner {
   }
 }
 
+class ThrowAfterWorktreeRemove extends GitCommandRunner {
+  private thrown = false;
+
+  override async run(cwd: string, args: readonly string[]) {
+    const result = await super.run(cwd, args);
+    if (!this.thrown && args[0] === "worktree" && args[1] === "remove") {
+      this.thrown = true;
+      throw new Error("simulated post-removal interruption");
+    }
+    return result;
+  }
+}
+
 class InvalidUtfPathRunner extends GitCommandRunner {
   override async runBuffer(cwd: string, args: readonly string[]) {
     const result = await super.runBuffer(cwd, args);
@@ -556,6 +569,30 @@ describe("CodingWorktree", () => {
     rmSync(registeredMissingWorkspace.worktreePath, { recursive: true });
     await expect(registeredMissing.service.abandon({ runId: registeredMissing.run.id })).rejects.toThrow("missing");
     expect(registeredMissing.repository.getCodingWorkspaceByRun(registeredMissing.run.id)?.status).toBe("prepared");
+
+    const corrupt = await fixture();
+    const corruptWorkspace = await corrupt.service.prepare({ workItemId: corrupt.item.id, runId: corrupt.run.id, repository: corrupt.registeredRepository, baseRef: "main", runDirectory: corrupt.runDirectory });
+    git(corrupt.repositoryPath, ["worktree", "remove", corruptWorkspace.worktreePath]);
+    const corruptIntent = join(dirname(corruptWorkspace.worktreePath), "git.abandon-checkpoint");
+    writeFileSync(corruptIntent, "{}\n", { mode: 0o400 });
+    chmodSync(corruptIntent, 0o400);
+    await expect(corrupt.service.abandon({ runId: corrupt.run.id })).rejects.toThrow("match");
+    expect(git(corrupt.repositoryPath, ["branch", "--list", corruptWorkspace.branchName])).not.toBe("");
+  });
+
+  it("resumes abandonment after removal interrupts before branch deletion and settlement", async () => {
+    const context = await fixture();
+    const service = new CodingWorktree(context.repository, new ThrowAfterWorktreeRemove(), passthroughSandbox);
+    const workspace = await service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+
+    await expect(service.abandon({ runId: context.run.id })).rejects.toThrow("post-removal interruption");
+    expect(existsSync(workspace.worktreePath)).toBe(false);
+    expect(git(context.repositoryPath, ["branch", "--list", workspace.branchName])).not.toBe("");
+    expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("prepared");
+
+    await service.abandon({ runId: context.run.id });
+    expect(git(context.repositoryPath, ["branch", "--list", workspace.branchName])).toBe("");
+    expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("abandoned");
   });
 
   it("retires an applied worktree without changing its result provenance", async () => {
@@ -582,5 +619,25 @@ describe("CodingWorktree", () => {
 
     await expect(missing.service.retireApplied({ runId: missing.run.id })).rejects.toThrow("proof");
     expect(git(missing.repositoryPath, ["branch", "--list", missingWorkspace.branchName])).not.toBe("");
+  });
+
+  it("resumes applied-worktree retirement after removal interrupts before branch deletion", async () => {
+    const context = await fixture();
+    const service = new CodingWorktree(context.repository, new ThrowAfterWorktreeRemove(), passthroughSandbox);
+    const workspace = await service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "applied\n");
+    const evidence = await service.finalize({ runId: context.run.id });
+    context.repository.settleCodingWorkspace(context.run.id, { status: "applied" });
+
+    await expect(service.retireApplied({ runId: context.run.id })).rejects.toThrow("post-removal interruption");
+    expect(existsSync(workspace.worktreePath)).toBe(false);
+    expect(git(context.repositoryPath, ["branch", "--list", workspace.branchName])).not.toBe("");
+
+    await service.retireApplied({ runId: context.run.id });
+    expect(git(context.repositoryPath, ["branch", "--list", workspace.branchName])).toBe("");
+    expect(context.repository.getCodingWorkspaceByRun(context.run.id)).toMatchObject({
+      status: "applied",
+      resultCommit: evidence.resultCommit,
+    });
   });
 });

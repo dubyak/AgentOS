@@ -298,13 +298,13 @@ export class CodingWorktree {
       await this.verifyWorktree(workspace, expectedHead);
       const status = await this.status(workspace.worktreePath);
       if (status.length > 0) throw new Error("Coding worktree has changes and cannot be abandoned");
+      this.writeCleanupIntent(workspace, "abandon", expectedHead);
       await this.git.run(registered.canonicalPath, ["worktree", "remove", workspace.worktreePath]);
-      await this.recordCleanupProof(workspace, "abandon", expectedHead);
     } else {
       if (await this.registeredWorktree(registered.canonicalPath, workspace.worktreePath)) {
         throw new Error("Registered coding worktree path is missing");
       }
-      this.requireCleanupProof(workspace, "abandon", expectedHead);
+      this.requireCleanupIntent(workspace, "abandon", expectedHead);
     }
     await this.deleteRecognizedBranch(registered.canonicalPath, workspace.branchName, expectedHead);
     this.repository.settleCodingWorkspace(workspace.runId, { status: "abandoned" });
@@ -322,13 +322,13 @@ export class CodingWorktree {
       if ((await this.status(workspace.worktreePath)).length > 0) {
         throw new Error("Applied coding worktree has changes and cannot be retired");
       }
+      this.writeCleanupIntent(workspace, "retire", workspace.resultCommit);
       await this.git.run(registered.canonicalPath, ["worktree", "remove", workspace.worktreePath]);
-      await this.recordCleanupProof(workspace, "retire", workspace.resultCommit);
     } else {
       if (await this.registeredWorktree(registered.canonicalPath, workspace.worktreePath)) {
         throw new Error("Registered applied worktree path is missing");
       }
-      this.requireCleanupProof(workspace, "retire", workspace.resultCommit);
+      this.requireCleanupIntent(workspace, "retire", workspace.resultCommit);
     }
     await this.deleteRecognizedBranch(registered.canonicalPath, workspace.branchName, workspace.resultCommit);
   }
@@ -497,6 +497,8 @@ export class CodingWorktree {
       action,
       branchName: workspace.branchName,
       expectedHead,
+      repositoryId: workspace.repositoryId,
+      repositoryIdentity: workspace.repositoryIdentity,
       runId: workspace.runId,
       worktreePath: workspace.worktreePath,
     })}\n`);
@@ -506,22 +508,15 @@ export class CodingWorktree {
     return join(dirname(workspace.worktreePath), `git.${action}-checkpoint`);
   }
 
-  private async recordCleanupProof(
+  private writeCleanupIntent(
     workspace: CodingWorkspaceRecord,
     action: "abandon" | "retire",
     expectedHead: string,
-  ): Promise<void> {
-    const registered = this.requiredRepository(workspace);
-    if (
-      pathExists(workspace.worktreePath)
-      || await this.registeredWorktree(registered.canonicalPath, workspace.worktreePath)
-    ) {
-      throw new Error("Coding worktree removal could not be proven");
-    }
+  ): void {
     writeImmutable(this.cleanupProofPath(workspace, action), this.cleanupProofBytes(workspace, action, expectedHead));
   }
 
-  private requireCleanupProof(
+  private requireCleanupIntent(
     workspace: CodingWorkspaceRecord,
     action: "abandon" | "retire",
     expectedHead: string,
@@ -530,7 +525,7 @@ export class CodingWorktree {
     try {
       proof = physicalFile(this.cleanupProofPath(workspace, action));
     } catch {
-      throw new Error("Missing coding worktree has no durable cleanup proof");
+      throw new Error("Missing coding worktree has no durable cleanup intent proof");
     }
     if (!proof.equals(this.cleanupProofBytes(workspace, action, expectedHead))) {
       throw new Error("Coding worktree cleanup proof does not match persisted identity");
