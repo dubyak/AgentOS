@@ -9,30 +9,49 @@ import {
 } from "./contracts.js";
 import { GitCommandRunner } from "./command.js";
 
+function credentialLikeName(value: string): boolean {
+  return value.length > 256
+    || /token|secret|password|passwd|api[-_]?key|authorization/i.test(value)
+    || /^auth$/i.test(value);
+}
+
+function decodedComponent(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function clearlyNonSecretSshIdentity(value: string): boolean {
+  const identity = decodedComponent(value);
+  return identity !== undefined
+    && /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/.test(identity)
+    && !credentialLikeName(identity)
+    && !/^(?:xox[baprs]-|ghp_|github_pat_|sk-|AKIA|ya29\.)/i.test(identity);
+}
+
 function hasEmbeddedCredentials(remoteOutput: string): boolean {
   return remoteOutput.split("\n").some((line) => {
     const url = line.trim().split(/\s+/)[1];
     if (!url) return false;
     const query = url.includes("?") ? url.slice(url.indexOf("?") + 1).split("#", 1)[0]! : "";
-    if ([...new URLSearchParams(query).keys()].some((key) => (
-      /^(?:(?:access|oauth|private)[_-]?token|token|api[_-]?key|password|passwd|secret|authorization|auth)$/i.test(key)
-    ))) return true;
+    if ([...new URLSearchParams(query).keys()].some(credentialLikeName)) return true;
 
     const scp = /^([^/?#]+)@[^/?#]+:/.exec(url);
-    if (scp) {
-      const identity = scp[1]!;
-      return identity.includes(":")
-        || /^(?:token|api[_-]?key|password|passwd|secret|authorization|auth)$/i.test(identity)
-        || /^(?:xox[baprs]-|ghp_|github_pat_|sk-|AKIA|ya29\.)/i.test(identity);
-    }
+    if (scp) return !clearlyNonSecretSshIdentity(scp[1]!);
 
-    const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(url);
+    const match = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)/i.exec(url);
     if (!match) return false;
-    const authority = match[1]!;
+    const scheme = match[1]!.toLowerCase();
+    const authority = match[2]!;
     const at = authority.lastIndexOf("@");
     if (at < 0) return false;
     const userInfo = authority.slice(0, at);
-    return /^https?:/i.test(url) || userInfo.includes(":");
+    if (scheme === "ssh" || scheme === "git+ssh") {
+      return userInfo.includes(":") || !clearlyNonSecretSshIdentity(userInfo);
+    }
+    return true;
   });
 }
 

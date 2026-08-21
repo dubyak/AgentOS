@@ -103,8 +103,16 @@ describe("repository catalog", () => {
   it.each([
     { label: "query access token", remote: "https://github.com/example/agentos.git?access_token=query-secret" },
     { label: "query API key", remote: "https://github.com/example/agentos.git?api_key=query-secret" },
+    { label: "query authorization", remote: "https://github.com/example/agentos.git?authorization=query-secret" },
+    { label: "query client secret", remote: "https://github.com/example/agentos.git?client_secret=client-query-secret" },
+    { label: "query refresh token", remote: "https://github.com/example/agentos.git?refresh_token=refresh-query-secret" },
+    { label: "query compound password", remote: "https://github.com/example/agentos.git?database-password=password-query-secret" },
+    { label: "query camel-case passwd", remote: "https://github.com/example/agentos.git?servicePasswd=passwd-query-secret" },
+    { label: "query percent-decoded secret", remote: "https://github.com/example/agentos.git?client%5Fsecret=decoded-query-secret" },
     { label: "scp password", remote: "user:scp-secret@github.com:example/agentos.git" },
     { label: "scp token", remote: "ghp_non_uri_secret@github.com:example/agentos.git" },
+    { label: "URI token username", remote: "ssh://ghp_hidden@github.com/example/agentos.git" },
+    { label: "URI credential-like username", remote: "ssh://client_secret@github.com/example/agentos.git" },
   ])("rejects credential-bearing $label remote without disclosure", async ({ remote }) => {
     const { repositoryPath, inspector, input } = fixture();
     git(repositoryPath, ["remote", "add", "origin", remote]);
@@ -125,6 +133,13 @@ describe("repository catalog", () => {
   it("preserves a legitimate scp-like SSH identity", async () => {
     const { repositoryPath, inspector, input } = fixture();
     git(repositoryPath, ["remote", "add", "origin", "git@github.com:example/agentos.git"]);
+
+    await expect(inspector.inspectRegistration(input)).resolves.toMatchObject({ id: "agentos" });
+  });
+
+  it("preserves a legitimate URI SSH identity", async () => {
+    const { repositoryPath, inspector, input } = fixture();
+    git(repositoryPath, ["remote", "add", "origin", "ssh://git@github.com/example/agentos.git"]);
 
     await expect(inspector.inspectRegistration(input)).resolves.toMatchObject({ id: "agentos" });
   });
