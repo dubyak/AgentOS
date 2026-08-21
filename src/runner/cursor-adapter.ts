@@ -6,6 +6,7 @@ import { redactForPersistence } from "../core/redaction.js";
 import type {
   AdapterAvailability,
   AgentAdapter,
+  AgentProviderMetadata,
   AgentRequest,
   AgentResult,
 } from "./adapter.js";
@@ -50,7 +51,20 @@ function loggedIn(result: Pick<ProcessResult, "status" | "output">): boolean {
   }
 }
 
-function processFailure(result: ProcessResult, extraDiagnostics: readonly string[] = []): AgentResult {
+function redactCursorLine(text: string, sensitiveValues: readonly string[]): string {
+  try {
+    return JSON.stringify(redactForPersistence(JSON.parse(text), sensitiveValues));
+  } catch {
+    return String(redactForPersistence(text, sensitiveValues));
+  }
+}
+
+function processFailure(
+  result: ProcessResult,
+  extraDiagnostics: readonly string[] = [],
+  providerMetadata?: AgentProviderMetadata,
+  sensitiveValues: readonly string[] = [],
+): AgentResult {
   const failureText = `${result.output}\n${result.error}`;
   const exhausted = /\busage\s+limit\s+(?:reached|exhausted)\b|\bquota\s+(?:exhausted|depleted|reached)\b|\bcredits?\s+(?:exhausted|depleted)\b/i
     .test(failureText);
@@ -61,15 +75,13 @@ function processFailure(result: ProcessResult, extraDiagnostics: readonly string
     ...extraDiagnostics,
     ...result.lines
       .filter((line) => line.malformed)
-      .map((line) => String(redactForPersistence(line.text))),
+      .map((line) => redactCursorLine(line.text, sensitiveValues)),
   ];
-  const output = result.lines
-    .filter((line) => line.stream === "stdout" && !line.malformed)
-    .map((line) => line.text)
-    .join("\n");
+  const output = "";
+  const redactedError = String(redactForPersistence(result.error, sensitiveValues));
   const error = authenticationFailure
-    ? [result.error.trim(), "Cursor subscription authentication expired; run cursor login"].filter(Boolean).join("\n")
-    : result.error || undefined;
+    ? [redactedError.trim(), "Cursor subscription authentication expired; run cursor login"].filter(Boolean).join("\n")
+    : redactedError || undefined;
   const status = blocked ? "unsupported" : result.status === "completed" ? "failed" : result.status;
   if (status === "failed") {
     return {
@@ -79,6 +91,7 @@ function processFailure(result: ProcessResult, extraDiagnostics: readonly string
       transient: true,
       exitCode: result.exitCode,
       diagnostics,
+      ...(providerMetadata === undefined ? {} : { providerMetadata }),
     };
   }
   return {
@@ -89,15 +102,31 @@ function processFailure(result: ProcessResult, extraDiagnostics: readonly string
     transient: blocked ? false : status === "timed_out",
     truncated: result.truncated,
     diagnostics,
+    ...(providerMetadata === undefined ? {} : { providerMetadata }),
   };
 }
 
-function cursorVersionDiagnostic(versionOutput: string, sensitiveValues: readonly string[]): string {
-  const redacted = String(redactForPersistence(versionOutput.trim(), sensitiveValues));
-  return `Cursor CLI version: ${redacted || "unknown"}`;
+interface CursorStreamState {
+  finalText?: string;
+  cliVersion?: string;
+  model?: string;
 }
 
-function inspectCursorFinalResult(line: string, capture: (result: string | undefined) => void): void {
+function boundedProviderField(
+  value: unknown,
+  maxLength: number,
+  sensitiveValues: readonly string[],
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const redacted = String(redactForPersistence(value, sensitiveValues)).trim().slice(0, maxLength);
+  return redacted === "" ? undefined : redacted;
+}
+
+function inspectCursorEvent(
+  line: string,
+  state: CursorStreamState,
+  sensitiveValues: readonly string[],
+): void {
   let value: unknown;
   try {
     value = JSON.parse(line);
@@ -106,19 +135,34 @@ function inspectCursorFinalResult(line: string, capture: (result: string | undef
   }
   if (value === null || typeof value !== "object") return;
   const record = value as Record<string, unknown>;
-  if (record.type === "result" && record.subtype === "success") {
-    capture(typeof record.result === "string" ? record.result : undefined);
+  if (
+    (record.type === "system" && record.subtype === "init")
+    || record.type === "result"
+  ) {
+    state.cliVersion = boundedProviderField(record.version, 100, sensitiveValues) ?? state.cliVersion;
+    state.model = boundedProviderField(record.model, 200, sensitiveValues) ?? state.model;
   }
+  if (record.type === "result" && record.subtype === "success") {
+    state.finalText = typeof record.result === "string" ? record.result : undefined;
+  }
+}
+
+function providerMetadata(state: CursorStreamState): AgentProviderMetadata | undefined {
+  return state.cliVersion === undefined && state.model === undefined
+    ? undefined
+    : {
+        ...(state.cliVersion === undefined ? {} : { cliVersion: state.cliVersion }),
+        ...(state.model === undefined ? {} : { model: state.model }),
+      };
 }
 
 function parseFinalCursorResult(
   result: ProcessResult,
   finalText: string | undefined,
   sensitiveValues: readonly string[],
-  versionDiagnostic: string,
+  metadata?: AgentProviderMetadata,
 ): AgentResult {
   const diagnostics = [
-    versionDiagnostic,
     ...result.lines
       .filter((line) => line.malformed)
       .map((line) => String(redactForPersistence(line.text, sensitiveValues))),
@@ -126,8 +170,15 @@ function parseFinalCursorResult(
   try {
     if (finalText === undefined) throw new Error("Agent result protocol error: final Cursor result is missing");
     const parsed = redactAgentResult(parseAgentResultEnvelope(finalText), sensitiveValues);
-    if (parsed.status === "needs_input") return parsed;
-    return { ...parsed, exitCode: result.exitCode, diagnostics };
+    if (parsed.status === "needs_input") {
+      return { ...parsed, ...(metadata === undefined ? {} : { providerMetadata: metadata }) };
+    }
+    return {
+      ...parsed,
+      exitCode: result.exitCode,
+      diagnostics,
+      ...(metadata === undefined ? {} : { providerMetadata: metadata }),
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
@@ -137,6 +188,7 @@ function parseFinalCursorResult(
       transient: false,
       exitCode: result.exitCode,
       diagnostics: [...diagnostics, String(redactForPersistence(message, sensitiveValues))],
+      ...(metadata === undefined ? {} : { providerMetadata: metadata }),
     };
   }
 }
@@ -260,13 +312,12 @@ export class CursorAdapter implements AgentAdapter {
       }
     };
     const version = await probe(["--version"], 4_096);
-    if (version.status === "cancelled") return processFailure(version);
+    if (version.status === "cancelled") return processFailure(version, [], undefined, sensitiveValues);
     if (version.status !== "completed") {
       return { status: "unsupported", output: "", error: "Cursor CLI is unavailable", transient: false };
     }
-    const versionDiagnostic = cursorVersionDiagnostic(version.output, sensitiveValues);
     const help = await probe(["--help"]);
-    if (help.status === "cancelled") return processFailure(help, [versionDiagnostic]);
+    if (help.status === "cancelled") return processFailure(help, [], undefined, sensitiveValues);
     const missing = cursorMissingCapabilities(`${help.output}\n${help.error}`);
     if (help.status !== "completed" || missing.length > 0) {
       return {
@@ -274,40 +325,36 @@ export class CursorAdapter implements AgentAdapter {
         output: "",
         error: `Cursor is missing required capabilities: ${missing.join(", ") || "--help"}`,
         transient: false,
-        diagnostics: [versionDiagnostic],
       };
     }
     const sandbox = await probe(["sandbox", "run", "--help"]);
-    if (sandbox.status === "cancelled") return processFailure(sandbox, [versionDiagnostic]);
+    if (sandbox.status === "cancelled") return processFailure(sandbox, [], undefined, sensitiveValues);
     if (sandbox.status !== "completed") {
       return {
         status: "unsupported",
         output: "",
         error: "Cursor sandbox capability is unavailable",
         transient: false,
-        diagnostics: [versionDiagnostic],
       };
     }
     const status = await probe(["status"]);
-    if (status.status === "cancelled") return processFailure(status, [versionDiagnostic]);
+    if (status.status === "cancelled") return processFailure(status, [], undefined, sensitiveValues);
     if (!loggedIn(status)) {
       return {
         status: "unsupported",
         output: "",
         error: "Cursor subscription login is required; run cursor login",
         transient: false,
-        diagnostics: [versionDiagnostic],
       };
     }
     const enable = await probe(["sandbox", "enable"]);
-    if (enable.status === "cancelled") return processFailure(enable, [versionDiagnostic]);
+    if (enable.status === "cancelled") return processFailure(enable, [], undefined, sensitiveValues);
     if (enable.status !== "completed") {
       return {
         status: "unsupported",
         output: "",
         error: "Cursor sandbox enablement is unavailable",
         transient: false,
-        diagnostics: [versionDiagnostic],
       };
     }
     if (dedicatedConfigContainsMcp(this.configDirectory)) {
@@ -316,12 +363,11 @@ export class CursorAdapter implements AgentAdapter {
         output: "",
         error: "Cursor dedicated configuration contains MCP",
         transient: false,
-        diagnostics: [versionDiagnostic],
       };
     }
 
     let identity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;
-    let finalText: string | undefined;
+    const streamState: CursorStreamState = {};
     let result: ProcessResult;
     try {
       result = await runProcess({
@@ -339,7 +385,7 @@ export class CursorAdapter implements AgentAdapter {
         timeoutMs: request.timeoutMs,
         maxOutputBytes: request.maxOutputBytes,
         parseJsonLines: true,
-        inspectRawStdoutLine: (line) => inspectCursorFinalResult(line, (text) => { finalText = text; }),
+        inspectRawStdoutLine: (line) => inspectCursorEvent(line, streamState, sensitiveValues),
         env: environment,
         onProcessStarted: (started) => {
           identity = started;
@@ -349,7 +395,8 @@ export class CursorAdapter implements AgentAdapter {
     } finally {
       if (identity !== undefined) request.onProcessFinished(identity);
     }
-    if (result.status !== "completed") return processFailure(result, [versionDiagnostic]);
+    const metadata = providerMetadata(streamState);
+    if (result.status !== "completed") return processFailure(result, [], metadata, sensitiveValues);
     if (result.truncated) {
       return {
         status: "failed",
@@ -358,15 +405,15 @@ export class CursorAdapter implements AgentAdapter {
         transient: false,
         exitCode: result.exitCode,
         diagnostics: [
-          versionDiagnostic,
           ...result.lines
             .filter((line) => line.malformed)
             .map((line) => String(redactForPersistence(line.text, sensitiveValues))),
         ],
+        ...(metadata === undefined ? {} : { providerMetadata: metadata }),
       };
     }
-    const normalized = parseFinalCursorResult(result, finalText, sensitiveValues, versionDiagnostic);
-    finalText = undefined;
+    const normalized = parseFinalCursorResult(result, streamState.finalText, sensitiveValues, metadata);
+    streamState.finalText = undefined;
     return normalized;
   }
 }

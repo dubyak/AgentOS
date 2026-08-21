@@ -48,7 +48,12 @@ const questionsSchema = z.array(z.strictObject({
 
 const assumptionsSchema = z.array(nonBlankString(2_000)).max(10);
 
-const completedResultSchema = z.strictObject({
+export const agentProviderMetadataSchema = z.strictObject({
+  cliVersion: z.string().trim().min(1).max(100).optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+});
+
+const completedEnvelopeSchema = z.strictObject({
   status: z.literal("completed"),
   output: boundedOutput,
   artifacts: artifactsSchema,
@@ -73,16 +78,21 @@ const failedEnvelopeSchema = z.strictObject({
 });
 
 const agentResultEnvelopeSchema = z.discriminatedUnion("status", [
-  completedResultSchema,
+  completedEnvelopeSchema,
   needsInputEnvelopeSchema,
   failedEnvelopeSchema,
 ]);
+
+const completedResultSchema = completedEnvelopeSchema.extend({
+  providerMetadata: agentProviderMetadataSchema.optional(),
+}).strict();
 
 const needsInputResultSchema = z.strictObject({
   status: z.literal("needs_input"),
   questions: questionsSchema,
   reason: nonBlankString(4_000),
   suggestedAssumptions: assumptionsSchema,
+  providerMetadata: agentProviderMetadataSchema.optional(),
 });
 
 const failedResultSchema = z.strictObject({
@@ -92,6 +102,7 @@ const failedResultSchema = z.strictObject({
   transient: z.boolean(),
   exitCode: z.number().int().optional(),
   diagnostics: diagnosticsSchema,
+  providerMetadata: agentProviderMetadataSchema.optional(),
 });
 
 const operationalResultSchema = z.strictObject({
@@ -102,6 +113,7 @@ const operationalResultSchema = z.strictObject({
   transient: z.boolean().optional(),
   truncated: z.boolean().optional(),
   diagnostics: diagnosticsSchema,
+  providerMetadata: agentProviderMetadataSchema.optional(),
 });
 
 export const agentResultSchema = z.discriminatedUnion("status", [

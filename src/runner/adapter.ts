@@ -34,12 +34,18 @@ export interface AgentQuestion {
   readonly prompt: string;
 }
 
+export interface AgentProviderMetadata {
+  readonly cliVersion?: string;
+  readonly model?: string;
+}
+
 export interface AgentCompletedResult {
   status: "completed";
   output: string;
   artifacts: readonly { kind: string; content?: string }[];
   exitCode?: number;
   diagnostics?: readonly string[];
+  providerMetadata?: AgentProviderMetadata;
 }
 
 export interface AgentNeedsInputResult {
@@ -47,6 +53,7 @@ export interface AgentNeedsInputResult {
   questions: readonly AgentQuestion[];
   reason: string;
   suggestedAssumptions: readonly string[];
+  providerMetadata?: AgentProviderMetadata;
 }
 
 export interface AgentFailedResult {
@@ -56,6 +63,7 @@ export interface AgentFailedResult {
   transient: boolean;
   exitCode?: number;
   diagnostics?: readonly string[];
+  providerMetadata?: AgentProviderMetadata;
 }
 
 export interface AgentOperationalResult {
@@ -66,6 +74,7 @@ export interface AgentOperationalResult {
   transient?: boolean;
   truncated?: boolean;
   diagnostics?: readonly string[];
+  providerMetadata?: AgentProviderMetadata;
 }
 
 export type AgentResultStatus = AgentResult["status"];

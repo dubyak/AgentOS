@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -16,7 +17,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { AgentAdapter, AgentResult } from "../src/runner/adapter.js";
+import type { AgentAdapter, AgentRequest, AgentResult } from "../src/runner/adapter.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
 import { AdapterRegistry } from "../src/runner/adapter-registry.js";
 import { defaultProfileRegistry, ProfileRegistry } from "../src/runner/profile-registry.js";
@@ -27,7 +28,7 @@ import { AgentRepository, RunAttemptNotActiveError } from "../src/db/repository.
 import { decideSideEffect } from "../src/core/side-effect-policy.js";
 import { GENERAL_WORKFLOW_V1, GENERAL_WORKFLOW_V1_1 } from "../src/workflows/definition.js";
 import { loadWorkflowPackContext } from "../src/workflows/pack-context.js";
-import { CODING_WORKFLOW_PACK } from "../src/workflows/pack.js";
+import { CODING_WORKFLOW_PACK, SLACK_TASK_WORKFLOW_PACK } from "../src/workflows/pack.js";
 
 const cleanups: Array<() => void> = [];
 const readyFakeAdapter = {
@@ -186,6 +187,111 @@ function resolvedFakeProfile(requiredCapabilities: readonly string[]) {
 }
 
 describe("Worker", () => {
+  it("runs a non-coding Cursor invocation in its immutable disposable workspace", async () => {
+    const { database, directory } = createStore();
+    const profiles = new ProfileRegistry([{
+      id: "cursor_local", version: "1.0.0", adapter: "cursor_agent_cli",
+      providerFamily: "cursor", authMode: "subscription", executionLocation: "local",
+      capabilities: ["slack_draft"], classifications: ["internal"], fixtureOnly: false,
+    }]);
+    const repo = new AgentRepository(database, { profileRegistry: profiles });
+    const item = repo.ingest({
+      source: "test",
+      source_event_id: crypto.randomUUID(),
+      title: "Draft in Cursor",
+      workflow: "slack_task",
+      payload: {
+        instructions: "Draft the response.",
+        work_item: "Respond to the launch question.",
+        slack_thread: [{ ts: "1723420800.000100", author: "Maya", text: "Can we share timing?" }],
+        channel_policy: { channel: "#launch-updates", guidance: "Use approved facts only." },
+      },
+      requested_engine: "cursor",
+      classification: "internal",
+    });
+    repo.transition(item.id, "ready");
+    let captured: AgentRequest | undefined;
+    let entriesBeforeLaunch: string[] = [];
+    let manifestAtLaunch: Record<string, unknown> | undefined;
+    let packageArtifactExistedAtLaunch = false;
+    const adapter: AgentAdapter = {
+      id: "cursor_agent_cli",
+      name: "cursor",
+      availability: async () => ({ status: "ready" }),
+      start: async (request) => {
+        captured = request;
+        entriesBeforeLaunch = readdirSync(request.cwd).toSorted();
+        manifestAtLaunch = JSON.parse(readFileSync(join(request.cwd, "agentos-context.json"), "utf8"));
+        packageArtifactExistedAtLaunch = repo.listArtifacts(item.id)
+          .some(({ kind }) => kind === "agent.invocation_package");
+        writeFileSync(join(request.cwd, "result.md"), "Cursor workspace output.\n");
+        return {
+          status: "completed",
+          output: JSON.stringify({
+            draft: "The rollout remains on track.",
+            channel: "#launch-updates",
+            thread_ts: "1723420800.000100",
+            curation: { decision: "hold", reason: "Awaiting reviewer approval." },
+          }),
+          artifacts: [],
+        };
+      },
+    };
+
+    await new Worker(repo, {
+      profileRegistry: profiles,
+      profiles: profiles.profiles,
+      adapterRegistry: new AdapterRegistry([adapter]),
+      runtimeDirectory: directory,
+    }).tick();
+
+    const run = repo.listRuns(item.id)[0]!;
+    const invocation = repo.listAgentInvocations(item.id)[0]!;
+    expect(captured).toMatchObject({
+      cwd: join(directory, "runs", run.id, "invocations", invocation.id, "workspace"),
+    });
+    expect(captured!.allowWorkspaceWrites).toBeUndefined();
+    expect(entriesBeforeLaunch).toEqual(["agentos-context.json"]);
+    expect(packageArtifactExistedAtLaunch).toBe(true);
+    expect(manifestAtLaunch).toMatchObject({
+      invocation_id: invocation.id,
+      workflow_id: "slack_task",
+      workflow_version: run.workflowVersion,
+      prompt: captured!.prompt,
+      pack_contract_sha256: SLACK_TASK_WORKFLOW_PACK.contractHash,
+      result_contract_sha256: SLACK_TASK_WORKFLOW_PACK.resultContractFingerprint,
+      skill_hashes: [{
+        id: "slack_task",
+        version: "1.0.0",
+        sha256: createHash("sha256").update(SLACK_TASK_WORKFLOW_PACK.rolePrompts.executor).digest("hex"),
+        asset_hashes: [],
+      }],
+      preference_hashes: [],
+      approval_constraints: ["slack.post"],
+    });
+    expect(statSync(join(captured!.cwd, "agentos-context.json")).mode & 0o777).toBe(0o400);
+    const packageArtifact = repo.listArtifacts(item.id)
+      .find(({ kind }) => kind === "agent.invocation_package")!;
+    expect(packageArtifact.metadata).toMatchObject({
+      invocation_id: invocation.id,
+      bytes: expect.any(Number),
+      sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+      prompt_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+      skill_hashes: [{
+        id: "slack_task",
+        version: "1.0.0",
+        sha256: createHash("sha256").update(SLACK_TASK_WORKFLOW_PACK.rolePrompts.executor).digest("hex"),
+        asset_hashes: [],
+      }],
+      preference_hashes: [],
+    });
+    const outputArtifact = repo.listArtifacts(item.id)
+      .find(({ kind }) => kind === "agent.workspace_file")!;
+    expect(outputArtifact.path).not.toBe(join(captured!.cwd, "result.md"));
+    expect(readFileSync(outputArtifact.path, "utf8")).toBe("Cursor workspace output.\n");
+    expect(statSync(outputArtifact.path).mode & 0o777).toBe(0o400);
+  });
+
   it("routes planner and executor through different capability-matched profiles", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentos-profile-routing-"));
     const database = openDatabase(join(directory, "agentos.sqlite"));

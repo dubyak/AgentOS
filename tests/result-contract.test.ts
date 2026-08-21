@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { parseAgentResultEnvelope } from "../src/runner/result-contract.js";
+import {
+  parseAgentResult,
+  parseAgentResultEnvelope,
+  redactAgentResult,
+} from "../src/runner/result-contract.js";
 import { FakeAdapter } from "../src/runner/fake-adapter.js";
 
 describe("parseAgentResultEnvelope", () => {
@@ -85,6 +89,40 @@ describe("parseAgentResultEnvelope", () => {
     needsInput.reason = "Project is required.";
     needsInput.suggested_assumptions = ["x".repeat(2_001)];
     expect(() => parseAgentResultEnvelope(JSON.stringify(needsInput))).toThrow("Agent result protocol error");
+  });
+
+  it("persists only bounded Cursor provider metadata fields", () => {
+    expect(parseAgentResult({
+      status: "completed",
+      output: "draft",
+      artifacts: [],
+      providerMetadata: { cliVersion: "Cursor Agent 1.0.0", model: "cursor-large" },
+    })).toMatchObject({
+      providerMetadata: { cliVersion: "Cursor Agent 1.0.0", model: "cursor-large" },
+    });
+    expect(() => parseAgentResult({
+      status: "completed",
+      output: "draft",
+      artifacts: [],
+      providerMetadata: { cliVersion: "1", model: "m", token: "secret" },
+    })).toThrow();
+    expect(() => parseAgentResult({
+      status: "completed",
+      output: "draft",
+      artifacts: [],
+      providerMetadata: { cliVersion: "v".repeat(101), model: "m".repeat(201) },
+    })).toThrow();
+  });
+
+  it("redacts provider metadata before persistence", () => {
+    expect(redactAgentResult({
+      status: "completed",
+      output: "draft",
+      artifacts: [],
+      providerMetadata: { cliVersion: "build secret", model: "secret" },
+    }, ["secret"])).toMatchObject({
+      providerMetadata: { cliVersion: "build [REDACTED]", model: "[REDACTED]" },
+    });
   });
 
 });

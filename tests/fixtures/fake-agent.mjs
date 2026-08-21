@@ -451,6 +451,13 @@ if (mode === "success") {
     }
   } else {
     await readStdin();
+    process.stdout.write(JSON.stringify({
+      type: "system",
+      subtype: "init",
+      version: "Cursor Agent 1.0.0",
+      model: "cursor-large",
+      accessToken: "must-not-persist",
+    }) + "\n");
     if (invocationFile !== undefined) {
       writeFileSync(invocationFile, JSON.stringify({
         args: commandArgs,

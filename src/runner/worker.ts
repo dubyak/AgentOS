@@ -48,6 +48,11 @@ import { AdapterRegistry, defaultAdapterRegistry } from "./adapter-registry.js";
 import { ClaudeAdapter } from "./claude-adapter.js";
 import { CodexAdapter } from "./codex-adapter.js";
 import { buildInvocationContext } from "./context-pack.js";
+import {
+  collectInvocationWorkspaceArtifacts,
+  prepareInvocationPackage,
+  type PreparedInvocationPackage,
+} from "./invocation-package.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import type { AgentProfile } from "./profile.js";
 import { profileHash } from "./profile.js";
@@ -1611,9 +1616,51 @@ export class Worker {
                   invocation.id,
                 );
               }
+              const usesGeneralCursorLane = profile.profile.id === "cursor_local"
+                && !(activeWorkflowPack?.workflowId === "coding" && invocation.stageKey === "execute");
+              let cursorInvocationPackage: PreparedInvocationPackage | undefined;
+              if (usesGeneralCursorLane) {
+                const rolePrompt = invocation.role === "planner"
+                  ? activeWorkflowPack?.rolePrompts.planner
+                  : invocation.role === "executor"
+                    ? activeWorkflowPack?.rolePrompts.executor
+                    : undefined;
+                cursorInvocationPackage = prepareInvocationPackage({
+                  runDirectory,
+                  invocationId: invocation.id,
+                  prompt,
+                  workflowId: claim.run.workflowId ?? claim.workItem.workflow,
+                  workflowVersion: claim.run.workflowVersion ?? "unversioned",
+                  packContractSha256: activeWorkflowPack?.contractHash ?? null,
+                  resultContractSha256: activeWorkflowPack?.resultContractFingerprint ?? null,
+                  selectedSkills: rolePrompt === undefined || activeWorkflowPack === undefined
+                    ? []
+                    : [{
+                        id: activeWorkflowPack.workflowId,
+                        version: activeWorkflowPack.definitionVersion,
+                        instructions: rolePrompt,
+                      }],
+                  selectedPreferences: [],
+                  approvalConstraints: activeWorkflowPack?.protectedActions ?? [],
+                });
+                this.repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, {
+                  kind: "agent.invocation_package",
+                  path: cursorInvocationPackage.manifestPath,
+                  metadata: {
+                    invocation_id: invocation.id,
+                    bytes: cursorInvocationPackage.storedBytes,
+                    sha256: cursorInvocationPackage.manifestSha256,
+                    prompt_sha256: cursorInvocationPackage.manifest.prompt_sha256,
+                    pack_contract_sha256: cursorInvocationPackage.manifest.pack_contract_sha256,
+                    result_contract_sha256: cursorInvocationPackage.manifest.result_contract_sha256,
+                    preference_hashes: cursorInvocationPackage.manifest.preference_hashes,
+                    skill_hashes: cursorInvocationPackage.manifest.skill_hashes,
+                  },
+                });
+              }
               const request: AgentRequest = {
-                prompt,
-                cwd: runDirectory,
+                prompt: cursorInvocationPackage?.manifest.prompt ?? prompt,
+                cwd: cursorInvocationPackage?.workspacePath ?? runDirectory,
                 homeDirectory,
                 onProcessStarted: (identity) => {
                   this.repository.recordProcessIdentity(
@@ -1797,6 +1844,21 @@ export class Worker {
               } catch (error) {
                 if (error instanceof RemoteExecutionDeferredError) throw error;
                 invocationResult = failedAgentResult(error, true);
+              }
+              if (cursorInvocationPackage !== undefined) {
+                try {
+                  const artifacts = collectInvocationWorkspaceArtifacts({
+                    runDirectory,
+                    invocationId: invocation.id,
+                    workspacePath: cursorInvocationPackage.workspacePath,
+                    sanitizeForPersistence: (value) => this.repository.sanitizeForPersistence(value),
+                  });
+                  for (const artifact of artifacts) {
+                    this.repository.recordRunArtifact(claim.run.id, claim.run.attemptToken, artifact);
+                  }
+                } catch (error) {
+                  invocationResult = failedAgentResult(error, false);
+                }
               }
               if (activeWorkflowPack?.workflowId === "article") {
                 invocationResult = normalizedAgentResult(

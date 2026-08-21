@@ -1,3 +1,18 @@
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import type { WorkItem } from "../src/core/schema.js";
@@ -7,6 +22,14 @@ import {
   buildInvocationContext,
   type InvocationContextInput,
 } from "../src/runner/context-pack.js";
+import {
+  collectInvocationWorkspaceArtifacts,
+  prepareInvocationPackage,
+} from "../src/runner/invocation-package.js";
+
+function sha256(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
 
 function researchItem(instructions = "Compare this harness"): WorkItem {
   return {
@@ -205,5 +228,174 @@ For failure: {"status":"failed","error":"<error>","retryable":false}`);
 
     expect(prompt).not.toContain("installation-secret");
     expect(prompt).toContain("[REDACTED]");
+  });
+});
+
+describe("Cursor invocation packages", () => {
+  it("persists an immutable manifest with exact prompt and skill provenance", () => {
+    const runDirectory = mkdtempSync(join(tmpdir(), "agentos-invocation-package-"));
+    try {
+      const prepared = prepareInvocationPackage({
+        runDirectory,
+        invocationId: "invocation-1",
+        prompt: "bounded prompt",
+        workflowId: "strategy",
+        workflowVersion: "1.0.0",
+        packContractSha256: "a".repeat(64),
+        resultContractSha256: "b".repeat(64),
+        selectedSkills: [{
+          id: "strategy",
+          version: "1.0.0",
+          instructions: "Produce a strategy memo.",
+        }],
+        selectedPreferences: [],
+        approvalConstraints: ["review before external action"],
+      });
+
+      expect(prepared.manifest).toMatchObject({
+        manifest_version: 1,
+        invocation_id: "invocation-1",
+        prompt: "bounded prompt",
+        prompt_sha256: sha256("bounded prompt"),
+        pack_contract_sha256: "a".repeat(64),
+        result_contract_sha256: "b".repeat(64),
+        preference_hashes: [],
+        skill_hashes: [{
+          id: "strategy",
+          version: "1.0.0",
+          sha256: sha256("Produce a strategy memo."),
+          asset_hashes: [],
+        }],
+      });
+      const stored = readFileSync(prepared.manifestPath);
+      expect(sha256(stored)).toBe(prepared.manifestSha256);
+      expect(stored.byteLength).toBe(prepared.storedBytes);
+      expect(statSync(prepared.manifestPath).mode & 0o777).toBe(0o400);
+    } finally {
+      rmSync(runDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("copies only valid UTF-8 workspace output into read-only run artifacts", () => {
+    const runDirectory = mkdtempSync(join(tmpdir(), "agentos-invocation-artifacts-"));
+    try {
+      const prepared = prepareInvocationPackage({
+        runDirectory,
+        invocationId: "invocation-1",
+        prompt: "bounded prompt",
+        workflowId: "general",
+        workflowVersion: "1.1.0",
+        selectedSkills: [],
+        selectedPreferences: [],
+      });
+      const output = "Reviewable output.\n";
+      writeFileSync(join(prepared.workspacePath, "result.md"), output);
+
+      const artifacts = collectInvocationWorkspaceArtifacts({
+        runDirectory,
+        invocationId: "invocation-1",
+        workspacePath: prepared.workspacePath,
+        sanitizeForPersistence: (value) => value,
+      });
+
+      expect(artifacts).toHaveLength(1);
+      expect(artifacts[0]).toMatchObject({
+        kind: "agent.workspace_file",
+        metadata: {
+          invocation_id: "invocation-1",
+          relative_path: "result.md",
+          bytes: Buffer.byteLength(output),
+          sha256: sha256(output),
+        },
+      });
+      expect(readFileSync(artifacts[0]!.path, "utf8")).toBe(output);
+      expect(statSync(artifacts[0]!.path).mode & 0o777).toBe(0o400);
+    } finally {
+      rmSync(runDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["symlinks", (workspace: string, outside: string) => symlinkSync(outside, join(workspace, "result.md"))],
+    ["special files", (workspace: string) => execFileSync("mkfifo", [join(workspace, "result.txt")])],
+    ["oversized files", (workspace: string) => writeFileSync(join(workspace, "result.txt"), Buffer.alloc(1_048_577, 0x61))],
+    ["invalid UTF-8", (workspace: string) => writeFileSync(join(workspace, "result.txt"), Buffer.from([0xc3, 0x28]))],
+    ["credential-like content", (workspace: string) => writeFileSync(join(workspace, "result.txt"), "token=ghp_workspace_secret")],
+  ] as const)("rejects %s instead of persisting workspace output", (_label, arrange) => {
+    const runDirectory = mkdtempSync(join(tmpdir(), "agentos-invalid-invocation-artifact-"));
+    const outside = join(runDirectory, "outside.md");
+    try {
+      writeFileSync(outside, "outside");
+      const prepared = prepareInvocationPackage({
+        runDirectory,
+        invocationId: "invocation-1",
+        prompt: "bounded prompt",
+        workflowId: "general",
+        workflowVersion: "1.1.0",
+        selectedSkills: [],
+        selectedPreferences: [],
+      });
+      arrange(prepared.workspacePath, outside);
+
+      expect(() => collectInvocationWorkspaceArtifacts({
+        runDirectory,
+        invocationId: "invocation-1",
+        workspacePath: prepared.workspacePath,
+        sanitizeForPersistence: (value) => {
+          if (typeof value === "string" && value.includes("ghp_")) return "[REDACTED]";
+          return value;
+        },
+      })).toThrow();
+    } finally {
+      rmSync(runDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a workspace root that escapes through a symlink", () => {
+    const runDirectory = mkdtempSync(join(tmpdir(), "agentos-invocation-root-escape-"));
+    try {
+      const workspace = join(runDirectory, "physical-workspace");
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, "result.md"), "output");
+      const escaped = join(runDirectory, "escaped-workspace");
+      symlinkSync(workspace, escaped);
+
+      expect(() => collectInvocationWorkspaceArtifacts({
+        runDirectory,
+        invocationId: "invocation-1",
+        workspacePath: escaped,
+        sanitizeForPersistence: (value) => value,
+      })).toThrow("physical directory");
+    } finally {
+      rmSync(runDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects aggregate output above four MiB before copying any artifact", () => {
+    const runDirectory = mkdtempSync(join(tmpdir(), "agentos-invocation-total-limit-"));
+    try {
+      const prepared = prepareInvocationPackage({
+        runDirectory,
+        invocationId: "invocation-1",
+        prompt: "bounded prompt",
+        workflowId: "general",
+        workflowVersion: "1.1.0",
+        selectedSkills: [],
+        selectedPreferences: [],
+      });
+      for (let index = 0; index < 5; index += 1) {
+        writeFileSync(join(prepared.workspacePath, `result-${index}.txt`), Buffer.alloc(900_000, 0x61));
+      }
+
+      expect(() => collectInvocationWorkspaceArtifacts({
+        runDirectory,
+        invocationId: "invocation-1",
+        workspacePath: prepared.workspacePath,
+        sanitizeForPersistence: (value) => value,
+      })).toThrow("aggregate");
+    } finally {
+      chmodSync(runDirectory, 0o700);
+      rmSync(runDirectory, { recursive: true, force: true });
+    }
   });
 });

@@ -72,16 +72,24 @@ describe("CursorAdapter", () => {
     expect(invocation.env.CURSOR_API_KEY).toBeUndefined();
   });
 
-  it("records bounded redacted Cursor version provenance on completed results", async () => {
+  it("records only bounded safe metadata from structured Cursor events", async () => {
     const { configDirectory, dataDirectory } = roots();
     const result = await adapter("cursor-success", configDirectory, dataDirectory).start(
       request(), new AbortController().signal, resolvedCursorProfile(),
     );
 
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       status: "completed",
-      diagnostics: ["Cursor CLI version: Cursor Agent 1.0.0"],
+      output: "cursor complete",
+      artifacts: [],
+      exitCode: 0,
+      diagnostics: [],
+      providerMetadata: {
+        cliVersion: "Cursor Agent 1.0.0",
+        model: "cursor-large",
+      },
     });
+    expect(JSON.stringify(result)).not.toContain("must-not-persist");
   });
 
   it("adds --force only for a workspace-write request", async () => {
@@ -157,6 +165,7 @@ describe("CursorAdapter", () => {
       questions: [{ id: "scope", prompt: "Which workspace?" }],
       reason: "Workspace is required.",
       suggestedAssumptions: ["Use the current workspace"],
+      providerMetadata: { cliVersion: "Cursor Agent 1.0.0", model: "cursor-large" },
     });
   });
 
@@ -168,7 +177,8 @@ describe("CursorAdapter", () => {
     expect(result).toMatchObject({
       status: "completed",
       output: "cursor complete",
-      diagnostics: ["Cursor CLI version: Cursor Agent 1.0.0", "not-json"],
+      diagnostics: ["not-json"],
+      providerMetadata: { cliVersion: "Cursor Agent 1.0.0", model: "cursor-large" },
     });
   });
 
@@ -184,9 +194,13 @@ describe("CursorAdapter", () => {
 
   it("retains transient provider failures but does not retry exhausted or expired subscriptions", async () => {
     const { configDirectory, dataDirectory } = roots();
-    await expect(adapter("cursor-provider-failure", configDirectory, dataDirectory).start(
+    const providerFailure = await adapter("cursor-provider-failure", configDirectory, dataDirectory).start(
       request(), new AbortController().signal, resolvedCursorProfile(),
-    )).resolves.toMatchObject({ status: "failed", transient: true, error: expect.stringContaining("Cursor provider failed") });
+    );
+    expect(providerFailure).toMatchObject({
+      status: "failed", output: "", transient: true, error: expect.stringContaining("Cursor provider failed"),
+    });
+    expect(JSON.stringify(providerFailure)).not.toContain("must-not-persist");
     await expect(adapter("cursor-subscription-quota", configDirectory, dataDirectory).start(
       request(), new AbortController().signal, resolvedCursorProfile(),
     )).resolves.toMatchObject({ status: "unsupported", transient: false, error: expect.stringContaining("Usage limit") });
