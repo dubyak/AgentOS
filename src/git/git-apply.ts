@@ -136,7 +136,7 @@ class HooklessGitCommandRunner extends GitCommandRunner {
     args: readonly string[],
     options: GitCommandOptions = {},
   ): Promise<GitCommandResult> {
-    return this.delegate.run(cwd, ["-c", "core.hooksPath=/dev/null", ...args], options);
+    return this.delegate.run(cwd, ["-c", "core.hooksPath=/dev/null", ...args], this.safeOptions(options));
   }
 
   override runBuffer(
@@ -144,7 +144,18 @@ class HooklessGitCommandRunner extends GitCommandRunner {
     args: readonly string[],
     options: GitCommandOptions = {},
   ): Promise<GitCommandBufferResult> {
-    return this.delegate.runBuffer(cwd, ["-c", "core.hooksPath=/dev/null", ...args], options);
+    return this.delegate.runBuffer(
+      cwd,
+      ["-c", "core.hooksPath=/dev/null", ...args],
+      this.safeOptions(options),
+    );
+  }
+
+  private safeOptions(options: GitCommandOptions): GitCommandOptions {
+    const env = { ...(options.env ?? process.env) };
+    delete env.GIT_EXTERNAL_DIFF;
+    delete env.GIT_DIFF_OPTS;
+    return { ...options, env };
   }
 }
 
@@ -285,8 +296,12 @@ async function synchronizePrimaryCheckout(
     ? undefined
     : await treeForIndex(git, repositoryPath, lockBytes);
   const [baseWorktree, resultWorktree] = await Promise.all([
-    git.run(repositoryPath, ["diff", "--name-only", validated.payload.base_commit, "--"]),
-    git.run(repositoryPath, ["diff", "--name-only", validated.payload.result_commit, "--"]),
+    git.run(repositoryPath, [
+      "diff", "--no-ext-diff", "--no-textconv", "--name-only", validated.payload.base_commit, "--",
+    ]),
+    git.run(repositoryPath, [
+      "diff", "--no-ext-diff", "--no-textconv", "--name-only", validated.payload.result_commit, "--",
+    ]),
   ]);
   const phase = (name: "refreshed" | "materialized" | "installed", bytes: Buffer) => {
     const path = `${proofPath}.${name}`;
@@ -509,7 +524,8 @@ export class GitApplyBindingValidator {
       throw new Error("Git apply result commit was not created by AgentOS");
     }
     const currentDiff = (await this.git.runBuffer(registered.canonicalPath, [
-      "diff", "--binary", `${payload.base_commit}..${payload.result_commit}`, "--",
+      "diff", "--no-ext-diff", "--no-textconv", "--binary",
+      `${payload.base_commit}..${payload.result_commit}`, "--",
     ])).stdout;
     if (!currentDiff.equals(diff) || sha256(currentDiff) !== payload.diff_sha256) {
       throw new Error("Git apply reviewed diff changed");

@@ -352,6 +352,22 @@ function rewriteImmutable(path: string, bytes: Buffer): void {
   chmodSync(path, 0o400);
 }
 
+function installHidingDiffDriver(
+  context: Fixture,
+  kind: "external" | "textconv",
+): string {
+  const marker = join(context.runDirectory, `${kind}-diff-marker`);
+  const command = join(context.runDirectory, `${kind}-diff`);
+  writeFileSync(command, `#!/bin/sh\ntouch '${marker}'\nprintf 'hidden\\n'\n`, { mode: 0o700 });
+  if (kind === "external") {
+    git(context.primaryPath, ["config", "diff.external", command]);
+  } else {
+    writeFileSync(join(context.primaryPath, ".git", "info", "attributes"), "tracked.txt diff=malicious\n");
+    git(context.primaryPath, ["config", "diff.malicious.textconv", command]);
+  }
+  return marker;
+}
+
 describe("GitApplyAction", () => {
   it.each([
     {
@@ -911,6 +927,50 @@ describe("GitApplyAction", () => {
     expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
     expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
   });
+
+  it.each(["external", "textconv"] as const)(
+    "applies the reviewed file without executing a hiding %s diff driver",
+    async (kind) => {
+      const context = await fixture();
+      const marker = installHidingDiffDriver(context, kind);
+
+      await context.action.approve(context.review.id, context.review.payloadHash, "local-user");
+
+      expect(existsSync(marker)).toBe(false);
+      expect(readFileSync(join(context.primaryPath, "tracked.txt"), "utf8")).toBe("reviewed\n");
+      expect(context.repository.getReview(context.review.id)?.status).toBe("approved");
+    },
+  );
+
+  it.each(["external", "textconv"] as const)(
+    "recovers the reviewed file without executing a hiding %s diff driver",
+    async (kind) => {
+      const context = await fixture();
+      const action = new GitApplyAction(
+        context.repository,
+        context.codingWorktree,
+        new CrashAfterTargetRefAdvance(),
+      );
+      await expect(action.approve(
+        context.review.id,
+        context.review.payloadHash,
+        "local-user",
+      )).rejects.toThrow(/simulated process interruption/i);
+      const marker = installHidingDiffDriver(context, kind);
+
+      const restartedDatabase = openDatabase(context.databasePath);
+      cleanups.push(() => restartedDatabase.close());
+      const restartedRepository = new AgentRepository(restartedDatabase);
+      await new Worker(restartedRepository, {
+        codingWorktree: new CodingWorktree(restartedRepository),
+        runtimeDirectory: join(context.runDirectory, "diff-recovery-runtime"),
+      }).tick();
+
+      expect(existsSync(marker)).toBe(false);
+      expect(readFileSync(join(context.primaryPath, "tracked.txt"), "utf8")).toBe("reviewed\n");
+      expect(restartedRepository.getReview(context.review.id)?.status).toBe("approved");
+    },
+  );
 
   it.each(["post-index-change", "post-checkout"])(
     "does not execute the repository %s hook during protected apply",
