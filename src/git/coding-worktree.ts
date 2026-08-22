@@ -247,7 +247,10 @@ export class CodingWorktree {
         throw new Error("Persisted coding workspace does not match preparation request");
       }
       await this.assertRepository(registered);
-      await this.verifyWorktree(existing, existing.resultCommit ?? existing.baseCommit);
+      const expectedHead = existing.resultCommit ?? existing.baseCommit;
+      await this.verifyWorktree(existing, expectedHead);
+      await this.assertNoGitlinksInTree(existing.worktreePath, expectedHead);
+      await this.assertNoGitlinks(existing.worktreePath);
       this.assertNoMcp(existing.worktreePath);
       return existing;
     }
@@ -269,6 +272,7 @@ export class CodingWorktree {
       "rev-parse", "--verify", `refs/heads/${registered.targetBranch}^{commit}`,
     ])).stdout.trim();
     if (baseCommit !== targetCommit) throw new Error("Coding base does not match target branch");
+    await this.assertNoGitlinksInTree(registered.canonicalPath, baseCommit);
     const now = new Date().toISOString();
     const record: CodingWorkspaceRecord = {
       runId: input.runId,
@@ -290,6 +294,8 @@ export class CodingWorktree {
         "worktree", "add", "-b", branchName, worktreePath, baseCommit,
       ]);
       await this.verifyWorktree(record, baseCommit);
+      await this.assertNoGitlinksInTree(worktreePath, baseCommit);
+      await this.assertNoGitlinks(worktreePath);
       this.assertNoMcp(worktreePath);
       return this.repository.createCodingWorkspace(record);
     } catch (error) {
@@ -308,6 +314,8 @@ export class CodingWorktree {
     await this.assertRepository(registered);
     if (workspace.status === "review_pending") {
       await this.verifyWorktree(workspace, workspace.resultCommit!);
+      await this.assertNoGitlinksInTree(workspace.worktreePath, workspace.resultCommit!);
+      await this.assertNoGitlinks(workspace.worktreePath);
       this.assertNoMcp(workspace.worktreePath);
       return this.persistedEvidence(workspace);
     }
@@ -318,6 +326,8 @@ export class CodingWorktree {
       return this.recoverCommittedEvidence(workspace, registered, head);
     }
     await this.verifyWorktree(workspace, workspace.baseCommit);
+    await this.assertNoGitlinksInTree(workspace.worktreePath, workspace.baseCommit);
+    await this.assertNoGitlinks(workspace.worktreePath);
     this.assertNoMcp(workspace.worktreePath);
     await this.assertChangedPaths(workspace.worktreePath, true);
     await this.requiredGitIdentity(workspace.worktreePath);
@@ -376,6 +386,8 @@ export class CodingWorktree {
     const expectedHead = workspace.resultCommit ?? workspace.baseCommit;
     if (pathExists(workspace.worktreePath)) {
       await this.verifyWorktree(workspace, expectedHead);
+      await this.assertNoGitlinksInTree(workspace.worktreePath, expectedHead);
+      await this.assertNoGitlinks(workspace.worktreePath);
       const status = await this.status(workspace.worktreePath);
       if (status.length > 0) throw new Error("Coding worktree has changes and cannot be abandoned");
       this.writeCleanupIntent(workspace, "abandon", expectedHead);
@@ -399,6 +411,8 @@ export class CodingWorktree {
     await this.assertRepository(registered);
     if (pathExists(workspace.worktreePath)) {
       await this.verifyWorktree(workspace, workspace.resultCommit);
+      await this.assertNoGitlinksInTree(workspace.worktreePath, workspace.resultCommit);
+      await this.assertNoGitlinks(workspace.worktreePath);
       if ((await this.status(workspace.worktreePath)).length > 0) {
         throw new Error("Applied coding worktree has changes and cannot be retired");
       }
@@ -490,12 +504,15 @@ export class CodingWorktree {
   }
 
   private async status(worktreePath: string): Promise<string> {
+    await this.assertNoGitlinks(worktreePath);
     return (await this.git.run(worktreePath, [
       "status", "--ignore-submodules=none", "--porcelain=v1", "-z", "--untracked-files=all",
     ])).stdout;
   }
 
   private async assertChangedPaths(worktreePath: string, requireChanges: boolean): Promise<Set<string>> {
+    await this.assertNoGitlinks(worktreePath);
+    await this.assertNoEmbeddedRepositories(worktreePath);
     const [trackedOutput, untrackedOutput] = await Promise.all([
       this.git.runBuffer(worktreePath, ["ls-files", "--cached", "-z", "--"]),
       this.git.runBuffer(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--"]),
@@ -569,6 +586,40 @@ export class CodingWorktree {
     }
     if (start < output.length) fields.push(output.subarray(start));
     return fields;
+  }
+
+  private async assertNoGitlinks(worktreePath: string, env?: NodeJS.ProcessEnv): Promise<void> {
+    const entries = this.nullFields((await this.git.runBuffer(
+      worktreePath,
+      ["ls-files", "-s", "-z", "--"],
+      env === undefined ? {} : { env },
+    )).stdout);
+    if (entries.some((entry) => entry.subarray(0, 7).equals(Buffer.from("160000 ")))) {
+      throw new Error("Coding repositories with submodules are unsupported");
+    }
+  }
+
+  private async assertNoGitlinksInTree(repositoryPath: string, treeish: string): Promise<void> {
+    const entries = this.nullFields((await this.git.runBuffer(
+      repositoryPath,
+      ["ls-tree", "-r", "-z", treeish, "--"],
+    )).stdout);
+    if (entries.some((entry) => entry.subarray(0, 7).equals(Buffer.from("160000 ")))) {
+      throw new Error("Coding repositories with submodules are unsupported");
+    }
+  }
+
+  private async assertNoEmbeddedRepositories(worktreePath: string): Promise<void> {
+    const root = Buffer.from(`${realpathSync(worktreePath)}/`);
+    const untracked = this.nullFields((await this.git.runBuffer(
+      worktreePath,
+      ["ls-files", "--others", "--exclude-standard", "-z", "--"],
+    )).stdout);
+    for (const path of untracked) {
+      if (path[path.length - 1] !== 0x2f) continue;
+      const gitPath = Buffer.concat([root, path, Buffer.from(".git")]);
+      if (pathExists(gitPath)) throw new Error("Coding repositories with submodules are unsupported");
+    }
   }
 
   private async externalFilters(worktreePath: string, paths: readonly Buffer[]): Promise<Map<string, string>> {
@@ -667,8 +718,11 @@ export class CodingWorktree {
       const indexStatus = lstatSync(indexPath);
       if (!indexStatus.isFile() || indexStatus.isSymbolicLink()) throw new Error("Git index is not a physical file");
       const originalIndex = readFileSync(indexPath);
+      await this.assertNoGitlinks(workspace.worktreePath);
+      await this.assertNoEmbeddedRepositories(workspace.worktreePath);
       await this.git.run(workspace.worktreePath, ["read-tree", workspace.baseCommit], { env });
       await this.git.run(workspace.worktreePath, ["add", "-A", "--"], { env });
+      await this.assertNoGitlinks(workspace.worktreePath, env);
       const diff = (await this.git.runBuffer(workspace.worktreePath, [
         ...SAFE_DIFF_ARGS, "--cached", "--binary", workspace.baseCommit, "--",
       ], { env })).stdout;
@@ -980,6 +1034,8 @@ export class CodingWorktree {
     resultCommit: string,
   ): Promise<CodingEvidence> {
     await this.verifyWorktree(workspace, resultCommit);
+    await this.assertNoGitlinksInTree(workspace.worktreePath, resultCommit);
+    await this.assertNoGitlinks(workspace.worktreePath);
     await this.verifyCommitShape(workspace, resultCommit);
     const checkpoint = this.readFinalizeCheckpoint(workspace);
     await this.verifyResultCommit(workspace, resultCommit, checkpoint);
@@ -1007,6 +1063,8 @@ export class CodingWorktree {
   private async removeRecognized(workspace: CodingWorkspaceRecord, expectedHead: string): Promise<void> {
     const registered = this.requiredRepository(workspace);
     await this.verifyWorktree(workspace, expectedHead);
+    await this.assertNoGitlinksInTree(workspace.worktreePath, expectedHead);
+    await this.assertNoGitlinks(workspace.worktreePath);
     if ((await this.status(workspace.worktreePath)).length > 0) throw new Error("Coding worktree has changes");
     await this.git.run(registered.canonicalPath, ["worktree", "remove", workspace.worktreePath]);
     await this.deleteRecognizedBranch(registered.canonicalPath, workspace.branchName, expectedHead);

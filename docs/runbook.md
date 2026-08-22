@@ -158,6 +158,7 @@ Recovery states have these meanings:
 - Dirty primary checkout: `git.apply` stops without touching the checkout. Commit, move, or otherwise resolve the local changes yourself, then retry only if every reviewed binding is still exact.
 - Failed tests: no result commit or `git.apply` review is created. Inspect the immutable test evidence and start a corrected run.
 - Unexpected Cursor config: a repository or worktree `.cursor/cli.json` or `.cursor/mcp.json` blocks execution because project policy can override AgentOS's global boundary. AgentOS never removes or ignores it; remove it only as an explicit repository decision, then start a new run.
+- Unsupported submodules: v1 coding repositories and worktrees must not contain Git submodules. AgentOS rejects Gitlink mode `160000` before worktree creation, finalization, approval, recovery, or cleanup; use a repository without submodules rather than bypassing the check.
 - Retained worktree: pending, rejected, blocked, cancelled, or uncertain work remains available under the run directory for inspection. It is not applied to the primary checkout.
 - Explicit abandonment: after deciding the retained work is no longer needed, run `./scripts/agentos workspace abandon <run-id>`. AgentOS removes only the recognized unchanged worktree and its matching `agentos/<run-id>` branch, and records the terminal abandonment.
 

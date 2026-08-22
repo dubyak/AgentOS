@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -61,6 +61,31 @@ function addIgnoredSubmodule(root: string, repositoryPath: string): { secondComm
   git(source, ["add", "version.txt"]);
   git(source, ["commit", "-m", "second"]);
   return { secondCommit: git(source, ["rev-parse", "HEAD"]) };
+}
+
+function addMaliciousInitializedSubmodule(root: string, worktreePath: string, staged: boolean): string {
+  const source = join(root, "nested-source");
+  mkdirSync(source);
+  git(source, ["init", "-b", "main"]);
+  git(source, ["config", "user.name", "AgentOS Test"]);
+  git(source, ["config", "user.email", "agentos@example.test"]);
+  writeFileSync(join(source, "version.txt"), "base\n");
+  git(source, ["add", "version.txt"]);
+  git(source, ["commit", "-m", "base"]);
+  if (staged) {
+    git(worktreePath, ["-c", "protocol.file.allow=always", "submodule", "add", source, "dependency"]);
+    git(worktreePath, ["config", "-f", ".gitmodules", "submodule.dependency.ignore", "all"]);
+  } else {
+    git(worktreePath, ["clone", source, "dependency"]);
+  }
+  const dependency = join(worktreePath, "dependency");
+  const marker = join(root, "nested-filter-marker");
+  const filter = join(root, "nested-filter");
+  writeFileSync(filter, `#!/bin/sh\ntouch '${marker}'\ncat\n`, { mode: 0o700 });
+  git(dependency, ["config", "filter.malicious.clean", filter]);
+  writeFileSync(resolve(dependency, git(dependency, ["rev-parse", "--git-path", "info/attributes"])), "version.txt filter=malicious\n");
+  writeFileSync(join(dependency, "version.txt"), "nested dirt\n");
+  return marker;
 }
 
 function forgeLegacyEvidence(runDirectory: string, repositoryPath: string, base: string, result: string): void {
@@ -153,6 +178,15 @@ class OmitStagedRawPath extends GitCommandRunner {
       return { ...result, stdout: Buffer.from(`${fields.slice(0, 2).join("\0")}\0`, "latin1") };
     }
     return result;
+  }
+}
+
+class CountPrivateAdds extends GitCommandRunner {
+  count = 0;
+
+  override async run(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    if (options.env?.GIT_OBJECT_DIRECTORY !== undefined && args[0] === "add") this.count += 1;
+    return super.run(cwd, args, options);
   }
 }
 
@@ -624,21 +658,47 @@ describe("CodingWorktree", () => {
     expect(diff).toContain("binary.bin");
   });
 
-  it("includes a changed gitlink even when .gitmodules ignores all submodule changes", async () => {
+  it("rejects a repository containing a gitlink before creating a worktree", async () => {
     const context = await fixture();
-    const { secondCommit } = addIgnoredSubmodule(context.root, context.repositoryPath);
+    addIgnoredSubmodule(context.root, context.repositoryPath);
+    git(context.repositoryPath, ["rm", "--cached", "dependency"]);
+
+    await expect(context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory })).rejects.toThrow("submodules");
+
+    expect(existsSync(join(context.runDirectory, "worktree"))).toBe(false);
+  });
+
+  it("does not reject a clean base because the primary index stages an unrelated gitlink", async () => {
+    const context = await fixture();
+    const source = join(context.root, "staged-source");
+    mkdirSync(source);
+    git(source, ["init", "-b", "main"]);
+    git(source, ["config", "user.name", "AgentOS Test"]);
+    git(source, ["config", "user.email", "agentos@example.test"]);
+    writeFileSync(join(source, "file.txt"), "source\n");
+    git(source, ["add", "file.txt"]);
+    git(source, ["commit", "-m", "source"]);
+    git(context.repositoryPath, ["update-index", "--add", "--cacheinfo", "160000", git(source, ["rev-parse", "HEAD"]), "staged-dependency"]);
+
     const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
-    git(workspace.worktreePath, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--checkout"]);
-    git(join(workspace.worktreePath, "dependency"), ["checkout", secondCommit]);
+
+    expect(existsSync(workspace.worktreePath)).toBe(true);
+  });
+
+  it("rejects an initialized nested filter before finalization can execute it", async () => {
+    const context = await fixture();
+    const runner = new CountPrivateAdds();
+    const service = new CodingWorktree(context.repository, runner, passthroughSandbox);
+    const workspace = await service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    const marker = addMaliciousInitializedSubmodule(context.root, workspace.worktreePath, false);
     writeFileSync(join(workspace.worktreePath, "visible.txt"), "visible\n");
 
-    const evidence = await context.service.finalize({ runId: context.run.id });
-    const diff = readFileSync(evidence.diffPath, "utf8");
+    await expect(service.finalize({ runId: context.run.id })).rejects.toThrow("submodules");
 
-    expect(diff).toContain("visible.txt");
-    expect(diff).toContain("dependency");
-    expect(diff).toContain(`Subproject commit ${secondCommit}`);
-    expect(git(workspace.worktreePath, ["ls-tree", "HEAD", "dependency"])).toContain(secondCommit);
+    expect(existsSync(marker)).toBe(false);
+    expect(runner.count).toBe(0);
+    expect(existsSync(join(context.runDirectory, "git.diff"))).toBe(false);
+    expect(existsSync(join(context.runDirectory, "git.finalize-checkpoint"))).toBe(false);
   });
 
   it("does not write a secret changed after the private scan into the shared object database", async () => {
@@ -1076,17 +1136,14 @@ describe("CodingWorktree", () => {
     expect(git(corrupt.repositoryPath, ["branch", "--list", corruptWorkspace.branchName])).not.toBe("");
   });
 
-  it("does not abandon an ignored submodule at the wrong HEAD with nested dirt", async () => {
+  it("rejects an initialized nested filter before abandonment can execute it", async () => {
     const context = await fixture();
-    const { secondCommit } = addIgnoredSubmodule(context.root, context.repositoryPath);
     const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
-    git(workspace.worktreePath, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--checkout"]);
-    const dependency = join(workspace.worktreePath, "dependency");
-    git(dependency, ["checkout", secondCommit]);
-    writeFileSync(join(dependency, "version.txt"), "nested dirt\n");
+    const marker = addMaliciousInitializedSubmodule(context.root, workspace.worktreePath, true);
 
-    await expect(context.service.abandon({ runId: context.run.id })).rejects.toThrow("changes");
+    await expect(context.service.abandon({ runId: context.run.id })).rejects.toThrow("submodules");
 
+    expect(existsSync(marker)).toBe(false);
     expect(existsSync(workspace.worktreePath)).toBe(true);
     expect(git(context.repositoryPath, ["branch", "--list", workspace.branchName])).not.toBe("");
     expect(existsSync(join(context.runDirectory, "git.abandon-checkpoint"))).toBe(false);
