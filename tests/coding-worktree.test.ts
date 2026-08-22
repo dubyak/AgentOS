@@ -605,6 +605,38 @@ describe("CodingWorktree", () => {
     expect(diff).toContain("binary.bin");
   });
 
+  it("includes a changed gitlink even when .gitmodules ignores all submodule changes", async () => {
+    const context = await fixture();
+    const source = join(context.root, "submodule-source");
+    mkdirSync(source);
+    git(source, ["init", "-b", "main"]);
+    git(source, ["config", "user.name", "AgentOS Test"]);
+    git(source, ["config", "user.email", "agentos@example.test"]);
+    writeFileSync(join(source, "version.txt"), "first\n");
+    git(source, ["add", "version.txt"]);
+    git(source, ["commit", "-m", "first"]);
+    git(context.repositoryPath, ["-c", "protocol.file.allow=always", "submodule", "add", source, "dependency"]);
+    git(context.repositoryPath, ["config", "-f", ".gitmodules", "submodule.dependency.ignore", "all"]);
+    git(context.repositoryPath, ["add", ".gitmodules", "dependency"]);
+    git(context.repositoryPath, ["commit", "-m", "add ignored submodule"]);
+    writeFileSync(join(source, "version.txt"), "second\n");
+    git(source, ["add", "version.txt"]);
+    git(source, ["commit", "-m", "second"]);
+    const secondCommit = git(source, ["rev-parse", "HEAD"]);
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    git(workspace.worktreePath, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--checkout"]);
+    git(join(workspace.worktreePath, "dependency"), ["checkout", secondCommit]);
+    writeFileSync(join(workspace.worktreePath, "visible.txt"), "visible\n");
+
+    const evidence = await context.service.finalize({ runId: context.run.id });
+    const diff = readFileSync(evidence.diffPath, "utf8");
+
+    expect(diff).toContain("visible.txt");
+    expect(diff).toContain("dependency");
+    expect(diff).toContain(`Subproject commit ${secondCommit}`);
+    expect(git(workspace.worktreePath, ["ls-tree", "HEAD", "dependency"])).toContain(secondCommit);
+  });
+
   it("does not write a secret changed after the private scan into the shared object database", async () => {
     const secret = "post-scan-secret";
     const content = Buffer.from(`${secret}\n`);
@@ -652,6 +684,35 @@ describe("CodingWorktree", () => {
 
     expect(existsSync(checkoutMarker)).toBe(false);
     expect(existsSync(indexMarker)).toBe(false);
+  });
+
+  it("disables a configured fsmonitor for every Git operation", async () => {
+    const context = await fixture();
+    const marker = join(context.root, "fsmonitor-marker");
+    const fsmonitor = join(context.root, "fsmonitor");
+    writeFileSync(fsmonitor, `#!/bin/sh\ntouch '${marker}'\nprintf '0\\n'\n`, { mode: 0o700 });
+    git(context.repositoryPath, ["config", "core.fsmonitor", fsmonitor]);
+
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "safe change\n");
+    await context.service.finalize({ runId: context.run.id });
+
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("does not run a configured commit signing helper", async () => {
+    const context = await fixture();
+    const marker = join(context.root, "gpg-marker");
+    const signer = join(context.root, "malicious-gpg");
+    writeFileSync(signer, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o700 });
+    git(context.repositoryPath, ["config", "commit.gpgSign", "true"]);
+    git(context.repositoryPath, ["config", "gpg.program", signer]);
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "tracked.txt"), "safe change\n");
+
+    await context.service.finalize({ runId: context.run.id });
+
+    expect(existsSync(marker)).toBe(false);
   });
 
   it("does not promote an orphan secret object from the private object database", async () => {

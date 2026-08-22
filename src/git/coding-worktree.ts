@@ -28,7 +28,7 @@ import { RepositoryInspector } from "./repository-inspector.js";
 
 const OUTPUT_LIMIT = 64 * 1024;
 const TEST_TIMEOUT_MS = 120_000;
-const SAFE_DIFF_ARGS = ["diff", "--no-ext-diff", "--no-textconv"] as const;
+const SAFE_DIFF_ARGS = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"] as const;
 
 export interface PrepareCodingWorktreeInput {
   workItemId: string;
@@ -187,9 +187,11 @@ class HookDisabledGitRunner extends GitCommandRunner {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...options.env,
-      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_COUNT: "2",
       GIT_CONFIG_KEY_0: "core.hooksPath",
       GIT_CONFIG_VALUE_0: this.hooksPath,
+      GIT_CONFIG_KEY_1: "core.fsmonitor",
+      GIT_CONFIG_VALUE_1: "false",
     };
     delete env.GIT_EXTERNAL_DIFF;
     return {
@@ -950,7 +952,7 @@ export class CodingWorktree {
     const hooks = mkdtempSync(join(dirname(workspace.worktreePath), ".empty-hooks-"));
     try {
       await this.git.run(workspace.worktreePath, [
-        "-c", `core.hooksPath=${hooks}`, "commit", "-m", `AgentOS result for ${workspace.workItemId}`,
+        "-c", `core.hooksPath=${hooks}`, "commit", "--no-gpg-sign", "-m", `AgentOS result for ${workspace.workItemId}`,
       ]);
     } finally {
       rmSync(hooks, { recursive: true, force: true });
