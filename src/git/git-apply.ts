@@ -126,6 +126,20 @@ function nullFields(output: Buffer): Buffer[] {
   return fields;
 }
 
+function assertNoGitlinkChanges(output: Buffer): void {
+  const fields = nullFields(output);
+  for (let index = 0; index < fields.length;) {
+    const header = fields[index++]!.toString("ascii");
+    const match = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(header);
+    if (match === null) throw new Error("Git apply changed-path evidence is invalid");
+    if (match[1] === "160000" || match[2] === "160000") {
+      throw new Error("Git apply does not support reviewed gitlink changes");
+    }
+    index += match[3] === "R" || match[3] === "C" ? 2 : 1;
+    if (index > fields.length) throw new Error("Git apply changed-path evidence is invalid");
+  }
+}
+
 class HooklessGitCommandRunner extends GitCommandRunner {
   constructor(private readonly delegate: GitCommandRunner) {
     super();
@@ -136,7 +150,9 @@ class HooklessGitCommandRunner extends GitCommandRunner {
     args: readonly string[],
     options: GitCommandOptions = {},
   ): Promise<GitCommandResult> {
-    return this.delegate.run(cwd, ["-c", "core.hooksPath=/dev/null", ...args], this.safeOptions(options));
+    return this.delegate.run(cwd, [
+      "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args,
+    ], this.safeOptions(options));
   }
 
   override runBuffer(
@@ -146,7 +162,7 @@ class HooklessGitCommandRunner extends GitCommandRunner {
   ): Promise<GitCommandBufferResult> {
     return this.delegate.runBuffer(
       cwd,
-      ["-c", "core.hooksPath=/dev/null", ...args],
+      ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
       this.safeOptions(options),
     );
   }
@@ -297,10 +313,12 @@ async function synchronizePrimaryCheckout(
     : await treeForIndex(git, repositoryPath, lockBytes);
   const [baseWorktree, resultWorktree] = await Promise.all([
     git.run(repositoryPath, [
-      "diff", "--no-ext-diff", "--no-textconv", "--name-only", validated.payload.base_commit, "--",
+      "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+      "--name-only", validated.payload.base_commit, "--",
     ]),
     git.run(repositoryPath, [
-      "diff", "--no-ext-diff", "--no-textconv", "--name-only", validated.payload.result_commit, "--",
+      "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+      "--name-only", validated.payload.result_commit, "--",
     ]),
   ]);
   const phase = (name: "refreshed" | "materialized" | "installed", bytes: Buffer) => {
@@ -523,11 +541,18 @@ export class GitApplyBindingValidator {
     if (subject.stdout.trim() !== `AgentOS result for ${review.workItemId}`) {
       throw new Error("Git apply result commit was not created by AgentOS");
     }
-    const currentDiff = (await this.git.runBuffer(registered.canonicalPath, [
-      "diff", "--no-ext-diff", "--no-textconv", "--binary",
-      `${payload.base_commit}..${payload.result_commit}`, "--",
-    ])).stdout;
-    if (!currentDiff.equals(diff) || sha256(currentDiff) !== payload.diff_sha256) {
+    const [currentDiff, changedPaths] = await Promise.all([
+      this.git.runBuffer(registered.canonicalPath, [
+        "diff", "--no-ext-diff", "--no-textconv", "--binary",
+        "--ignore-submodules=none", `${payload.base_commit}..${payload.result_commit}`, "--",
+      ]),
+      this.git.runBuffer(registered.canonicalPath, [
+        "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+        "--raw", "-z", `${payload.base_commit}..${payload.result_commit}`, "--",
+      ]),
+    ]);
+    assertNoGitlinkChanges(changedPaths.stdout);
+    if (!currentDiff.stdout.equals(diff) || sha256(currentDiff.stdout) !== payload.diff_sha256) {
       throw new Error("Git apply reviewed diff changed");
     }
 

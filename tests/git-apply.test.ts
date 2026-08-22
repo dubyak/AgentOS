@@ -18,7 +18,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { CodingWorktree } from "../src/git/coding-worktree.js";
-import { GitCommandRunner, type GitCommandOptions } from "../src/git/command.js";
+import {
+  GitCommandRunner,
+  type GitCommandBufferResult,
+  type GitCommandOptions,
+} from "../src/git/command.js";
 import { GitApplyAction, GitApplyBindingValidator } from "../src/git/git-apply.js";
 import { RepositoryInspector } from "../src/git/repository-inspector.js";
 import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
@@ -167,7 +171,28 @@ class CrashAfterPrimaryIndexInstall extends GitCommandRunner {
   }
 }
 
-async function fixture(options: { binary?: boolean; structural?: boolean; yolo?: boolean } = {}) {
+class BypassGitlinkCheckUntilRefAdvance extends CrashAfterTargetRefAdvance {
+  private bypassed = false;
+
+  override async runBuffer(
+    cwd: string,
+    args: readonly string[],
+    options: GitCommandOptions = {},
+  ): Promise<GitCommandBufferResult> {
+    if (!this.bypassed && args.includes("--raw") && args.includes("--ignore-submodules=none")) {
+      this.bypassed = true;
+      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    }
+    return super.runBuffer(cwd, args, options);
+  }
+}
+
+async function fixture(options: {
+  binary?: boolean;
+  gitlink?: boolean;
+  structural?: boolean;
+  yolo?: boolean;
+} = {}) {
   const root = mkdtempSync(join(tmpdir(), "agentos-git-apply-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const primaryPath = join(root, "repository");
@@ -178,13 +203,37 @@ async function fixture(options: { binary?: boolean; structural?: boolean; yolo?:
   git(primaryPath, ["config", "user.name", "AgentOS Test"]);
   git(primaryPath, ["config", "user.email", "agentos@example.test"]);
   writeFileSync(join(primaryPath, "tracked.txt"), "base\n");
+  let gitlinkBaseCommit: string | undefined;
+  let gitlinkResultCommit: string | undefined;
+  let submodulePath: string | undefined;
+  if (options.gitlink) {
+    submodulePath = join(root, "local-submodule");
+    mkdirSync(submodulePath);
+    git(submodulePath, ["init", "-b", "main"]);
+    git(submodulePath, ["config", "user.name", "AgentOS Test"]);
+    git(submodulePath, ["config", "user.email", "agentos@example.test"]);
+    writeFileSync(join(submodulePath, "version.txt"), "one\n");
+    git(submodulePath, ["add", "version.txt"]);
+    git(submodulePath, ["commit", "-m", "submodule one"]);
+    gitlinkBaseCommit = git(submodulePath, ["rev-parse", "HEAD"]);
+    git(primaryPath, [
+      "-c", "protocol.file.allow=always", "submodule", "add", submodulePath, "dependency",
+    ]);
+    git(primaryPath, ["config", "-f", ".gitmodules", "submodule.dependency.ignore", "all"]);
+  }
   if (options.structural) {
     writeFileSync(join(primaryPath, "deleted.txt"), "delete me\n");
     writeFileSync(join(primaryPath, "renamed.txt"), "rename me\n");
     writeFileSync(join(primaryPath, "binary.bin"), Buffer.from([0, 1, 2]));
   }
-  git(primaryPath, ["add", options.structural ? "." : "tracked.txt"]);
+  git(primaryPath, ["add", options.structural || options.gitlink ? "." : "tracked.txt"]);
   git(primaryPath, ["commit", "-m", "initial"]);
+  if (submodulePath !== undefined) {
+    writeFileSync(join(submodulePath, "version.txt"), "two\n");
+    git(submodulePath, ["add", "version.txt"]);
+    git(submodulePath, ["commit", "-m", "submodule two"]);
+    gitlinkResultCommit = git(submodulePath, ["rev-parse", "HEAD"]);
+  }
 
   const databasePath = join(root, "agentos.sqlite");
   const database = openDatabase(databasePath);
@@ -228,6 +277,12 @@ async function fixture(options: { binary?: boolean; structural?: boolean; yolo?:
     baseRef: "main",
     runDirectory,
   });
+  if (gitlinkResultCommit !== undefined) {
+    git(workspace.worktreePath, [
+      "-c", "protocol.file.allow=always", "submodule", "update", "--init", "dependency",
+    ]);
+    git(join(workspace.worktreePath, "dependency"), ["checkout", gitlinkResultCommit]);
+  }
   writeFileSync(join(workspace.worktreePath, "tracked.txt"), "reviewed\n");
   if (options.binary) writeFileSync(join(workspace.worktreePath, "binary.bin"), Buffer.from([0, 255, 1, 2]));
   if (options.structural) {
@@ -328,6 +383,8 @@ async function fixture(options: { binary?: boolean; structural?: boolean; yolo?:
     review,
     codingWorktree,
     action: new GitApplyAction(repository, codingWorktree),
+    gitlinkBaseCommit,
+    gitlinkResultCommit,
   };
 }
 
@@ -366,6 +423,22 @@ function installHidingDiffDriver(
     git(context.primaryPath, ["config", "diff.malicious.textconv", command]);
   }
   return marker;
+}
+
+function installFsmonitor(context: Fixture): string {
+  const marker = join(context.runDirectory, "fsmonitor-marker");
+  const command = join(context.runDirectory, "fsmonitor");
+  writeFileSync(command, `#!/bin/sh\ntouch '${marker}'\nprintf '\\0'\n`, { mode: 0o700 });
+  git(context.primaryPath, ["config", "core.fsmonitor", command]);
+  return marker;
+}
+
+function dependencyGitlink(repositoryPath: string, ref = "HEAD"): string | undefined {
+  return git(repositoryPath, ["ls-tree", ref, "dependency"]).split(/\s+/)[2];
+}
+
+function dependencyIndexGitlink(repositoryPath: string): string | undefined {
+  return git(repositoryPath, ["ls-files", "--stage", "dependency"]).split(/\s+/)[1];
 }
 
 describe("GitApplyAction", () => {
@@ -971,6 +1044,99 @@ describe("GitApplyAction", () => {
       expect(restartedRepository.getReview(context.review.id)?.status).toBe("approved");
     },
   );
+
+  it("applies without executing the repository fsmonitor", async () => {
+    const context = await fixture();
+    const marker = installFsmonitor(context);
+
+    await context.action.approve(context.review.id, context.review.payloadHash, "local-user");
+
+    expect(existsSync(marker)).toBe(false);
+    expect(context.repository.getReview(context.review.id)?.status).toBe("approved");
+  });
+
+  it("recovers without executing the repository fsmonitor", async () => {
+    const context = await fixture();
+    const action = new GitApplyAction(
+      context.repository,
+      context.codingWorktree,
+      new CrashAfterTargetRefAdvance(),
+    );
+    await expect(action.approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/simulated process interruption/i);
+    const marker = installFsmonitor(context);
+
+    const restartedDatabase = openDatabase(context.databasePath);
+    cleanups.push(() => restartedDatabase.close());
+    const restartedRepository = new AgentRepository(restartedDatabase);
+    await new Worker(restartedRepository, {
+      codingWorktree: new CodingWorktree(restartedRepository),
+      runtimeDirectory: join(context.runDirectory, "fsmonitor-recovery-runtime"),
+    }).tick();
+
+    expect(existsSync(marker)).toBe(false);
+    expect(restartedRepository.getReview(context.review.id)?.status).toBe("approved");
+  });
+
+  it("rejects a reviewed gitlink hidden by submodule ignore=all without changing the checkout", async () => {
+    const context = await fixture({ gitlink: true });
+
+    await expect(context.action.approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/gitlink/i);
+
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
+    expect(dependencyIndexGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
+    expect(git(join(context.primaryPath, "dependency"), ["rev-parse", "HEAD"]))
+      .toBe(context.gitlinkBaseCommit);
+    expect(git(context.primaryPath, [
+      "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+      context.payload.base_commit, "--",
+    ])).toBe("");
+    expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
+  });
+
+  it("fences recovery of a reviewed gitlink without changing the base index or nested checkout", async () => {
+    const context = await fixture({ gitlink: true });
+    const action = new GitApplyAction(
+      context.repository,
+      context.codingWorktree,
+      new BypassGitlinkCheckUntilRefAdvance(),
+    );
+    await expect(action.approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/simulated process interruption/i);
+
+    const restartedDatabase = openDatabase(context.databasePath);
+    cleanups.push(() => restartedDatabase.close());
+    const restartedRepository = new AgentRepository(restartedDatabase);
+    await new Worker(restartedRepository, {
+      codingWorktree: new CodingWorktree(restartedRepository),
+      runtimeDirectory: join(context.runDirectory, "gitlink-recovery-runtime"),
+    }).tick();
+
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.result_commit);
+    expect(dependencyGitlink(context.primaryPath)).toBe(context.gitlinkResultCommit);
+    expect(dependencyIndexGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
+    expect(git(join(context.primaryPath, "dependency"), ["rev-parse", "HEAD"]))
+      .toBe(context.gitlinkBaseCommit);
+    expect(git(context.primaryPath, [
+      "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+      context.payload.base_commit, "--",
+    ])).toBe("");
+    expect(restartedRepository.getReview(context.review.id)?.status).toBe("pending");
+    expect(restartedRepository.listGitApplyMutationClaims()).toEqual([
+      expect.objectContaining({ reviewId: context.review.id }),
+    ]);
+  });
 
   it.each(["post-index-change", "post-checkout"])(
     "does not execute the repository %s hook during protected apply",
