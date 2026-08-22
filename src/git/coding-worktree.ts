@@ -490,7 +490,9 @@ export class CodingWorktree {
   }
 
   private async status(worktreePath: string): Promise<string> {
-    return (await this.git.run(worktreePath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])).stdout;
+    return (await this.git.run(worktreePath, [
+      "status", "--ignore-submodules=none", "--porcelain=v1", "-z", "--untracked-files=all",
+    ])).stdout;
   }
 
   private async assertChangedPaths(worktreePath: string, requireChanges: boolean): Promise<Set<string>> {

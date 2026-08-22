@@ -44,6 +44,25 @@ function blobId(cwd: string, content: Buffer): string {
   return execFileSync("git", ["hash-object", "--no-filters", "--stdin"], { cwd, input: content, encoding: "utf8" }).trim();
 }
 
+function addIgnoredSubmodule(root: string, repositoryPath: string): { secondCommit: string } {
+  const source = join(root, "submodule-source");
+  mkdirSync(source);
+  git(source, ["init", "-b", "main"]);
+  git(source, ["config", "user.name", "AgentOS Test"]);
+  git(source, ["config", "user.email", "agentos@example.test"]);
+  writeFileSync(join(source, "version.txt"), "first\n");
+  git(source, ["add", "version.txt"]);
+  git(source, ["commit", "-m", "first"]);
+  git(repositoryPath, ["-c", "protocol.file.allow=always", "submodule", "add", source, "dependency"]);
+  git(repositoryPath, ["config", "-f", ".gitmodules", "submodule.dependency.ignore", "all"]);
+  git(repositoryPath, ["add", ".gitmodules", "dependency"]);
+  git(repositoryPath, ["commit", "-m", "add ignored submodule"]);
+  writeFileSync(join(source, "version.txt"), "second\n");
+  git(source, ["add", "version.txt"]);
+  git(source, ["commit", "-m", "second"]);
+  return { secondCommit: git(source, ["rev-parse", "HEAD"]) };
+}
+
 function forgeLegacyEvidence(runDirectory: string, repositoryPath: string, base: string, result: string): void {
   writeFileSync(join(runDirectory, "git.diff"), rawGit(repositoryPath, ["diff", "--binary", `${base}..${result}`, "--"]), { mode: 0o400 });
   writeFileSync(join(runDirectory, "git.tests"), '{"commands":[]}\n', { mode: 0o400 });
@@ -607,22 +626,7 @@ describe("CodingWorktree", () => {
 
   it("includes a changed gitlink even when .gitmodules ignores all submodule changes", async () => {
     const context = await fixture();
-    const source = join(context.root, "submodule-source");
-    mkdirSync(source);
-    git(source, ["init", "-b", "main"]);
-    git(source, ["config", "user.name", "AgentOS Test"]);
-    git(source, ["config", "user.email", "agentos@example.test"]);
-    writeFileSync(join(source, "version.txt"), "first\n");
-    git(source, ["add", "version.txt"]);
-    git(source, ["commit", "-m", "first"]);
-    git(context.repositoryPath, ["-c", "protocol.file.allow=always", "submodule", "add", source, "dependency"]);
-    git(context.repositoryPath, ["config", "-f", ".gitmodules", "submodule.dependency.ignore", "all"]);
-    git(context.repositoryPath, ["add", ".gitmodules", "dependency"]);
-    git(context.repositoryPath, ["commit", "-m", "add ignored submodule"]);
-    writeFileSync(join(source, "version.txt"), "second\n");
-    git(source, ["add", "version.txt"]);
-    git(source, ["commit", "-m", "second"]);
-    const secondCommit = git(source, ["rev-parse", "HEAD"]);
+    const { secondCommit } = addIgnoredSubmodule(context.root, context.repositoryPath);
     const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
     git(workspace.worktreePath, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--checkout"]);
     git(join(workspace.worktreePath, "dependency"), ["checkout", secondCommit]);
@@ -1070,6 +1074,22 @@ describe("CodingWorktree", () => {
     chmodSync(corruptIntent, 0o400);
     await expect(corrupt.service.abandon({ runId: corrupt.run.id })).rejects.toThrow("match");
     expect(git(corrupt.repositoryPath, ["branch", "--list", corruptWorkspace.branchName])).not.toBe("");
+  });
+
+  it("does not abandon an ignored submodule at the wrong HEAD with nested dirt", async () => {
+    const context = await fixture();
+    const { secondCommit } = addIgnoredSubmodule(context.root, context.repositoryPath);
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    git(workspace.worktreePath, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--checkout"]);
+    const dependency = join(workspace.worktreePath, "dependency");
+    git(dependency, ["checkout", secondCommit]);
+    writeFileSync(join(dependency, "version.txt"), "nested dirt\n");
+
+    await expect(context.service.abandon({ runId: context.run.id })).rejects.toThrow("changes");
+
+    expect(existsSync(workspace.worktreePath)).toBe(true);
+    expect(git(context.repositoryPath, ["branch", "--list", workspace.branchName])).not.toBe("");
+    expect(existsSync(join(context.runDirectory, "git.abandon-checkpoint"))).toBe(false);
   });
 
   it("abandons a workspace by run ID through the CLI and prints the settled record", async () => {
