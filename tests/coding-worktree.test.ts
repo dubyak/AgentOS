@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -581,6 +582,27 @@ describe("CodingWorktree", () => {
 
     expect(existsSync(join(context.runDirectory, "git.diff"))).toBe(false);
     expect(existsSync(join(context.runDirectory, "git.finalize-checkpoint"))).toBe(false);
+  });
+
+  it("matches pre-stage and evidence paths for deletions, renames, and binary changes", async () => {
+    const context = await fixture();
+    writeFileSync(join(context.repositoryPath, "deleted.txt"), "delete me\n");
+    writeFileSync(join(context.repositoryPath, "renamed.txt"), "rename me\n");
+    writeFileSync(join(context.repositoryPath, "binary.bin"), Buffer.from([0, 1, 2]));
+    git(context.repositoryPath, ["add", "deleted.txt", "renamed.txt", "binary.bin"]);
+    git(context.repositoryPath, ["commit", "-m", "add structural fixtures"]);
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    rmSync(join(workspace.worktreePath, "deleted.txt"));
+    renameSync(join(workspace.worktreePath, "renamed.txt"), join(workspace.worktreePath, "moved.txt"));
+    writeFileSync(join(workspace.worktreePath, "binary.bin"), Buffer.from([0, 255, 1, 2]));
+
+    const evidence = await context.service.finalize({ runId: context.run.id });
+    const diff = readFileSync(evidence.diffPath, "utf8");
+
+    expect(diff).toContain("deleted.txt");
+    expect(diff).toContain("renamed.txt");
+    expect(diff).toContain("moved.txt");
+    expect(diff).toContain("binary.bin");
   });
 
   it("does not write a secret changed after the private scan into the shared object database", async () => {

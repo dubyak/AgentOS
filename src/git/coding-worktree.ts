@@ -542,7 +542,9 @@ export class CodingWorktree {
       const match = /^:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]+) ([A-Z])\d*$/.exec(header);
       if (match === null) throw new Error("Git changed-object evidence is invalid");
       if (match[3] === "R" || match[3] === "C") {
-        index += 1;
+        const source = fields[index++];
+        if (source === undefined) throw new Error("Git changed-object evidence is invalid");
+        if (match[3] === "R") paths.push(source);
         if (index >= fields.length) throw new Error("Git changed-object evidence is invalid");
       }
       const path = fields[index++];
