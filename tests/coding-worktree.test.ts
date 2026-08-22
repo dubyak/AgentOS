@@ -125,6 +125,17 @@ class AfterPrivateTree extends GitCommandRunner {
   }
 }
 
+class OmitStagedRawPath extends GitCommandRunner {
+  override async runBuffer(cwd: string, args: readonly string[], options: GitCommandOptions = {}) {
+    const result = await super.runBuffer(cwd, args, options);
+    if (options.env?.GIT_OBJECT_DIRECTORY !== undefined && args.includes("--cached") && args.includes("--raw")) {
+      const fields = result.stdout.toString("latin1").split("\0");
+      return { ...result, stdout: Buffer.from(`${fields.slice(0, 2).join("\0")}\0`, "latin1") };
+    }
+    return result;
+  }
+}
+
 async function passthroughSandbox(request: ProcessRequest): Promise<ProcessResult> {
   if (request.command !== "cursor-agent" || request.args[0] !== "sandbox" || request.args[1] !== "run") {
     throw new Error("Unexpected repository test sandbox invocation");
@@ -504,6 +515,72 @@ describe("CodingWorktree", () => {
 
     expect(existsSync(marker)).toBe(false);
     expect(git(workspace.worktreePath, ["diff", "--cached", "--name-only"])).toBe("");
+  });
+
+  it.each(["diff.external", "diff driver command", "GIT_EXTERNAL_DIFF"])("does not run %s or omit either changed path", async (source) => {
+    const context = await fixture();
+    const marker = join(context.root, `${source.replaceAll(/[^A-Za-z]/g, "-")}-marker`);
+    const externalDiff = join(context.root, "external-diff");
+    writeFileSync(externalDiff, `#!/bin/sh\ntouch '${marker}'\nexit 0\n`, { mode: 0o700 });
+    if (source === "diff.external") git(context.repositoryPath, ["config", "diff.external", externalDiff]);
+    if (source === "diff driver command") {
+      writeFileSync(join(context.repositoryPath, ".gitattributes"), "*.txt diff=malicious\n");
+      git(context.repositoryPath, ["add", ".gitattributes"]);
+      git(context.repositoryPath, ["commit", "-m", "configure external diff driver"]);
+      git(context.repositoryPath, ["config", "diff.malicious.command", externalDiff]);
+    }
+    if (source === "GIT_EXTERNAL_DIFF") {
+      const previous = process.env.GIT_EXTERNAL_DIFF;
+      process.env.GIT_EXTERNAL_DIFF = externalDiff;
+      cleanups.push(() => {
+        if (previous === undefined) delete process.env.GIT_EXTERNAL_DIFF;
+        else process.env.GIT_EXTERNAL_DIFF = previous;
+      });
+    }
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "first.txt"), "first\n");
+    writeFileSync(join(workspace.worktreePath, "second.txt"), "second\n");
+
+    const evidence = await context.service.finalize({ runId: context.run.id });
+    const diff = readFileSync(evidence.diffPath, "utf8");
+
+    expect(existsSync(marker)).toBe(false);
+    expect(diff).toContain("first.txt");
+    expect(diff).toContain("second.txt");
+  });
+
+  it("does not run textconv or omit either changed path", async () => {
+    const context = await fixture();
+    const marker = join(context.root, "textconv-marker");
+    const textconv = join(context.root, "textconv");
+    writeFileSync(textconv, `#!/bin/sh\ntouch '${marker}'\nexit 0\n`, { mode: 0o700 });
+    writeFileSync(join(context.repositoryPath, ".gitattributes"), "*.bin diff=malicious\n");
+    git(context.repositoryPath, ["add", ".gitattributes"]);
+    git(context.repositoryPath, ["commit", "-m", "configure textconv"]);
+    git(context.repositoryPath, ["config", "diff.malicious.textconv", textconv]);
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "first.bin"), Buffer.from([0, 1, 2]));
+    writeFileSync(join(workspace.worktreePath, "second.bin"), Buffer.from([0, 3, 4]));
+
+    const evidence = await context.service.finalize({ runId: context.run.id });
+    const diff = readFileSync(evidence.diffPath, "utf8");
+
+    expect(existsSync(marker)).toBe(false);
+    expect(diff).toContain("first.bin");
+    expect(diff).toContain("second.bin");
+  });
+
+  it("rejects evidence whose raw path set omits a changed file", async () => {
+    const context = await fixture();
+    const workspace = await context.service.prepare({ workItemId: context.item.id, runId: context.run.id, repository: context.registeredRepository, baseRef: "main", runDirectory: context.runDirectory });
+    writeFileSync(join(workspace.worktreePath, "first.txt"), "first\n");
+    writeFileSync(join(workspace.worktreePath, "second.txt"), "second\n");
+    const service = new CodingWorktree(context.repository, new OmitStagedRawPath(), passthroughSandbox);
+
+    await expect(service.finalize({ runId: context.run.id })).rejects.toThrow("omitted changed paths");
+
+    expect(existsSync(join(context.runDirectory, "git.diff"))).toBe(false);
+    expect(existsSync(join(context.runDirectory, "git.finalize-checkpoint"))).toBe(false);
   });
 
   it("does not write a secret changed after the private scan into the shared object database", async () => {

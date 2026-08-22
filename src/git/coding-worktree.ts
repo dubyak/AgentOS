@@ -28,6 +28,7 @@ import { RepositoryInspector } from "./repository-inspector.js";
 
 const OUTPUT_LIMIT = 64 * 1024;
 const TEST_TIMEOUT_MS = 120_000;
+const SAFE_DIFF_ARGS = ["diff", "--no-ext-diff", "--no-textconv"] as const;
 
 export interface PrepareCodingWorktreeInput {
   workItemId: string;
@@ -183,15 +184,17 @@ class HookDisabledGitRunner extends GitCommandRunner {
   }
 
   private options(options: GitCommandOptions): GitCommandOptions {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...options.env,
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.hooksPath",
+      GIT_CONFIG_VALUE_0: this.hooksPath,
+    };
+    delete env.GIT_EXTERNAL_DIFF;
     return {
       ...options,
-      env: {
-        ...process.env,
-        ...options.env,
-        GIT_CONFIG_COUNT: "1",
-        GIT_CONFIG_KEY_0: "core.hooksPath",
-        GIT_CONFIG_VALUE_0: this.hooksPath,
-      },
+      env,
     };
   }
 
@@ -343,10 +346,10 @@ export class CodingWorktree {
     }
     await this.verifyWorktree(workspace, workspace.baseCommit);
     this.assertNoMcp(workspace.worktreePath);
-    await this.assertChangedPaths(workspace.worktreePath, true);
+    const changedPaths = await this.assertChangedPaths(workspace.worktreePath, true);
 
     const testBytes = testEvidence(results);
-    const staged = await this.stageSafeSnapshot(workspace);
+    const staged = await this.stageSafeSnapshot(workspace, changedPaths);
     if (staged.diff.length === 0) throw new Error("Coding worktree has no changes");
     writeImmutable(diffPath, staged.diff);
     writeImmutable(testEvidencePath, testBytes);
@@ -488,7 +491,7 @@ export class CodingWorktree {
     return (await this.git.run(worktreePath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])).stdout;
   }
 
-  private async assertChangedPaths(worktreePath: string, requireChanges: boolean): Promise<void> {
+  private async assertChangedPaths(worktreePath: string, requireChanges: boolean): Promise<Set<string>> {
     const [trackedOutput, untrackedOutput] = await Promise.all([
       this.git.runBuffer(worktreePath, ["ls-files", "--cached", "-z", "--"]),
       this.git.runBuffer(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--"]),
@@ -497,9 +500,9 @@ export class CodingWorktree {
     const untracked = this.nullFields(untrackedOutput.stdout);
     const externalFilters = await this.externalFilters(worktreePath, [...tracked, ...untracked]);
     if (externalFilters.size > 0) throw new Error("Repository paths use an external Git filter");
-    const modified = this.nullFields((await this.git.runBuffer(worktreePath, [
-      "diff", "--name-only", "-z", "HEAD", "--",
-    ])).stdout);
+    const modified = this.parseRawDiff((await this.git.runBuffer(worktreePath, [
+      ...SAFE_DIFF_ARGS, "--raw", "-z", "HEAD", "--",
+    ])).stdout).paths;
     const paths = [...modified, ...untracked];
     if (requireChanges && paths.length === 0) throw new Error("Coding worktree has no changes");
     const root = realpathSync(worktreePath);
@@ -527,6 +530,27 @@ export class CodingWorktree {
         }
       }
     }
+    return new Set(paths.map((path) => path.toString("base64")));
+  }
+
+  private parseRawDiff(output: Buffer): { blobs: Set<string>; paths: Buffer[] } {
+    const fields = this.nullFields(output);
+    const blobs = new Set<string>();
+    const paths: Buffer[] = [];
+    for (let index = 0; index < fields.length;) {
+      const header = fields[index++]!.toString("ascii");
+      const match = /^:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]+) ([A-Z])\d*$/.exec(header);
+      if (match === null) throw new Error("Git changed-object evidence is invalid");
+      if (match[3] === "R" || match[3] === "C") {
+        index += 1;
+        if (index >= fields.length) throw new Error("Git changed-object evidence is invalid");
+      }
+      const path = fields[index++];
+      if (path === undefined) throw new Error("Git changed-object evidence is invalid");
+      paths.push(path);
+      if (match[1] !== "160000" && !/^0+$/.test(match[2]!)) blobs.add(match[2]!);
+    }
+    return { blobs, paths };
   }
 
   private nullFields(output: Buffer): Buffer[] {
@@ -612,7 +636,10 @@ export class CodingWorktree {
     throw new Error("AgentOS test evidence exists without a finalize checkpoint");
   }
 
-  private async stageSafeSnapshot(workspace: CodingWorkspaceRecord): Promise<SafeStage> {
+  private async stageSafeSnapshot(
+    workspace: CodingWorkspaceRecord,
+    expectedPaths: ReadonlySet<string>,
+  ): Promise<SafeStage> {
     const root = mkdtempSync(join(dirname(workspace.worktreePath), ".scan-index-"));
     const privateObjects = join(root, "objects");
     mkdirSync(privateObjects, { mode: 0o700 });
@@ -637,12 +664,18 @@ export class CodingWorktree {
       await this.git.run(workspace.worktreePath, ["read-tree", workspace.baseCommit], { env });
       await this.git.run(workspace.worktreePath, ["add", "-A", "--"], { env });
       const diff = (await this.git.runBuffer(workspace.worktreePath, [
-        "diff", "--cached", "--binary", workspace.baseCommit, "--",
+        ...SAFE_DIFF_ARGS, "--cached", "--binary", workspace.baseCommit, "--",
       ], { env })).stdout;
       this.assertSafeEvidence(diff);
-      await this.assertSafeChangedBlobs(workspace, env);
+      const evidencePaths = await this.assertSafeChangedBlobs(workspace, env);
+      if (
+        evidencePaths.size !== expectedPaths.size
+        || [...expectedPaths].some((path) => !evidencePaths.has(path))
+      ) {
+        throw new Error("Coding diff omitted changed paths");
+      }
       try {
-        await this.git.run(workspace.worktreePath, ["diff", "--quiet", "--"], { env });
+        await this.git.run(workspace.worktreePath, [...SAFE_DIFF_ARGS, "--quiet", "--"], { env });
       } catch {
         throw new Error("Coding worktree changed during finalization");
       }
@@ -651,7 +684,7 @@ export class CodingWorktree {
         await this.promotePrivateObjects(workspace.worktreePath, resultTree, privateObjects, env);
       });
       const installedDiff = (await this.git.runBuffer(workspace.worktreePath, [
-        "diff", "--cached", "--binary", workspace.baseCommit, "--",
+        ...SAFE_DIFF_ARGS, "--cached", "--binary", workspace.baseCommit, "--",
       ])).stdout;
       if (!installedDiff.equals(diff)) throw new Error("Coding index changed during finalization");
       return { diff, resultTree };
@@ -741,18 +774,10 @@ export class CodingWorktree {
   private async assertSafeChangedBlobs(
     workspace: CodingWorkspaceRecord,
     env: NodeJS.ProcessEnv,
-  ): Promise<void> {
-    const raw = (await this.git.runBuffer(workspace.worktreePath, [
-      "diff", "--cached", "--raw", "-z", workspace.baseCommit, "--",
-    ], { env })).stdout.toString("latin1").split("\0");
-    const blobs = new Set<string>();
-    for (let index = 0; index < raw.length - 1;) {
-      const header = raw[index++]!;
-      const match = /^:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]+) ([A-Z])\d*$/.exec(header);
-      if (match === null) throw new Error("Git changed-object evidence is invalid");
-      index += match[3] === "R" || match[3] === "C" ? 2 : 1;
-      if (match[1] !== "160000" && !/^0+$/.test(match[2]!)) blobs.add(match[2]!);
-    }
+  ): Promise<Set<string>> {
+    const { blobs, paths } = this.parseRawDiff((await this.git.runBuffer(workspace.worktreePath, [
+      ...SAFE_DIFF_ARGS, "--cached", "--raw", "-z", workspace.baseCommit, "--",
+    ], { env })).stdout);
     for (const blob of blobs) {
       this.assertSafeEvidence((await this.git.runBuffer(
         workspace.worktreePath,
@@ -760,6 +785,7 @@ export class CodingWorktree {
         { env },
       )).stdout);
     }
+    return new Set(paths.map((path) => path.toString("base64")));
   }
 
   private testHome(workspace: CodingWorkspaceRecord): string {
@@ -914,7 +940,7 @@ export class CodingWorktree {
     );
     const tree = (await this.git.run(workspace.worktreePath, ["write-tree"])).stdout.trim();
     const stagedDiff = (await this.git.runBuffer(workspace.worktreePath, [
-      "diff", "--cached", "--binary", workspace.baseCommit, "--",
+      ...SAFE_DIFF_ARGS, "--cached", "--binary", workspace.baseCommit, "--",
     ])).stdout;
     if (tree !== checkpoint.resultTree || !stagedDiff.equals(diff)) {
       throw new Error("Checkpointed coding index changed before commit");
@@ -930,7 +956,7 @@ export class CodingWorktree {
     const resultCommit = (await this.git.run(workspace.worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
     await this.verifyResultCommit(workspace, resultCommit, checkpoint);
     const committedDiff = (await this.git.runBuffer(workspace.worktreePath, [
-      "diff", "--binary", `${workspace.baseCommit}..${resultCommit}`, "--",
+      ...SAFE_DIFF_ARGS, "--binary", `${workspace.baseCommit}..${resultCommit}`, "--",
     ])).stdout;
     if (!committedDiff.equals(diff)) throw new Error("Result commit differs from reviewed worktree diff");
     const settled = this.repository.settleCodingWorkspace(workspace.runId, {
@@ -960,7 +986,7 @@ export class CodingWorktree {
       throw new Error("Recovered evidence differs from AgentOS finalize checkpoint");
     }
     const currentDiff = (await this.git.runBuffer(registered.canonicalPath, [
-      "diff", "--binary", `${workspace.baseCommit}..${resultCommit}`, "--",
+      ...SAFE_DIFF_ARGS, "--binary", `${workspace.baseCommit}..${resultCommit}`, "--",
     ])).stdout;
     if (!currentDiff.equals(diff)) throw new Error("Recovered result commit differs from immutable evidence");
     const settled = this.repository.settleCodingWorkspace(workspace.runId, {
