@@ -171,16 +171,42 @@ class CrashAfterPrimaryIndexInstall extends GitCommandRunner {
   }
 }
 
-class BypassGitlinkCheckUntilRefAdvance extends CrashAfterTargetRefAdvance {
-  private bypassed = false;
-
+class BypassSubmoduleGateUntilRefAdvance extends CrashAfterTargetRefAdvance {
   override async runBuffer(
     cwd: string,
     args: readonly string[],
     options: GitCommandOptions = {},
   ): Promise<GitCommandBufferResult> {
-    if (!this.bypassed && args.includes("--raw") && args.includes("--ignore-submodules=none")) {
-      this.bypassed = true;
+    if (
+      args.slice(-4).join("\0") === ["ls-files", "--stage", "-z", "--"].join("\0")
+      || (
+        args.at(-5) === "ls-tree"
+        && args.at(-4) === "-r"
+        && args.at(-3) === "-z"
+        && args.at(-1) === "--"
+      )
+    ) {
+      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    }
+    return super.runBuffer(cwd, args, options);
+  }
+}
+
+class LegacySubmoduleFixtureGitRunner extends GitCommandRunner {
+  override async runBuffer(
+    cwd: string,
+    args: readonly string[],
+    options: GitCommandOptions = {},
+  ): Promise<GitCommandBufferResult> {
+    if (
+      args.slice(-4).join("\0") === ["ls-files", "-s", "-z", "--"].join("\0")
+      || (
+        args.at(-5) === "ls-tree"
+        && args.at(-4) === "-r"
+        && args.at(-3) === "-z"
+        && args.at(-1) === "--"
+      )
+    ) {
       return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
     }
     return super.runBuffer(cwd, args, options);
@@ -270,7 +296,11 @@ async function fixture(options: {
     testCommands: [[process.execPath, "-e", "process.exit(0)"]],
   });
   repository.registerRepository(registered);
-  const codingWorktree = new CodingWorktree(repository, undefined, successfulTest);
+  const codingWorktree = new CodingWorktree(
+    repository,
+    options.gitlink ? new LegacySubmoduleFixtureGitRunner() : undefined,
+    successfulTest,
+  );
   const workspace = await codingWorktree.prepare({
     workItemId: item.id,
     runId: claim.run.id,
@@ -433,6 +463,25 @@ function installFsmonitor(context: Fixture): string {
   writeFileSync(command, `#!/bin/sh\ntouch '${marker}'\nprintf '\\0'\n`, { mode: 0o700 });
   git(context.primaryPath, ["config", "core.fsmonitor", command]);
   return marker;
+}
+
+function installNestedCleanFilter(context: Fixture): { marker: string; nestedFile: string } {
+  const nestedPath = join(context.primaryPath, "dependency");
+  const marker = join(context.runDirectory, "nested-clean-filter-marker");
+  const filter = join(context.runDirectory, "nested-clean-filter");
+  const infoDirectory = join(git(nestedPath, ["rev-parse", "--absolute-git-dir"]), "info");
+  const attributes = join(infoDirectory, "attributes");
+  mkdirSync(infoDirectory, { recursive: true });
+  writeFileSync(filter, `#!/bin/sh\ntouch '${marker}'\ncat\n`, { mode: 0o700 });
+  writeFileSync(attributes, "version.txt filter=agentos-marker\n");
+  git(nestedPath, ["config", "filter.agentos-marker.clean", filter]);
+  git(nestedPath, ["config", "filter.agentos-marker.required", "true"]);
+  const nestedFile = join(nestedPath, "version.txt");
+  writeFileSync(nestedFile, "bad\n");
+  git(nestedPath, ["status", "--porcelain=v2"]);
+  expect(existsSync(marker)).toBe(true);
+  rmSync(marker);
+  return { marker, nestedFile };
 }
 
 function dependencyGitlink(repositoryPath: string, ref = "HEAD"): string | undefined {
@@ -1083,14 +1132,14 @@ describe("GitApplyAction", () => {
     expect(restartedRepository.getReview(context.review.id)?.status).toBe("approved");
   });
 
-  it("rejects a reviewed gitlink hidden by submodule ignore=all without changing the checkout", async () => {
+  it("rejects a repository with a reviewed gitlink before changing the checkout", async () => {
     const context = await fixture({ gitlink: true });
 
     await expect(context.action.approve(
       context.review.id,
       context.review.payloadHash,
       "local-user",
-    )).rejects.toThrow(/gitlink/i);
+    )).rejects.toThrow(/submodule/i);
 
     expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
     expect(dependencyIndexGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
@@ -1104,27 +1153,27 @@ describe("GitApplyAction", () => {
     expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
   });
 
-  it("rejects dirty nested submodule contents hidden by ignore=all before mutation", async () => {
+  it("rejects an initialized submodule before its malicious clean filter can run", async () => {
     const context = await fixture({ gitlink: true, gitlinkChange: false });
-    const nestedFile = join(context.primaryPath, "dependency", "version.txt");
-    writeFileSync(nestedFile, "dirty primary contents\n");
+    const { marker, nestedFile } = installNestedCleanFilter(context);
 
     await expect(context.action.approve(
       context.review.id,
       context.review.payloadHash,
       "local-user",
-    )).rejects.toThrow(/dirty/i);
+    )).rejects.toThrow(/submodule/i);
 
+    expect(existsSync(marker)).toBe(false);
     expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
     expect(dependencyIndexGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
     expect(git(join(context.primaryPath, "dependency"), ["rev-parse", "HEAD"]))
       .toBe(context.gitlinkBaseCommit);
-    expect(readFileSync(nestedFile, "utf8")).toBe("dirty primary contents\n");
+    expect(readFileSync(nestedFile, "utf8")).toBe("bad\n");
     expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
     expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
   });
 
-  it("rejects a wrong nested submodule HEAD hidden by ignore=all before mutation", async () => {
+  it("rejects a repository with a wrong initialized submodule HEAD before mutation", async () => {
     const context = await fixture({ gitlink: true, gitlinkChange: false });
     git(join(context.primaryPath, "dependency"), [
       "fetch", context.submodulePath!, context.gitlinkResultCommit!,
@@ -1135,7 +1184,7 @@ describe("GitApplyAction", () => {
       context.review.id,
       context.review.payloadHash,
       "local-user",
-    )).rejects.toThrow(/dirty/i);
+    )).rejects.toThrow(/submodule/i);
 
     expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
     expect(dependencyIndexGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
@@ -1145,18 +1194,19 @@ describe("GitApplyAction", () => {
     expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
   });
 
-  it("fences recovery of a reviewed gitlink without changing the base index or nested checkout", async () => {
-    const context = await fixture({ gitlink: true });
+  it("fences submodule recovery before its malicious clean filter can run", async () => {
+    const context = await fixture({ gitlink: true, gitlinkChange: false });
     const action = new GitApplyAction(
       context.repository,
       context.codingWorktree,
-      new BypassGitlinkCheckUntilRefAdvance(),
+      new BypassSubmoduleGateUntilRefAdvance(),
     );
     await expect(action.approve(
       context.review.id,
       context.review.payloadHash,
       "local-user",
     )).rejects.toThrow(/simulated process interruption/i);
+    const { marker, nestedFile } = installNestedCleanFilter(context);
 
     const restartedDatabase = openDatabase(context.databasePath);
     cleanups.push(() => restartedDatabase.close());
@@ -1166,15 +1216,13 @@ describe("GitApplyAction", () => {
       runtimeDirectory: join(context.runDirectory, "gitlink-recovery-runtime"),
     }).tick();
 
+    expect(existsSync(marker)).toBe(false);
     expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.result_commit);
-    expect(dependencyGitlink(context.primaryPath)).toBe(context.gitlinkResultCommit);
+    expect(dependencyGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
     expect(dependencyIndexGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
     expect(git(join(context.primaryPath, "dependency"), ["rev-parse", "HEAD"]))
       .toBe(context.gitlinkBaseCommit);
-    expect(git(context.primaryPath, [
-      "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
-      context.payload.base_commit, "--",
-    ])).toBe("");
+    expect(readFileSync(nestedFile, "utf8")).toBe("bad\n");
     expect(restartedRepository.getReview(context.review.id)?.status).toBe("pending");
     expect(restartedRepository.listGitApplyMutationClaims()).toEqual([
       expect.objectContaining({ reviewId: context.review.id }),

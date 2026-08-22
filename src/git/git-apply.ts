@@ -126,20 +126,6 @@ function nullFields(output: Buffer): Buffer[] {
   return fields;
 }
 
-function assertNoGitlinkChanges(output: Buffer): void {
-  const fields = nullFields(output);
-  for (let index = 0; index < fields.length;) {
-    const header = fields[index++]!.toString("ascii");
-    const match = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(header);
-    if (match === null) throw new Error("Git apply changed-path evidence is invalid");
-    if (match[1] === "160000" || match[2] === "160000") {
-      throw new Error("Git apply does not support reviewed gitlink changes");
-    }
-    index += match[3] === "R" || match[3] === "C" ? 2 : 1;
-    if (index > fields.length) throw new Error("Git apply changed-path evidence is invalid");
-  }
-}
-
 class HooklessGitCommandRunner extends GitCommandRunner {
   constructor(private readonly delegate: GitCommandRunner) {
     super();
@@ -453,6 +439,20 @@ export class GitApplyBindingValidator {
       throw new Error("Git apply repository catalog binding changed");
     }
     await this.inspector.assertCurrent(registered);
+    const worktreeStatus = lstatSync(payload.worktree_path);
+    if (
+      !worktreeStatus.isDirectory()
+      || worktreeStatus.isSymbolicLink()
+      || realpathSync(payload.worktree_path) !== payload.worktree_path
+    ) {
+      throw new Error("Git apply worktree path changed");
+    }
+    await this.assertNoSubmodules(
+      registered.canonicalPath,
+      payload.worktree_path,
+      payload.base_commit,
+      payload.result_commit,
+    );
     await this.assertNoExternalFilters(registered.canonicalPath, payload.base_commit, payload.result_commit);
 
     const run = this.repository.listRuns(review.workItemId).find(({ id }) => id === runId);
@@ -541,29 +541,14 @@ export class GitApplyBindingValidator {
     if (subject.stdout.trim() !== `AgentOS result for ${review.workItemId}`) {
       throw new Error("Git apply result commit was not created by AgentOS");
     }
-    const [currentDiff, changedPaths] = await Promise.all([
-      this.git.runBuffer(registered.canonicalPath, [
-        "diff", "--no-ext-diff", "--no-textconv", "--binary",
-        "--ignore-submodules=none", `${payload.base_commit}..${payload.result_commit}`, "--",
-      ]),
-      this.git.runBuffer(registered.canonicalPath, [
-        "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
-        "--raw", "-z", `${payload.base_commit}..${payload.result_commit}`, "--",
-      ]),
+    const currentDiff = await this.git.runBuffer(registered.canonicalPath, [
+      "diff", "--no-ext-diff", "--no-textconv", "--binary",
+      "--ignore-submodules=none", `${payload.base_commit}..${payload.result_commit}`, "--",
     ]);
-    assertNoGitlinkChanges(changedPaths.stdout);
     if (!currentDiff.stdout.equals(diff) || sha256(currentDiff.stdout) !== payload.diff_sha256) {
       throw new Error("Git apply reviewed diff changed");
     }
 
-    const worktreeStatus = lstatSync(payload.worktree_path);
-    if (
-      !worktreeStatus.isDirectory()
-      || worktreeStatus.isSymbolicLink()
-      || realpathSync(payload.worktree_path) !== payload.worktree_path
-    ) {
-      throw new Error("Git apply worktree path changed");
-    }
     const [worktrees, worktreeRoot, worktreeBranch, worktreeHead, worktreeChanges] = await Promise.all([
       this.git.run(registered.canonicalPath, ["worktree", "list", "--porcelain"]),
       this.git.run(payload.worktree_path, ["rev-parse", "--show-toplevel"]),
@@ -586,6 +571,30 @@ export class GitApplyBindingValidator {
     }
     await this.assertPrimary(registered.canonicalPath, payload, input.primary);
     return { review, payload, registered, databaseSnapshot };
+  }
+
+  private async assertNoSubmodules(
+    repositoryPath: string,
+    worktreePath: string,
+    baseCommit: string,
+    resultCommit: string,
+  ): Promise<void> {
+    const outputs = await Promise.all([
+      this.git.runBuffer(repositoryPath, ["ls-files", "--stage", "-z", "--"]),
+      this.git.runBuffer(worktreePath, ["ls-files", "--stage", "-z", "--"]),
+      this.git.runBuffer(repositoryPath, ["ls-tree", "-r", "-z", baseCommit, "--"]),
+      this.git.runBuffer(repositoryPath, ["ls-tree", "-r", "-z", resultCommit, "--"]),
+    ]);
+    for (const { stdout } of outputs) {
+      for (const entry of nullFields(stdout)) {
+        if (!/^[0-7]{6} /.test(entry.toString("ascii"))) {
+          throw new Error("Git apply repository mode evidence is invalid");
+        }
+        if (entry.subarray(0, 7).equals(Buffer.from("160000 "))) {
+          throw new Error("Git apply does not support repositories with submodules");
+        }
+      }
+    }
   }
 
   private async assertPrimary(
