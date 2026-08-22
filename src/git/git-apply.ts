@@ -569,7 +569,9 @@ export class GitApplyBindingValidator {
       this.git.run(payload.worktree_path, ["rev-parse", "--show-toplevel"]),
       this.git.run(payload.worktree_path, ["symbolic-ref", "--short", "HEAD"]),
       this.git.run(payload.worktree_path, ["rev-parse", "HEAD"]),
-      this.git.run(payload.worktree_path, ["status", "--porcelain=v2", "--untracked-files=all"]),
+      this.git.run(payload.worktree_path, [
+        "status", "--porcelain=v2", "--untracked-files=all", "--ignore-submodules=none",
+      ]),
     ]);
     if (!worktrees.stdout.split("\n").includes(`worktree ${payload.worktree_path}`)) {
       throw new Error("Git apply worktree is not registered");
@@ -607,7 +609,7 @@ export class GitApplyBindingValidator {
       return;
     }
     const status = await this.git.run(repositoryPath, [
-      "status", "--porcelain=v2", "--untracked-files=all",
+      "status", "--porcelain=v2", "--untracked-files=all", "--ignore-submodules=none",
     ]);
     if (status.stdout.length !== 0) throw new Error("Git apply primary checkout is dirty");
     const [branch, head, target] = await Promise.all([

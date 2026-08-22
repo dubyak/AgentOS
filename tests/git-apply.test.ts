@@ -190,6 +190,7 @@ class BypassGitlinkCheckUntilRefAdvance extends CrashAfterTargetRefAdvance {
 async function fixture(options: {
   binary?: boolean;
   gitlink?: boolean;
+  gitlinkChange?: boolean;
   structural?: boolean;
   yolo?: boolean;
 } = {}) {
@@ -277,7 +278,7 @@ async function fixture(options: {
     baseRef: "main",
     runDirectory,
   });
-  if (gitlinkResultCommit !== undefined) {
+  if (gitlinkResultCommit !== undefined && options.gitlinkChange !== false) {
     git(workspace.worktreePath, [
       "-c", "protocol.file.allow=always", "submodule", "update", "--init", "dependency",
     ]);
@@ -385,6 +386,7 @@ async function fixture(options: {
     action: new GitApplyAction(repository, codingWorktree),
     gitlinkBaseCommit,
     gitlinkResultCommit,
+    submodulePath,
   };
 }
 
@@ -1098,6 +1100,47 @@ describe("GitApplyAction", () => {
       "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
       context.payload.base_commit, "--",
     ])).toBe("");
+    expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
+  });
+
+  it("rejects dirty nested submodule contents hidden by ignore=all before mutation", async () => {
+    const context = await fixture({ gitlink: true, gitlinkChange: false });
+    const nestedFile = join(context.primaryPath, "dependency", "version.txt");
+    writeFileSync(nestedFile, "dirty primary contents\n");
+
+    await expect(context.action.approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/dirty/i);
+
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
+    expect(dependencyIndexGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
+    expect(git(join(context.primaryPath, "dependency"), ["rev-parse", "HEAD"]))
+      .toBe(context.gitlinkBaseCommit);
+    expect(readFileSync(nestedFile, "utf8")).toBe("dirty primary contents\n");
+    expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
+    expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
+  });
+
+  it("rejects a wrong nested submodule HEAD hidden by ignore=all before mutation", async () => {
+    const context = await fixture({ gitlink: true, gitlinkChange: false });
+    git(join(context.primaryPath, "dependency"), [
+      "fetch", context.submodulePath!, context.gitlinkResultCommit!,
+    ]);
+    git(join(context.primaryPath, "dependency"), ["checkout", context.gitlinkResultCommit!]);
+
+    await expect(context.action.approve(
+      context.review.id,
+      context.review.payloadHash,
+      "local-user",
+    )).rejects.toThrow(/dirty/i);
+
+    expect(git(context.primaryPath, ["rev-parse", "refs/heads/main"])).toBe(context.payload.base_commit);
+    expect(dependencyIndexGitlink(context.primaryPath)).toBe(context.gitlinkBaseCommit);
+    expect(git(join(context.primaryPath, "dependency"), ["rev-parse", "HEAD"]))
+      .toBe(context.gitlinkResultCommit);
     expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
     expect(context.repository.listGitApplyMutationClaims()).toEqual([]);
   });
