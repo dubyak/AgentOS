@@ -8,13 +8,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { redactForPersistence } from "../core/redaction.js";
 import type {
@@ -202,6 +203,37 @@ function dedicatedConfigContainsMcp(configDirectory: string): boolean {
 
 function projectConfigPresent(cwd: string): boolean {
   return ["cli.json", "mcp.json"].some((name) => existsSync(join(cwd, ".cursor", name)));
+}
+
+function pathIsContained(root: string, target: string): boolean {
+  const path = relative(root, target);
+  return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
+}
+
+function workspaceSymlinksContained(cwd: string): boolean {
+  try {
+    const rootStatus = lstatSync(cwd);
+    if (!rootStatus.isDirectory() || rootStatus.isSymbolicLink()) return false;
+    const root = realpathSync(cwd);
+    const pending = [root];
+    while (pending.length > 0) {
+      const directory = pending.pop()!;
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name);
+        const status = lstatSync(path);
+        if (status.isSymbolicLink()) {
+          if (!pathIsContained(root, realpathSync(path))) return false;
+        } else if (status.isDirectory()) {
+          const canonicalDirectory = realpathSync(path);
+          if (!pathIsContained(root, canonicalDirectory)) return false;
+          pending.push(canonicalDirectory);
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function privateRunHome(homeDirectory: string): boolean {
@@ -727,6 +759,14 @@ export class CursorAdapter implements AgentAdapter {
         transient: false,
       };
     }
+    if (!workspaceSymlinksContained(request.cwd)) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Workspace symlink escapes the Cursor boundary",
+        transient: false,
+      };
+    }
     if (dedicatedConfigContainsMcp(this.configDirectory)) {
       return {
         status: "unsupported",
@@ -901,6 +941,15 @@ export class CursorAdapter implements AgentAdapter {
       };
     } finally {
       rmSync(deniedProbePath, { force: true });
+    }
+
+    if (!workspaceSymlinksContained(request.cwd)) {
+      return {
+        status: "unsupported",
+        output: "",
+        error: "Workspace symlink escapes the Cursor boundary",
+        transient: false,
+      };
     }
 
     let identity: Parameters<AgentRequest["onProcessStarted"]>[0] | undefined;

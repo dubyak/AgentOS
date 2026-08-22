@@ -184,6 +184,61 @@ describe("CursorAdapter", () => {
     });
   });
 
+  it.each(["config", "data"] as const)(
+    "refuses a workspace alias into dedicated Cursor %s before the provider can read it",
+    async (rootName) => {
+      const { configDirectory, dataDirectory } = roots();
+      const run = request();
+      const sentinel = join(rootName === "config" ? configDirectory : dataDirectory, "alias-sentinel");
+      writeFileSync(sentinel, "must-not-reach-provider", { mode: 0o600 });
+      symlinkSync(sentinel, join(run.cwd!, "cursor-state-alias"));
+
+      const result = await adapter("cursor-native-alias-read", configDirectory, dataDirectory).start(
+        run, new AbortController().signal, resolvedCursorProfile(),
+      );
+
+      expect(result).toMatchObject({
+        status: "unsupported",
+        error: "Workspace symlink escapes the Cursor boundary",
+      });
+      expect(existsSync(join(run.cwd!, "alias-provider-launched"))).toBe(false);
+    },
+  );
+
+  it("rejects chained and broken workspace symlinks but permits a contained target", async () => {
+    for (const kind of ["chain", "broken", "contained"] as const) {
+      const { configDirectory, dataDirectory } = roots();
+      const run = request();
+      const alias = join(run.cwd!, "cursor-state-alias");
+      if (kind === "chain") {
+        const sentinel = join(dataDirectory, "chain-sentinel");
+        writeFileSync(sentinel, "must-not-reach-provider", { mode: 0o600 });
+        symlinkSync(sentinel, join(run.cwd!, "chain-target"));
+        symlinkSync("chain-target", alias);
+      } else if (kind === "broken") {
+        symlinkSync("missing-target", alias);
+      } else {
+        writeFileSync(join(run.cwd!, "contained-target"), "contained");
+        symlinkSync("contained-target", alias);
+      }
+
+      const result = await adapter("cursor-native-alias-read", configDirectory, dataDirectory).start(
+        run, new AbortController().signal, resolvedCursorProfile(),
+      );
+
+      if (kind === "contained") {
+        expect(result).toMatchObject({ status: "completed", output: "contained" });
+        expect(existsSync(join(run.cwd!, "alias-provider-launched"))).toBe(true);
+      } else {
+        expect(result).toMatchObject({
+          status: "unsupported",
+          error: "Workspace symlink escapes the Cursor boundary",
+        });
+        expect(existsSync(join(run.cwd!, "alias-provider-launched"))).toBe(false);
+      }
+    }
+  });
+
   it("runs the production provider inside an outer macOS file boundary", async () => {
     const { configDirectory, dataDirectory } = roots();
     const outsidePath = join(dirname(dirname(dirname(fixture))), `.agentos-cursor-secret-${crypto.randomUUID()}`);

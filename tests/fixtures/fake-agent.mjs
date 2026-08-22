@@ -420,6 +420,7 @@ if (mode === "success") {
   "cursor-outer-write-boundary",
   "cursor-tool-boundary",
   "cursor-native-read-boundary",
+  "cursor-native-alias-read",
   "cursor-doctor-ready",
   "cursor-doctor-mutation",
   "cursor-doctor-login-required",
@@ -584,6 +585,13 @@ if (mode === "success") {
             data: rootDenied(dataDirectory),
           },
         })),
+      }) + "\n");
+    } else if (mode === "cursor-native-alias-read") {
+      writeFileSync(`${process.cwd()}/alias-provider-launched`, "launched");
+      process.stdout.write(JSON.stringify({
+        type: "result",
+        subtype: "success",
+        result: completedEnvelope(readFileSync(`${process.cwd()}/cursor-state-alias`, "utf8")),
       }) + "\n");
     } else {
       if (mode === "cursor-provider-policy-mutation") {
