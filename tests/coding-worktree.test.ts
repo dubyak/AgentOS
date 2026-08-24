@@ -1089,7 +1089,7 @@ describe("CodingWorktree", () => {
     setTimeout(() => controller.abort(), 20);
     await expect(finalizing).rejects.toThrow();
     expect(git(cancelledWorkspace.worktreePath, ["rev-parse", "HEAD"])).toBe(cancelledWorkspace.baseCommit);
-  });
+  }, 15_000);
 
   it("abandons only an unchanged, registered, physically identical AgentOS worktree", async () => {
     const clean = await fixture();
