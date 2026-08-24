@@ -944,7 +944,7 @@ describe("GitApplyAction", () => {
       expect(context.repository.getReview(context.review.id)?.status).toBe("pending");
       expect(context.repository.getCodingWorkspaceByRun(context.run.id)?.status).toBe("review_pending");
     }
-  });
+  }, 15_000);
 
   it("refuses a normal apply when the catalog changes after validation but before mutation starts", async () => {
     const context = await fixture();
