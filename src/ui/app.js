@@ -31,6 +31,14 @@ const sessionLoginForm = document.querySelector("#session-login-form");
 const sessionLogout = document.querySelector("#session-logout");
 const sessionSecret = document.querySelector("#session-secret");
 const newWorkDialog = document.querySelector("#new-work-dialog");
+const newWorkForm = document.querySelector("#new-work-form");
+const workWorkflow = document.querySelector("#work-workflow");
+const codingFields = [...document.querySelectorAll("[data-coding-field]")];
+const requiredCodingFields = [
+  document.querySelector("#work-repository-id"),
+  document.querySelector("#work-base-ref"),
+  document.querySelector("#work-repository-context"),
+];
 const workflowFilter = document.querySelector("#workflow-filter");
 const sourceFilter = document.querySelector("#source-filter");
 const queueList = document.querySelector("#queue-list");
@@ -69,6 +77,24 @@ function injectPlanningControls() {
 }
 
 injectPlanningControls();
+
+function syncCodingFields() {
+  const coding = workWorkflow.value === "coding";
+  for (const field of codingFields) {
+    field.hidden = !coding;
+    if (field.matches("input, textarea")) field.disabled = !coding;
+  }
+  for (const field of requiredCodingFields) {
+    field.required = coding;
+    if (!coding) field.setCustomValidity("");
+  }
+}
+
+workWorkflow.addEventListener("change", syncCodingFields);
+for (const field of requiredCodingFields) {
+  field.addEventListener("input", () => field.setCustomValidity(""));
+}
+syncCodingFields();
 
 function formatTime(value) {
   const date = new Date(value);
@@ -723,12 +749,31 @@ for (const closeButton of document.querySelectorAll("[data-close-dialog]")) {
   closeButton.addEventListener("click", () => newWorkDialog.close());
 }
 
-document.querySelector("#new-work-form").addEventListener("submit", async (event) => {
+newWorkForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const errorMessage = document.querySelector("#new-work-error");
   const data = new FormData(form);
   errorMessage.textContent = "";
+  const coding = String(data.get("workflow")) === "coding";
+  if (coding) {
+    for (const field of requiredCodingFields) field.setCustomValidity("");
+    const blankField = requiredCodingFields.find((field) => !field.value.trim());
+    if (blankField) {
+      blankField.setCustomValidity("Please fill out this field.");
+      blankField.reportValidity();
+      return;
+    }
+  }
+  const payload = coding
+    ? {
+        instructions: String(data.get("notes")),
+        repository_id: String(data.get("repository_id")).trim(),
+        base_ref: String(data.get("base_ref")).trim(),
+        repository: String(data.get("repository")).trim(),
+        relevant_specs: String(data.get("relevant_specs")).split("\n").map((value) => value.trim()).filter(Boolean),
+      }
+    : { instructions: String(data.get("notes")) };
   try {
     await mutation("/api/work-items", {
       source: String(data.get("source")),
@@ -737,10 +782,11 @@ document.querySelector("#new-work-form").addEventListener("submit", async (event
       workflow: String(data.get("workflow")),
       mode: String(data.get("mode")),
       yolo: data.get("yolo") === "on",
-      payload: { instructions: String(data.get("notes")) },
+      payload,
     });
     form.reset();
     document.querySelector("#work-source").value = "manual";
+    syncCodingFields();
     newWorkDialog.close();
     await loadBoard();
   } catch (error) {

@@ -11,6 +11,7 @@ import { buildServer } from "../src/api/server.js";
 import { openDatabase } from "../src/db/database.js";
 import { AgentRepository } from "../src/db/repository.js";
 import { defaultProfileRegistry } from "../src/runner/profile-registry.js";
+import { classifyWorkflowPackPayload } from "../src/workflows/pack-context.js";
 
 async function reservePort(): Promise<number> {
   const reservation = createNetServer();
@@ -792,6 +793,123 @@ describe("operational Kanban browser", () => {
       decidedBy: "local-user",
     });
     await page.waitForFunction(() => document.querySelector("#detail-state")?.textContent === "Ready");
+    await page.close();
+  }, 20_000);
+
+  it("submits Coding repository context and excludes it from other workflows", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const submissions: unknown[] = [];
+    await page.route("**/api/work-items", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      submissions.push(route.request().postDataJSON());
+      await route.fulfill({ status: 201, contentType: "application/json", body: "{}" });
+    });
+    await page.goto(origin);
+    await page.fill("#session-secret", "browser-install-secret");
+    await page.press("#session-secret", "Enter");
+    await page.waitForSelector(`.run-card[data-id="${planItemId}"]`);
+
+    await page.locator("#open-new-work").click();
+    const dialog = page.getByRole("dialog", { name: "Create work item" });
+    await dialog.getByLabel("Workflow").selectOption("coding");
+    const repositoryId = dialog.getByLabel("Repository ID");
+    const baseRef = dialog.getByLabel("Base ref");
+    const repositoryContext = dialog.getByLabel("Repository context");
+    const relevantSpecs = dialog.getByLabel("Relevant specifications");
+    await expect(repositoryId.isVisible()).resolves.toBe(true);
+    await expect(baseRef.isVisible()).resolves.toBe(true);
+    await expect(repositoryContext.isVisible()).resolves.toBe(true);
+    await expect(relevantSpecs.isVisible()).resolves.toBe(true);
+    await expect(repositoryId.evaluate((field) => (
+      field.getAttribute("placeholder") ?? field.getAttribute("title") ?? ""
+    ))).resolves.toMatch(/registered/i);
+    await expect(relevantSpecs.evaluate((field) => (
+      field.getAttribute("placeholder") ?? field.getAttribute("title") ?? ""
+    ))).resolves.toMatch(/one per line/i);
+
+    await dialog.getByLabel("Title").fill("Implement repository change");
+    await dialog.getByLabel("Instructions").fill("Update the requested behavior");
+    await repositoryId.fill("   ");
+    await baseRef.fill("\t");
+    await repositoryContext.fill("  ");
+    await dialog.getByRole("button", { name: "Create work" }).click();
+    await expect(dialog.isVisible()).resolves.toBe(true);
+    expect(submissions).toHaveLength(0);
+
+    await repositoryId.fill("  wk/agentos  ");
+    await baseRef.fill("  main  ");
+    await repositoryContext.fill("  AgentOS repository  ");
+    await relevantSpecs.fill("  \n\t  ");
+    await dialog.getByLabel("Planning mode").selectOption("plan");
+    await dialog.getByLabel("YOLO").check();
+    await dialog.getByRole("button", { name: "Create work" }).click();
+    await expect.poll(() => submissions.length).toBe(1);
+    expect(submissions[0]).toMatchObject({
+      title: "Implement repository change",
+      workflow: "coding",
+      mode: "plan",
+      yolo: true,
+      payload: {
+        instructions: "Update the requested behavior",
+        repository_id: "wk/agentos",
+        base_ref: "main",
+        repository: "AgentOS repository",
+        relevant_specs: [],
+      },
+    });
+    expect(classifyWorkflowPackPayload(
+      "coding",
+      (submissions[0] as { payload: Record<string, unknown> }).payload,
+    )).toBe("pack");
+
+    await page.locator("#open-new-work").click();
+    await dialog.getByLabel("Workflow").selectOption("coding");
+    await expect(repositoryId.inputValue()).resolves.toBe("");
+    await expect(baseRef.inputValue()).resolves.toBe("");
+    await expect(repositoryContext.inputValue()).resolves.toBe("");
+    await expect(relevantSpecs.inputValue()).resolves.toBe("");
+    await expect(dialog.getByLabel("Planning mode").inputValue()).resolves.toBe("workflow_default");
+    await expect(dialog.getByLabel("YOLO").isChecked()).resolves.toBe(false);
+
+    await dialog.getByLabel("Title").fill("Implement specified change");
+    await dialog.getByLabel("Instructions").fill("Follow the specifications");
+    await repositoryId.fill("wk/agentos");
+    await baseRef.fill("feature/base");
+    await repositoryContext.fill("Monorepo package context");
+    await relevantSpecs.fill("  specs/one.md\n\n specs/two.md  ");
+    await dialog.getByRole("button", { name: "Create work" }).click();
+    await expect.poll(() => submissions.length).toBe(2);
+    expect(submissions[1]).toMatchObject({
+      workflow: "coding",
+      payload: {
+        instructions: "Follow the specifications",
+        repository_id: "wk/agentos",
+        base_ref: "feature/base",
+        repository: "Monorepo package context",
+        relevant_specs: ["specs/one.md", "specs/two.md"],
+      },
+    });
+
+    await page.locator("#open-new-work").click();
+    await dialog.getByLabel("Workflow").selectOption("coding");
+    await repositoryId.fill("must-not-leak");
+    await baseRef.fill("must-not-leak");
+    await repositoryContext.fill("must-not-leak");
+    await relevantSpecs.fill("must-not-leak.md");
+    await dialog.getByLabel("Workflow").selectOption("general");
+    await expect(repositoryId.isHidden()).resolves.toBe(true);
+    await dialog.getByLabel("Title").fill("General work");
+    await dialog.getByLabel("Instructions").fill("Handle general work");
+    await dialog.getByRole("button", { name: "Create work" }).click();
+    await expect.poll(() => submissions.length).toBe(3);
+    expect(submissions[2]).toMatchObject({
+      workflow: "general",
+      payload: { instructions: "Handle general work" },
+    });
+    expect(submissions[2]).not.toHaveProperty("payload.repository_id");
+    expect(submissions[2]).not.toHaveProperty("payload.base_ref");
+    expect(submissions[2]).not.toHaveProperty("payload.repository");
+    expect(submissions[2]).not.toHaveProperty("payload.relevant_specs");
     await page.close();
   }, 20_000);
 

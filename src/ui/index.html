@@ -121,6 +121,14 @@
           <option value="research">Research</option>
           <option value="coding">Coding</option>
         </select>
+        <label for="work-repository-id" data-coding-field hidden>Repository ID</label>
+        <input id="work-repository-id" name="repository_id" placeholder="Registered repository ID" data-coding-field hidden disabled>
+        <label for="work-base-ref" data-coding-field hidden>Base ref</label>
+        <input id="work-base-ref" name="base_ref" data-coding-field hidden disabled>
+        <label for="work-repository-context" data-coding-field hidden>Repository context</label>
+        <textarea id="work-repository-context" name="repository" rows="3" data-coding-field hidden disabled></textarea>
+        <label for="work-relevant-specs" data-coding-field hidden>Relevant specifications</label>
+        <textarea id="work-relevant-specs" name="relevant_specs" rows="3" placeholder="One per line" data-coding-field hidden disabled></textarea>
         <label for="work-notes">Instructions</label>
         <textarea id="work-notes" name="notes" rows="5"></textarea>
         <p class="form-error" id="new-work-error" role="alert"></p>
