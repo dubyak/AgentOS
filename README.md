@@ -1,81 +1,88 @@
 # AgentOS
 
-AgentOS is a local-first backlog and execution harness for durable agent work.
-Local Codex and Claude Code adapters use saved subscription CLI sessions by
-default; provider API keys are optional fallbacks.
+AgentOS is a local-first backlog and execution harness for durable agent work, built with TypeScript, Fastify, SQLite, and a browser workbench. It runs local adapters for Codex, Claude Code, and Cursor, plus an OpenClaw skill for article capture.
 
-The browser workbench tracks work from intake through execution, human input,
-review, and completion. SQLite stores work items, run history, and review state.
+This project is shelved and is not production-ready. macOS is the supported runtime.
+
+With AgentOS you can:
+
+- Queue work items from the browser workbench, the CLI, or intake routines.
+- Run tasks through local coding agents, with coding work isolated in linked Git worktrees.
+- Pause runs for human input, plan review, or explicit approval before protected actions such as applying a Git commit.
+- Review outputs, diffs, and test evidence in the workbench or CLI.
+- Keep work items, run history, artifacts, and audit events in a local SQLite database.
 
 ## Quick start
 
-Use Node.js 22.18 or newer and npm. The current local runtime targets macOS.
-Install and authenticate a supported provider CLI before running agent work.
+Requires Node.js 22.18 or newer and npm on macOS. Install and authenticate at least one supported provider CLI before running agent work.
 
 ```sh
-git clone https://github.com/dubyak/AgentOS.git
-cd AgentOS
+git clone <repository-url> agentos
+cd agentos
 npm ci
 npm run build
 ./scripts/agentos start
 ```
 
-Open [the local workbench](http://127.0.0.1:4310). Enter the local access key
-from `~/Library/Application Support/AgentOS/install-secret` when prompted.
-The same runtime directory holds the database and run artifacts. Stop the
-foreground server with Ctrl-C.
+Open <http://127.0.0.1:4310> in a browser. When prompted, enter the local access key from `~/Library/Application Support/AgentOS/install-secret`. That runtime directory also holds the SQLite database (`agentos.sqlite`) and run artifacts. Stop the foreground server with `Ctrl-C`.
 
-AgentOS is supported only on `127.0.0.1:4310`; it is not a public web service.
-See [the runbook](docs/runbook.md) for configuration, installation checks,
-repository registration, reviews, backups, and recovery.
+While the server is running, `./scripts/agentos open` opens the workbench with a one-time pairing URL. Set `AGENTOS_DATA_DIR` to point AgentOS at a different runtime directory.
 
-## Creating work
+![AgentOS workbench](docs/images/workbench.png)
 
-Choose **New work**, enter a title and instructions, and select a workflow.
-Created items enter Inbox; queue an item when it is ready to execute.
+## Workflows
 
-- **General** and **Research** support instruction-based intake.
-- **Coding** requires an existing registered repository ID, an allowed base
-  ref, and repository context. Relevant specifications are optional, one per
-  line. Register the repository using the procedure in the runbook first.
-- **Article**, **Meeting follow-up**, and **Slack task** require structured
-  intake payloads. Their current form options do not collect those payloads;
-  use the documented intake routines or CLI with the appropriate payload.
+In the workbench, choose **New work** to create an item in Inbox, then move it to Ready when you want the worker to execute it. The form also exposes planning mode (`Workflow default`, `Direct`, `Plan`, `Deliberate`) and a **YOLO** option that skips planning and output review while still requiring approval for protected actions.
 
-Planning mode and YOLO control orchestration. Protected actions still require
-their own approval.
+- **General**: instruction-based intake for general agent tasks.
+- **Research**: instruction-based intake for research tasks.
+- **Coding**: executes in a linked Git worktree (`agentos/<run-id>`) for a local repository registered with `./scripts/agentos repository register --json -`. Requires a registered repository ID, an allowed base ref, and repository context; relevant specifications are optional, one per line. AgentOS runs the repository's configured test commands in the worktree, commits the result there, and waits for a `git.apply` approval before fast-forward merging to the target branch. It never pushes.
+- **Article**: structured intake for captured articles. The workbench form does not collect its payload; use the OpenClaw `agentos-article` skill (which pipes readable Markdown JSON to `agentos capture-article --json -` over stdin) or the CLI.
+- **Meeting follow-up**: structured intake for meeting notes pointers. Use the `meeting-intake` routine or `./scripts/agentos ingest --json -` with the required payload.
+- **Slack task**: structured intake for actionable Slack messages. Use the `slack-intake` routine or `./scripts/agentos ingest --json -` with the required payload. Direct Slack intake is outside the OpenClaw article capture slice, and ordinary provider runs stay MCP-free.
 
-## Provider login
+## Provider login and doctor
+
+Local Codex, Claude Code, and Cursor adapters use saved subscription CLI sessions by default. `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are optional fallbacks for Codex and Claude; Cursor uses only its dedicated subscription login. AgentOS does not copy provider credentials into its database, artifacts, or service configuration.
+
+Check or set up provider logins before starting work:
 
 ```sh
 codex login status
+codex login                 # if not logged in
+
 claude auth status
+claude                      # then use /login if not logged in
+
+./scripts/agentos login cursor
 ```
 
-If Codex is not authenticated, run `codex login`. If Claude is not
-authenticated, start `claude` and use `/login`. AgentOS asks each CLI to use
-its own saved authentication; it does not copy provider credentials into its
-database, artifacts, or service configuration.
+Run `./scripts/agentos doctor` to check the database, `install-secret` permissions, port `127.0.0.1:4310`, and adapter status. Each provider reports `ready`, `login_required`, `unsupported`, or `unavailable`. Codex is required by default; set `AGENTOS_REQUIRED_ADAPTERS` (for example, `AGENTOS_REQUIRED_ADAPTERS="codex,claude"` or `AGENTOS_REQUIRED_ADAPTERS=cursor`) to check another set.
 
-Run `./scripts/agentos doctor` to see `ready`, `login_required`, `unsupported`,
-or `unavailable` for each provider.
+## Safety model
+
+- **Local only**: `startAgentOS` binds strictly to `127.0.0.1:4310` and rejects any other host or port. Requests require the canonical `Host` header, and browser mutations require an `HttpOnly` `SameSite=Strict` session cookie, matching origin, and a short-lived CSRF token. Do not expose AgentOS through a reverse proxy, port forward, or tunnel.
+- **Approval gates**: plan reviews, output reviews, and protected actions (including `git.apply`) require explicit approval bound to the exact `payloadHash`. Stale or altered payloads are rejected. External action kinds are refused in v1 because no trusted dispatcher is registered.
+- **Provider isolation**: Codex, Claude Code, and Cursor runs execute with isolated `HOME` directories and restricted tool settings. On macOS, Cursor runs also enforce a private `sandbox-exec` profile and a dedicated config and data root separate from personal Cursor state.
+- **Redaction**: sensitive keys (`token`, `secret`, `password`, `authorization`, `cookie`, `api_key`), `Authorization` and `Bearer` headers, common token prefixes, and runtime secret values are redacted before persistence in SQLite.
 
 ## Tests
 
-Run `npm test`. npm runs the `pretest` lifecycle first, which invokes
-the build and `npm run browser:install` (`playwright install chromium`). On a fresh machine,
-this downloads Playwright's Chromium runtime, so the first run requires network
-access and additional time and disk space. Later runs reuse the browser cache;
-the install step is idempotent.
+Run the full suite with:
 
-To provision Chromium explicitly before running tests:
+```sh
+npm test
+```
+
+`npm test` runs `pretest` first, which builds the project (`npm run build`) and runs `npm run browser:install` (`playwright install chromium`). On a fresh machine, this downloads Playwright's Chromium binary, so the first run requires network access, extra time, and disk space. Later runs reuse the cached browser.
+
+To install Chromium ahead of time:
 
 ```sh
 npm run browser:install
 ```
 
-## OpenClaw article capture
+## Documentation
 
-OpenClaw is the initial phone adapter for article capture. Install the capture-only `agentos-article` skill with the preview-first commands in [the runbook](docs/runbook.md); it submits readable Markdown to AgentOS over stdin and performs no wiki curation or downstream Slack/Jira action.
-
-Direct Slack intake is outside this slice. Ordinary AgentOS runs remain MCP-free.
+- [docs/runbook.md](docs/runbook.md): installation checks, LaunchAgent reload commands, CLI intake and review commands, Cursor repository registration, recovery states, routine installers, and database backup and restore.
+- [docs/remote-access-threat-model.md](docs/remote-access-threat-model.md): trust boundaries and security requirements for any future non-local access phase.
